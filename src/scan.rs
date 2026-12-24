@@ -134,13 +134,49 @@ fn classify(relative: &Path) -> (&'static str, Option<&str>) {
     let mut parts = relative.iter().map(|s| s.to_str().unwrap_or_default());
     while let Some(part) = parts.next() {
         match part {
-            "build" | ".fingerprint" | "incremental" => {
+            "build" => {
+                let first = parts.next().unwrap_or_default();
+                let second = parts.next();
+                if second.is_some_and(crate::seed::is_unit_hash) {
+                    let sub = parts.next();
+                    let category = match sub {
+                        Some("fingerprint") => "cargo.fingerprint",
+                        Some("run") => "cargo.build_script",
+                        Some("out") => {
+                            let file = parts.next().unwrap_or_default();
+                            if file.starts_with("build-script-")
+                                || file.starts_with("build_script_")
+                            {
+                                "cargo.build_script"
+                            } else if [
+                                ".rlib", ".rmeta", ".d", ".so", ".dylib", ".dll", ".a", ".lib",
+                                ".pdb",
+                            ]
+                            .iter()
+                            .any(|ext| file.ends_with(ext))
+                            {
+                                "cargo.deps"
+                            } else {
+                                "cargo.build_output"
+                            }
+                        }
+                        _ => "cargo.build_output",
+                    };
+                    return (category, Some(first));
+                }
+                let category = if second == Some("out") {
+                    "cargo.build_output"
+                } else {
+                    "cargo.build_script"
+                };
+                return (category, Some(package(first)));
+            }
+            ".fingerprint" | "incremental" => {
                 let name = parts.next().unwrap_or_default();
-                let category = match part {
-                    "build" if parts.next() == Some("out") => "cargo.build_output",
-                    "build" => "cargo.build_script",
-                    ".fingerprint" => "cargo.fingerprint",
-                    _ => "cargo.incremental",
+                let category = if part == ".fingerprint" {
+                    "cargo.fingerprint"
+                } else {
+                    "cargo.incremental"
                 };
                 let owner = if part == "incremental" {
                     name.split('-').next()
@@ -418,6 +454,47 @@ mod tests {
         assert_eq!(report["top_crates"][0]["bytes"], 7);
         assert!(report["duplicates"].is_null());
         assert!(display(&report).contains("crate my_lib"));
+    }
+
+    #[test]
+    fn groups_v2_build_dir_layout_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let cargo = base.join("target");
+        put(
+            &cargo,
+            "debug/build/my-lib/0123456789abcdef/out/libmy_lib-0123456789abcdef.rlib",
+            b"1234567",
+        );
+        put(
+            &cargo,
+            "debug/build/my-lib/0123456789abcdef/fingerprint/lib-my_lib",
+            b"12",
+        );
+        put(
+            &cargo,
+            "debug/build/my-lib/1111111111111111/out/build-script-build",
+            b"123",
+        );
+        put(
+            &cargo,
+            "debug/build/my-lib/2222222222222222/run/stdout",
+            b"1234",
+        );
+        put(
+            &cargo,
+            "debug/build/my-lib/2222222222222222/out/generated.rs",
+            b"12345",
+        );
+        let report = analyze(&[cargo], false, 1).unwrap();
+        assert_eq!(report["bytes"], 21);
+        assert_eq!(report["categories"]["cargo.deps"]["bytes"], 7);
+        assert_eq!(report["categories"]["cargo.fingerprint"]["bytes"], 2);
+        assert_eq!(report["categories"]["cargo.build_script"]["bytes"], 7);
+        assert_eq!(report["categories"]["cargo.build_output"]["bytes"], 5);
+        assert_eq!(report["top_crates"].as_array().unwrap().len(), 1);
+        assert_eq!(report["top_crates"][0]["name"], "my_lib");
+        assert_eq!(report["top_crates"][0]["bytes"], 21);
     }
 
     #[cfg(any(unix, windows))]

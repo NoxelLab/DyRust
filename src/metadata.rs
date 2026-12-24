@@ -586,13 +586,21 @@ mod tests {
 
     fn set_test_mtime(path: &Path, time: SystemTime) -> anyhow::Result<()> {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            opts.write(true);
             if path.is_dir() {
                 opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if path.is_dir() {
+                opts.read(true);
+            } else {
+                opts.write(true);
             }
         }
         opts.open(path)?.set_modified(time)?;

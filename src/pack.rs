@@ -998,6 +998,69 @@ pub(crate) fn freeze_external_buckets(
     Ok(stats)
 }
 
+fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
+    if unit_dir.join("run").symlink_metadata().is_ok() {
+        return true;
+    }
+    let fp_dir = unit_dir.join("fingerprint");
+    if !is_plain_dir(&fp_dir) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&fp_dir) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("run-build-script-"))
+    })
+}
+
+pub(crate) fn v2_packable_units(profile_root: &Path) -> HashSet<(String, String)> {
+    let mut units = HashSet::new();
+    let build_dir = profile_root.join("build");
+    if !is_plain_dir(&build_dir) {
+        return units;
+    }
+    let Ok(pkgs) = fs::read_dir(&build_dir) else {
+        return units;
+    };
+    for pkg in pkgs.flatten() {
+        let pkg_path = pkg.path();
+        if !is_plain_dir(&pkg_path) {
+            continue;
+        }
+        let Some(pkg_name) = pkg.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(hashes) = fs::read_dir(&pkg_path) else {
+            continue;
+        };
+        for unit in hashes.flatten() {
+            let Some(hash) = unit
+                .file_name()
+                .to_str()
+                .filter(|h| crate::seed::is_unit_hash(h))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let unit_path = unit.path();
+            if !is_plain_dir(&unit_path) {
+                continue;
+            }
+            if (is_plain_dir(&unit_path.join("out"))
+                || is_plain_dir(&unit_path.join("fingerprint")))
+                && !is_v2_build_script_run_unit(&unit_path)
+            {
+                units.insert((pkg_name.clone(), hash));
+            }
+        }
+    }
+    units
+}
+
 fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> {
     let mut builder = SnapshotBuilder::default();
     ensure_dir(root)?;
@@ -1011,6 +1074,39 @@ fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> 
             continue;
         }
         ensure_dir(&base)?;
+        if sub == "build" {
+            let mut units: Vec<_> = v2_packable_units(root).into_iter().collect();
+            if units.is_empty() {
+                continue;
+            }
+            units.sort();
+            let base_meta = base.symlink_metadata()?;
+            builder.record_entry(sub.clone(), &base, &base_meta)?;
+            let mut seen_pkgs = HashSet::new();
+            for (pkg, hash) in units {
+                let pkg_dir = base.join(&pkg);
+                ensure_dir(&pkg_dir)?;
+                if seen_pkgs.insert(pkg.clone()) {
+                    let pkg_meta = pkg_dir.symlink_metadata()?;
+                    builder.record_entry(format!("build/{pkg}"), &pkg_dir, &pkg_meta)?;
+                }
+                let unit_dir = pkg_dir.join(&hash);
+                ensure_dir(&unit_dir)?;
+                let unit_meta = unit_dir.symlink_metadata()?;
+                builder.record_entry(format!("build/{pkg}/{hash}"), &unit_dir, &unit_meta)?;
+                walk(&unit_dir, |path, meta| {
+                    if meta.is_file()
+                        && path.parent() == Some(unit_dir.as_path())
+                        && path.file_name().and_then(|s| s.to_str()) == Some(".lock")
+                    {
+                        return Ok(());
+                    }
+                    let name = rel_path_name(root, path)?;
+                    builder.record_entry(name, path, meta)
+                })?;
+            }
+            continue;
+        }
         if !sub.is_empty() {
             let meta = base.symlink_metadata()?;
             builder.record_entry(sub.clone(), &base, &meta)?;

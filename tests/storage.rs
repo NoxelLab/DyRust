@@ -798,7 +798,7 @@ fn scan_discovers_and_adopts_unmanaged_target_preserving_binaries_and_auto_resto
     );
     assert_eq!(preview["applied"], false);
     assert_eq!(preview["actions"][0]["action"], "adopt");
-    assert!(root.join("target/debug/deps").is_dir());
+    assert!(root.join("target/debug/deps").is_dir() || root.join("target/debug/build").is_dir());
 
     let adopted = report(
         root,
@@ -815,6 +815,7 @@ fn scan_discovers_and_adopts_unmanaged_target_preserving_binaries_and_auto_resto
     assert!(rlib.is_file());
     assert!(!root.join("target/debug/deps").exists());
     assert!(!root.join("target/debug/.fingerprint").exists());
+    assert!(!root.join("target/debug/build").exists());
 
     let status = report(root, &["status", "--json"])["managed"].clone();
     assert_eq!(status["slots"][0]["archived"], true);
@@ -1596,7 +1597,11 @@ fn cold_only_pack_compresses_incremental_while_keeping_deps_live() {
         .unwrap()
         .path();
     let inc_dir = slot_path.join("target/debug/incremental");
-    if !inc_dir.is_dir() {
+    if fs::read_dir(&inc_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_none()
+    {
         fs::create_dir_all(&inc_dir).unwrap();
         fs::write(inc_dir.join("state"), vec![9u8; 4096]).unwrap();
     }
@@ -1611,7 +1616,10 @@ fn cold_only_pack_compresses_incremental_while_keeping_deps_live() {
         status["slots"][0]["unpacked_profiles"],
         serde_json::json!(["debug"])
     );
-    assert!(slot_path.join("target/debug/deps").is_dir());
+    assert!(
+        slot_path.join("target/debug/deps").is_dir()
+            || slot_path.join("target/debug/build").is_dir()
+    );
     assert!(!inc_dir.exists());
 
     ok(root, &["test", "--lib", "--offline"]);

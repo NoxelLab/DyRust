@@ -105,6 +105,11 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
             continue;
         }
         let is_doc = bucket == "doc" || bucket.ends_with("/doc");
+        let v2_units = if is_doc {
+            HashSet::new()
+        } else {
+            pack::v2_packable_units(root)
+        };
         let has_packable = is_doc || !bucket_subdirs(bucket, root).is_empty();
         pack::walk(root, |path, meta| {
             if !meta.is_file() {
@@ -129,8 +134,23 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
             if adopt && seen_adopt.insert(id) {
                 adoptable = adoptable.saturating_add(meta.len());
             }
-            let pack =
-                has_packable && (is_doc || top.is_some_and(|t| PACKABLE_SUBDIRS.contains(&t)));
+            let v2_pack = if !is_doc {
+                path.strip_prefix(root).ok().is_some_and(|rel| {
+                    let mut comps = rel.components().filter_map(|c| c.as_os_str().to_str());
+                    match (comps.next(), comps.next(), comps.next(), comps.next()) {
+                        (Some("build"), Some(pkg), Some(hash), Some(sub)) => {
+                            sub != ".lock"
+                                && sub != "run"
+                                && v2_units.contains(&(pkg.to_owned(), hash.to_owned()))
+                        }
+                        _ => false,
+                    }
+                })
+            } else {
+                false
+            };
+            let pack = has_packable
+                && (is_doc || top.is_some_and(|t| PACKABLE_SUBDIRS.contains(&t)) || v2_pack);
             if pack && seen_pack.insert(id) {
                 packable = packable.saturating_add(meta.len());
             }
@@ -219,11 +239,15 @@ fn bucket_subdirs(bucket: &str, root: &Path) -> Vec<String> {
     if bucket == "doc" || bucket.ends_with("/doc") {
         return vec![String::new()];
     }
-    PACKABLE_SUBDIRS
+    let mut subdirs: Vec<String> = PACKABLE_SUBDIRS
         .iter()
         .filter(|s| is_plain_dir(&root.join(s)))
         .map(|s| (*s).to_owned())
-        .collect()
+        .collect();
+    if !pack::v2_packable_units(root).is_empty() {
+        subdirs.push("build".to_owned());
+    }
+    subdirs
 }
 
 #[cfg(test)]
@@ -776,6 +800,58 @@ mod tests {
             std::os::unix::fs::symlink(temp.path(), target.join("linked"))?;
             assert!(target_is_locked(&target).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_project_handles_v2_layout_and_skips_build_script_run_unit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir)?;
+        let store = Store::temp_at(store_dir)?;
+        let proj = temp.path().join("app");
+        let target = proj.join("target");
+        let ext_unit = target.join("debug/build/ext/0123456789abcdef");
+        let run_unit = target.join("debug/build/ext_run/1111111111111111");
+        fs::create_dir_all(ext_unit.join("out"))?;
+        fs::create_dir_all(ext_unit.join("fingerprint"))?;
+        fs::create_dir_all(run_unit.join("run"))?;
+        fs::create_dir_all(run_unit.join("fingerprint"))?;
+        fs::write(proj.join("Cargo.toml"), "[package]\nname='app'\n")?;
+        fs::write(ext_unit.join("out/libext.rlib"), vec![1u8; 1024])?;
+        fs::write(ext_unit.join("fingerprint/lib-ext"), vec![2u8; 64])?;
+        fs::write(ext_unit.join(".lock"), b"")?;
+        fs::write(run_unit.join("run/stdout"), vec![3u8; 2048])?;
+        fs::write(
+            run_unit.join("fingerprint/run-build-script-build"),
+            vec![4u8; 32],
+        )?;
+        let bin = target.join("debug/app.exe");
+        fs::write(&bin, vec![5u8; 16])?;
+
+        let found = discover(std::slice::from_ref(&proj), 4)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].packable_bytes, 1024 + 64);
+        assert_eq!(found[0].adoptable_bytes, 1024 + 64 + 2048 + 32);
+        assert_eq!(found[0].total_bytes, 1024 + 64 + 2048 + 32 + 16);
+
+        let (action, _) = adopt_project(&store, &found[0], 0)?;
+        assert_eq!(action["action"], "adopt");
+        assert!(bin.is_file());
+        assert!(!target.join("debug/build").exists());
+
+        let inv = store.inventories()?;
+        assert_eq!(inv.len(), 1);
+        let archive = pack::SlotArchive::read(&inv[0].0)?;
+        let entries = &archive.buckets["debug"].entries;
+        assert!(entries.contains_key("build/ext/0123456789abcdef/out/libext.rlib"));
+        assert!(entries.contains_key("build/ext/0123456789abcdef/fingerprint/lib-ext"));
+        assert!(!entries.contains_key("build/ext/0123456789abcdef/.lock"));
+        assert!(
+            !entries
+                .keys()
+                .any(|k| k.starts_with("build/ext_run/1111111111111111"))
+        );
         Ok(())
     }
 }
