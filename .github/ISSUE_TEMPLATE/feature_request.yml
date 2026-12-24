@@ -1,0 +1,9 @@
+name: Storage feature
+description: Suggest a change to Cargo storage management
+body:
+  - type: textarea
+    attributes:
+      label: Use case
+      description: Describe your build layout, storage constraints and desired outcome.
+    validations:
+      required: true

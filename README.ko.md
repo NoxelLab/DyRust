@@ -1,0 +1,138 @@
+# DyRust
+
+[English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | 한국어
+
+사용하지 않는 Cargo `target/` 디스크 용량을 62–90% 줄입니다.
+
+여러 작업 공간의 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고, 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 최종 바이너리와 라이브러리는 기존 `target/`에 그대로 두고, `CARGO_BUILD_BUILD_DIR`로 중간 산출물만 관리 디렉터리로 분리합니다.
+
+## 벤치마크
+
+![유휴 스토리지 절감 그래프](docs/assets/storage-auto.svg)
+
+작업 공간 2–3개 복사본 기준 논리 파일 크기(최종 출력물 포함)의 압축 전후 비교입니다(단일 작업 공간에서는 주로 zstd 압축률에 따라 절감됩니다). 빌드 중 사용량은 기본 Cargo보다 다소 늘어나며, 압축·복원 중 최대 사용량은 1.06–1.31배였습니다. 복원 시 다음 빌드 시간이 늘어납니다. 전체 결과와 재현 방법은 [BENCHMARKS.md](BENCHMARKS.md)와 [docs/storage-auto.json](docs/storage-auto.json)을 참고하세요.
+
+## 설치
+
+Git에서 바로 설치합니다(빌드에는 Rust 1.88 이상과 MSVC / gcc / clang 필요):
+
+```sh
+cargo install --locked --git https://github.com/NoxelLab/DyRust
+```
+
+로컬 클론에서 설치하는 경우:
+
+```sh
+cargo install --locked --path .
+```
+
+`CARGO_BUILD_BUILD_DIR` 자동 리디렉션에는 **Cargo 1.91 이상**이 필요합니다. 읽기 전용 `status`와 `scan`은 이전 Cargo 버전에서도 동작합니다.
+
+## 사용법
+
+기존 `target/`, `CARGO_HOME` 캐시, 관리 저장소와 절감 용량을 변경 없이 확인하려면:
+
+```sh
+dyrust status
+dyrust status --duplicates
+```
+
+기존 프로젝트를 일괄 스캔하고 최종 바이너리는 유지한 채 유휴 중간 산출물만 비파괴 압축·편입할 수 있습니다.
+
+```sh
+dyrust scan ~/Projects
+dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7 --apply
+```
+
+Cargo 명령을 `dyrust`로 바로 실행하면 중간 산출물이 `~/.dyrust/storage/managed-v1`(`DYRUST_STORAGE_DIR`로 변경 가능)에서 관리되며 다음 빌드 때 자동으로 복원됩니다.
+
+```sh
+dyrust test --lib
+dyrust build --release
+dyrust nextest run --profile ci
+```
+
+지원하는 하위 명령은 `build`, `check`, `test`, `run`, `clippy`, `bench`, `doc`, `clean`, `nextest`, `hack`, `zigbuild`, `miri`, `expand`입니다.
+
+압축은 단일 패스 SHA-256과 zstd level 1로 수행하며 `<profile>@incremental`을 본 프로파일에서 분리합니다. `dyrust pack --cold-only --apply`로 `deps/`를 유지한 채 `incremental`과 `doc`만 먼저 압축할 수 있으며, 복원 시 요청한 프로파일만 해제하고 만료된 증분 캐시는 건너뜁니다. CAS 블롭이 남아 있는 경우(다른 슬롯·공유 풀 참조 중) `index.json`이 빠른 헤더 검증으로 재해싱과 재압축을 생략합니다.
+
+안전한 외부 의존성(워크스페이스 멤버 및 빌드 스크립트 포함 크레이트 제외)은 `rustc` / 환경 핑거프린트와 함께 용량 제한이 있는 전역 공유 풀에 수집되어 다른 프로젝트나 `Cargo.lock` 변경 후 기존 슬롯에서 일치하는 아티팩트만 재사용하며, APFS / Btrfs / XFS에서는 제로 카피 CoW Reflink(`fclonefileat` / `FICLONE`)를 우선 사용합니다. 압축 단계는 전역 락 밖에서 실행되어 백그라운드 압축 중에도 다른 작업 공간을 막지 않습니다. 삭제된 작업 공간은 `prune` 시 우선 회수됩니다.
+
+유휴 슬롯 압축, 용량 제한 설정, `CARGO_HOME` 캐시 정리, 정책 확인·변경:
+
+```sh
+dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7 --apply
+dyrust pack --cold-only --apply
+dyrust pack --apply --background
+
+dyrust prune --max-size 20GiB --dry-run
+dyrust prune --cargo-cache --dry-run
+dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --background-pack
+dyrust policy
+```
+
+`pack`, `prune`, `scan --pack`은 `--apply`를 지정해야 실제 반영됩니다. `prune --apply`는 압축 보관 파일까지 삭제할 수 있으며 이후 재빌드가 필요할 수 있습니다.
+
+## 다른 방식과 비교
+
+| 방식 | 장점 | DyRust와의 차이 |
+| --- | --- | --- |
+| 공유 `CARGO_TARGET_DIR` | 압축·복원 오버헤드 없음 | 여러 작업 공간에서 잠금 경합이 생기고 용량이 계속 커집니다. DyRust는 슬롯을 분리하면서 유휴 산출물을 중복 제거합니다. |
+| `sccache` | 로컬/분산 컴파일 캐시 | 유휴 `target/`을 압축·회수하지 않습니다. DyRust와 함께 사용할 수 있습니다. |
+| `cargo-sweep` / `kondo` | 오래된 `target/` 삭제 | 삭제 후 전체 재빌드가 필요합니다. DyRust는 유휴 중간 산출물을 압축 보관하고 자동 복원합니다. |
+| Btrfs / ZFS CoW | 파일시스템 투명 중복 제거·압축 | 특정 파일시스템이 필요합니다. DyRust는 일반 NTFS / ext4 / APFS에서 동작합니다. |
+
+## 모드
+
+`DYRUST_STORAGE_MODE` 환경 변수로 자동 동작을 제어합니다.
+
+| 모드 | 동작 |
+| --- | --- |
+| `auto` (기본값) | 테스트 디버그 정보를 유지하며 `cold_days`(기본 7일) 경과나 용량 부족 시 유휴 슬롯을 압축합니다. |
+| `lean` | 대상 `cargo test`에서 디버그 정보를 제외합니다(`CARGO_PROFILE_TEST_DEBUG=0`, `strip=debuginfo`). |
+| `compact` | 디버그 정보를 유지하고 통과한 대상 `cargo test` 직후마다 압축합니다. |
+| `off` | 자동 관리와 유지보수를 중지합니다. |
+
+`CI`가 설정되어 있고 `DYRUST_STORAGE_MODE`를 지정하지 않으면 기본값은 `off`입니다. `dyrust policy --disable`로 유지보수를 끄고, `dyrust policy --reset`으로 기본 정책으로 되돌릴 수 있습니다.
+
+## 셸 및 에디터 연동
+
+스니펫을 출력하거나 `--install` / `--uninstall`로 셸 프로필 및 VS Code 설정에 직접 추가·제거할 수 있습니다.
+
+```sh
+dyrust setup powershell --install
+dyrust setup bash --install
+dyrust setup zsh --install
+dyrust setup fish --install
+dyrust setup nushell --install
+dyrust setup ide --install
+dyrust setup schedule --install
+```
+
+`--path <file>`로 대상 파일을 직접 지정할 수 있습니다. 에디터와 여러 터미널을 동시에 쓸 때는 `DYRUST_STORAGE_SLOT`(예: `editor`, `terminal`)으로 중간 산출물 슬롯을 분리할 수 있습니다.
+
+## 제거
+
+설치한 훅과 에디터 설정을 제거하고, 관리 저장소의 모든 유휴 슬롯을 미리 본 뒤 삭제합니다.
+
+```sh
+dyrust setup bash --uninstall
+dyrust setup ide --uninstall
+dyrust setup schedule --uninstall
+dyrust prune --all --dry-run
+dyrust prune --all --apply
+cargo uninstall dyrust-cli
+```
+
+## 문서
+
+- [스토리지 가이드](docs/storage.md) (모드, 프로파일 분리, 공유 풀, 백그라운드 압축, 스케줄러, 정책, Windows NTFS 압축)
+- [로드맵](docs/roadmap.md) (출시 후 개선: 원격 CAS 동기화 및 CI 캐시)
+- [벤치마크](BENCHMARKS.md)
+- [기여 안내](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 기록](CHANGELOG.md)
+
+## 라이선스
+
+[Apache-2.0](LICENSE-APACHE) 또는 [MIT](LICENSE-MIT) 듀얼 라이선스입니다.

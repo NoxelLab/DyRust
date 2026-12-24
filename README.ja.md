@@ -1,0 +1,138 @@
+# DyRust
+
+[English](README.md) | 日本語 | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
+
+使っていない Cargo `target/` のディスク容量を 62〜90% 削減します。
+
+複数ワークスペースに残る中間生成物を重複排除と zstd 圧縮でまとめて保管し、次のビルド前に必要なプロファイルだけを自動で復元します。最終バイナリは通常の `target/` に残し、`CARGO_BUILD_BUILD_DIR` を使って中間生成物だけを管理領域へ分離します。
+
+## ベンチマーク
+
+![休眠時のディスク容量削減グラフ](docs/assets/storage-auto.svg)
+
+2〜3 個の作業コピーで計測した論理サイズ（最終出力を含む）の圧縮前後比較です（単一ワークスペースでの削減率は主に zstd 圧縮分となります）。アクティブ時の使用量は通常の Cargo よりわずかに増え、圧縮・復元中のピークは 1.06〜1.31 倍になります。復元時には待ち時間が発生します。全データと再現手順は [BENCHMARKS.md](BENCHMARKS.md) と [docs/storage-auto.json](docs/storage-auto.json) を参照してください。
+
+## インストール
+
+Git から直接インストールします（ビルドには Rust 1.88 以降と MSVC / gcc / clang が必要）:
+
+```sh
+cargo install --locked --git https://github.com/NoxelLab/DyRust
+```
+
+ローカルクローンから入れる場合:
+
+```sh
+cargo install --locked --path .
+```
+
+`CARGO_BUILD_BUILD_DIR` による自動管理には **Cargo 1.91 以降**が必要です。`status` と `scan` はそれより古い Cargo でも利用できます。
+
+## 使い方
+
+既存の `target/`、`CARGO_HOME` キャッシュ、管理領域の削減効果を変更せずに確認するには:
+
+```sh
+dyrust status
+dyrust status --duplicates
+```
+
+既存プロジェクトを横断スキャンし、最終バイナリを残したまま休眠中の中間生成物だけを非破壊で圧縮・取り込みできます。
+
+```sh
+dyrust scan ~/Projects
+dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7 --apply
+```
+
+Cargo コマンドをそのまま `dyrust` 経由で実行すると、中間生成物が `~/.dyrust/storage/managed-v1`（`DYRUST_STORAGE_DIR` で変更可能）で管理され、次回ビルド時に自動復元されます。
+
+```sh
+dyrust test --lib
+dyrust build --release
+dyrust nextest run --profile ci
+```
+
+対応サブコマンドは `build` / `check` / `test` / `run` / `clippy` / `bench` / `doc` / `clean` / `nextest` / `hack` / `zigbuild` / `miri` / `expand` です。
+
+圧縮は SHA-256 と zstd level 1 のシングルパス処理で行い、`<profile>@incremental` を本体から分離します。`dyrust pack --cold-only --apply` なら `deps/` を残したまま `incremental` と `doc` だけを先に圧縮でき、復元時は必要なプロファイルだけを展開して期限切れの `incremental` はスキップします。`index.json` は CAS ブロブが残っている場合（他スロットや共有プール参照中）に高速ヘッダ確認で再ハッシュ・再圧縮をスキップします。
+
+安全な外部クレート（ワークスペース本体とビルドスクリプト付きクレートを除外）は `rustc` / 環境フィンガープリント付きで上限付きグローバル共有プールへ収集され、別リポジトリや `Cargo.lock` 更新後の既存スロットからも一致する成果物だけを再利用できます。APFS / Btrfs / XFS ではゼロコピーの CoW Reflink（`fclonefileat` / `FICLONE`）で投影します。圧縮処理はグローバルロック外で実行されるため、裏パック中も別ワークスペースのビルドや `status` をブロックしません。削除済みワークスペースは孤立スロットとして `prune` 時に優先回収されます。
+
+休眠スロットの圧縮、容量上限の設定、`CARGO_HOME` キャッシュ整理、ポリシーの確認・変更:
+
+```sh
+dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7 --apply
+dyrust pack --cold-only --apply
+dyrust pack --apply --background
+
+dyrust prune --max-size 20GiB --dry-run
+dyrust prune --cargo-cache --dry-run
+dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --background-pack
+dyrust policy
+```
+
+`pack`、`prune`、`scan --pack` は `--apply` を付けるまでプレビューのみ行います。`prune --apply` は圧縮済みの保管ファイルも削除する場合があり、その場合は次回再ビルドになります。
+
+## 他手法との比較
+
+| 手法 | 強み | DyRust との違い |
+| --- | --- | --- |
+| 共有 `CARGO_TARGET_DIR` | 圧縮・復元のオーバーヘッドなし | 複数作業コピーでロック競合し容量も増え続ける。DyRust はスロットを分けつつ休眠領域を重複排除する。 |
+| `sccache` | ローカル／分散コンパイルキャッシュ | 既存 `target/` の圧縮・回収は行わない。再ビルド短縮として併用可能。 |
+| `cargo-sweep` / `kondo` | 古い `target/` の削除 | 削除後はフルリビルドが必要。DyRust は休眠中の中間生成物を圧縮保管し自動復元する。 |
+| Btrfs / ZFS CoW | ファイルシステム透過の重複排除・圧縮 | 専用 FS が必要。DyRust は通常の NTFS / ext4 / APFS 上で動作する。 |
+
+## モード
+
+`DYRUST_STORAGE_MODE` で自動動作を切り替えられます。
+
+| モード | 動作 |
+| --- | --- |
+| `auto`（既定） | テストのデバッグ情報を維持。`cold_days`（既定 7 日）経過や容量逼迫時に休眠スロットを圧縮する。 |
+| `lean` | 対象の `cargo test` でデバッグ情報を省く（`CARGO_PROFILE_TEST_DEBUG=0`, `strip=debuginfo`）。 |
+| `compact` | デバッグ情報を維持したまま、対象の `cargo test` 成功後に毎回圧縮する。 |
+| `off` | 自動管理と自動メンテナンスを止める。 |
+
+`CI` が設定されている場合は、`DYRUST_STORAGE_MODE` を明示しない限り `off` になります。`dyrust policy --disable` で自動メンテナンスを停止でき、`dyrust policy --reset` で既定値に戻せます。
+
+## シェル・エディタ連携
+
+スニペット出力に加え、`--install` / `--uninstall` でシェルプロファイルや VS Code 設定ファイルへ安全に追記・撤去できます。
+
+```sh
+dyrust setup powershell --install
+dyrust setup bash --install
+dyrust setup zsh --install
+dyrust setup fish --install
+dyrust setup nushell --install
+dyrust setup ide --install
+dyrust setup schedule --install
+```
+
+任意のファイルを指定したい場合は `--path <file>` を付けます。エディタや複数ターミナルを並行して使う場合は、`DYRUST_STORAGE_SLOT`（例: `editor`、`terminal`）で中間生成物のスロットを分けられます。
+
+## アンインストール
+
+導入したフックやエディタ設定を外し、管理領域の休眠スロットを削除してアンインストールします。
+
+```sh
+dyrust setup bash --uninstall
+dyrust setup ide --uninstall
+dyrust setup schedule --uninstall
+dyrust prune --all --dry-run
+dyrust prune --all --apply
+cargo uninstall dyrust-cli
+```
+
+## ドキュメント
+
+- [ストレージ管理ガイド](docs/storage.md)（モード、プロファイル分離、共有プール、非同期パック、定期実行、ポリシー、Windows NTFS 圧縮）
+- [ロードマップ](docs/roadmap.md)（公開後改善: リモート CAS 同期・CI キャッシュ）
+- [ベンチマーク](BENCHMARKS.md)
+- [コントリビューション](CONTRIBUTING.md) · [セキュリティ](SECURITY.md) · [変更履歴](CHANGELOG.md)
+
+## ライセンス
+
+[Apache-2.0](LICENSE-APACHE) または [MIT](LICENSE-MIT) のデュアルライセンスです。

@@ -1,0 +1,781 @@
+use crate::{
+    display,
+    fs_util::{
+        canonical_path_string, is_plain, is_plain_dir, now_secs, open_lock_existing,
+        remove_dir_all_safe, strip_trailing_sep, try_open_lock_exclusive, write_json_atomic,
+    },
+    lockfile, pack, scan,
+    store::{Meta, Store, slot_staging_dir},
+};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+const SKIP_DIRS: [&str; 9] = [
+    ".git",
+    "node_modules",
+    ".hg",
+    ".svn",
+    ".dyrust",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+];
+
+const ADOPTABLE_SUBDIRS: [&str; 6] = [
+    "deps",
+    "build",
+    ".fingerprint",
+    "incremental",
+    "examples",
+    "native",
+];
+
+const PACKABLE_SUBDIRS: [&str; 5] = ["deps", ".fingerprint", "incremental", "examples", "native"];
+
+const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DiscoveredProject {
+    pub project: PathBuf,
+    pub target_dir: PathBuf,
+    pub total_bytes: u64,
+    pub adoptable_bytes: u64,
+    pub packable_bytes: u64,
+    pub last_modified: u64,
+    pub idle_days: u64,
+    pub profiles: Vec<String>,
+}
+
+fn is_cargo_target(dir: &Path) -> bool {
+    [
+        "CACHEDIR.TAG",
+        ".rustc_info.json",
+        "debug",
+        "release",
+        "doc",
+    ]
+    .iter()
+    .any(|m| {
+        dir.join(m)
+            .symlink_metadata()
+            .is_ok_and(|meta| is_plain(&meta))
+    })
+}
+
+fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
+    let mut seen_total = HashSet::new();
+    let mut seen_adopt = HashSet::new();
+    let mut seen_pack = HashSet::new();
+    let mut total = 0u64;
+    let mut adoptable = 0u64;
+    let mut packable = 0u64;
+    let mut latest = 0u64;
+    let mut profiles = Vec::new();
+    let buckets = pack::discover_live_buckets(target)?;
+    for (bucket, root, files_only) in &buckets {
+        if bucket != pack::ROOT_BUCKET {
+            profiles.push(bucket.clone());
+        }
+        if *files_only {
+            for entry in fs::read_dir(root)? {
+                let path = entry?.path();
+                let meta = path.symlink_metadata()?;
+                if is_plain(&meta) && meta.is_file() {
+                    if let Ok(mtime) = meta.modified()
+                        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+                    {
+                        latest = latest.max(dur.as_secs());
+                    }
+                    if scan::identity(&path, &meta)
+                        .map(|id| seen_total.insert(id))
+                        .unwrap_or(false)
+                    {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+            continue;
+        }
+        let is_doc = bucket == "doc" || bucket.ends_with("/doc");
+        let has_packable = is_doc || !bucket_subdirs(bucket, root).is_empty();
+        pack::walk(root, |path, meta| {
+            if !meta.is_file() {
+                return Ok(());
+            }
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                latest = latest.max(dur.as_secs());
+            }
+            let id = scan::identity(path, meta)?;
+            if seen_total.insert(id) {
+                total = total.saturating_add(meta.len());
+            }
+            let top = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .and_then(|c| c.as_os_str().to_str());
+            let adopt =
+                has_packable && (is_doc || top.is_some_and(|t| ADOPTABLE_SUBDIRS.contains(&t)));
+            if adopt && seen_adopt.insert(id) {
+                adoptable = adoptable.saturating_add(meta.len());
+            }
+            let pack =
+                has_packable && (is_doc || top.is_some_and(|t| PACKABLE_SUBDIRS.contains(&t)));
+            if pack && seen_pack.insert(id) {
+                packable = packable.saturating_add(meta.len());
+            }
+            Ok(())
+        })?;
+    }
+    profiles.sort();
+    Ok((total, adoptable, packable, latest, profiles))
+}
+
+pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<DiscoveredProject>> {
+    let mut visited = HashSet::new();
+    let mut found = Vec::new();
+    let now = now_secs();
+    let mut pending: Vec<(PathBuf, usize)> =
+        roots.iter().map(|p| (strip_trailing_sep(p), 0)).collect();
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(meta) = dir.symlink_metadata() else {
+            continue;
+        };
+        if !is_plain(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon) = dir.canonicalize() else {
+            continue;
+        };
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        let manifest = canon.join("Cargo.toml");
+        let target = canon.join("target");
+        let is_project = manifest
+            .symlink_metadata()
+            .is_ok_and(|m| is_plain(&m) && m.is_file())
+            && is_plain_dir(&target)
+            && is_cargo_target(&target);
+        if is_project
+            && let Ok((total_bytes, adoptable_bytes, packable_bytes, last_modified, profiles)) =
+                measure_target(&target)
+        {
+            let idle_days = if last_modified == 0 {
+                0
+            } else {
+                now.saturating_sub(last_modified) / 86_400
+            };
+            found.push(DiscoveredProject {
+                project: canon.clone(),
+                target_dir: target,
+                total_bytes,
+                adoptable_bytes,
+                packable_bytes,
+                last_modified,
+                idle_days,
+                profiles,
+            });
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&canon) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(m) = path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain(&m) || !m.is_dir() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| SKIP_DIRS.contains(&n))
+            {
+                continue;
+            }
+            pending.push((path, depth + 1));
+        }
+    }
+    found.sort_by_key(|p| std::cmp::Reverse(p.total_bytes));
+    Ok(found)
+}
+
+fn bucket_subdirs(bucket: &str, root: &Path) -> Vec<String> {
+    if bucket == "doc" || bucket.ends_with("/doc") {
+        return vec![String::new()];
+    }
+    PACKABLE_SUBDIRS
+        .iter()
+        .filter(|s| is_plain_dir(&root.join(s)))
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+fn remove_adopted_subdirs(buckets: &[(String, PathBuf)]) -> Result<()> {
+    for (bucket, root) in buckets {
+        if bucket == "doc" || bucket.ends_with("/doc") {
+            if root.try_exists()? {
+                pack::walk(root, |_, _| Ok(()))?;
+                remove_dir_all_safe(root)?;
+            }
+            continue;
+        }
+        for sub in ADOPTABLE_SUBDIRS {
+            let dir = root.join(sub);
+            if dir.try_exists()? {
+                pack::walk(&dir, |_, _| Ok(()))?;
+                remove_dir_all_safe(&dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct CargoLocks {
+    _guards: Vec<fs::File>,
+}
+
+fn lock_candidate_dirs(target: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![target.to_owned()];
+    for (bucket, root, files_only) in pack::discover_live_buckets(target)? {
+        if !files_only
+            && bucket != pack::ROOT_BUCKET
+            && bucket != "doc"
+            && !bucket.ends_with("/doc")
+        {
+            dirs.push(root);
+        }
+    }
+    Ok(dirs)
+}
+
+fn try_lock_existing(path: &Path) -> Result<Option<Option<fs::File>>> {
+    match open_lock_existing(path) {
+        Ok(file) => {
+            if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(Some(file)))
+        }
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(Some(None))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn acquire_cargo_locks(
+    target: &Path,
+    roots: &[PathBuf],
+    include_target: bool,
+) -> Result<Option<CargoLocks>> {
+    let mut locks = CargoLocks {
+        _guards: Vec::new(),
+    };
+    let mut locked_cargo_lock = HashSet::new();
+    for root in roots {
+        let lock_path = root.join(".cargo-lock");
+        if !locked_cargo_lock.insert(lock_path.clone()) {
+            continue;
+        }
+        let Some(file) = try_open_lock_exclusive(&lock_path)? else {
+            return Ok(None);
+        };
+        locks._guards.push(file);
+    }
+    let mut checked = HashSet::new();
+    let dirs = include_target
+        .then_some(target)
+        .into_iter()
+        .chain(roots.iter().map(PathBuf::as_path));
+    for dir in dirs {
+        if !checked.insert(dir.to_owned()) {
+            continue;
+        }
+        for name in CARGO_LOCK_FILES {
+            let lock_path = dir.join(name);
+            if name == ".cargo-lock" && locked_cargo_lock.contains(&lock_path) {
+                continue;
+            }
+            let Some(maybe_file) = try_lock_existing(&lock_path)? else {
+                return Ok(None);
+            };
+            if let Some(file) = maybe_file {
+                locks._guards.push(file);
+                if name == ".cargo-lock" {
+                    locked_cargo_lock.insert(lock_path);
+                }
+            }
+        }
+    }
+    Ok(Some(locks))
+}
+
+pub(crate) fn target_is_locked(target: &Path) -> Result<bool> {
+    for dir in lock_candidate_dirs(target)? {
+        for name in CARGO_LOCK_FILES {
+            let lock_path = dir.join(name);
+            if !lock_path.try_exists()? {
+                continue;
+            }
+            if try_lock_existing(&lock_path)?.is_none() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn slot_exists_readonly(project: &Path, target_dir: &Path) -> Result<bool> {
+    let Ok(base) = crate::store::storage_base() else {
+        return Ok(false);
+    };
+    let slots = base.join("managed-v1/slots");
+    if !is_plain_dir(&slots) {
+        return Ok(false);
+    }
+    let meta = Meta::new(
+        project.to_owned(),
+        canonical_path_string(target_dir)?,
+        "default".to_owned(),
+    );
+    Ok(slots.join(meta.id()?).try_exists()?)
+}
+
+type PackBucket = (String, PathBuf, Vec<String>);
+
+fn collect_pack_buckets(target_dir: &Path) -> Result<(Vec<PackBucket>, Vec<PathBuf>)> {
+    let live = pack::discover_live_buckets(target_dir)?;
+    let mut pack_buckets = Vec::new();
+    let mut lock_roots = Vec::new();
+    for (bucket, root, files_only) in live {
+        if files_only || bucket == pack::ROOT_BUCKET {
+            continue;
+        }
+        let subdirs = bucket_subdirs(&bucket, &root);
+        if !subdirs.is_empty() {
+            if bucket != "doc" && !bucket.ends_with("/doc") {
+                lock_roots.push(root.clone());
+            }
+            pack_buckets.push((bucket, root, subdirs));
+        }
+    }
+    Ok((pack_buckets, lock_roots))
+}
+
+fn adopt_project(
+    store: &Store,
+    item: &DiscoveredProject,
+    min_age_days: u64,
+) -> Result<(serde_json::Value, u64)> {
+    let mut meta = Meta::new(
+        item.project.clone(),
+        canonical_path_string(&item.target_dir)?,
+        "default".to_owned(),
+    );
+    let slot_path = store.slots.join(meta.id()?);
+    if slot_path.try_exists()? {
+        return Ok((
+            json!({
+                "action": "skip_already_managed",
+                "project": item.project,
+                "bytes": item.adoptable_bytes,
+            }),
+            0,
+        ));
+    }
+    let (_, initial_lock_roots) = collect_pack_buckets(&item.target_dir)?;
+    let Some(mut cargo_lock) = acquire_cargo_locks(&item.target_dir, &initial_lock_roots, true)?
+    else {
+        return Ok((
+            json!({
+                "action": "skip_busy",
+                "project": item.project,
+                "bytes": item.adoptable_bytes,
+            }),
+            0,
+        ));
+    };
+    let locked_set: HashSet<PathBuf> = initial_lock_roots.into_iter().collect();
+    let (pack_buckets, current_lock_roots) = collect_pack_buckets(&item.target_dir)?;
+    let new_roots: Vec<PathBuf> = current_lock_roots
+        .into_iter()
+        .filter(|r| !locked_set.contains(r))
+        .collect();
+    if !new_roots.is_empty() {
+        let Some(extra_locks) = acquire_cargo_locks(&item.target_dir, &new_roots, false)? else {
+            return Ok((
+                json!({
+                    "action": "skip_busy",
+                    "project": item.project,
+                    "bytes": item.adoptable_bytes,
+                }),
+                0,
+            ));
+        };
+        cargo_lock._guards.extend(extra_locks._guards);
+    }
+    if pack_buckets.is_empty() {
+        return Ok((
+            json!({
+                "action": "skip_empty",
+                "project": item.project,
+                "bytes": 0,
+            }),
+            0,
+        ));
+    }
+    let (_, adoptable_bytes, packable_bytes, last_modified, _) = measure_target(&item.target_dir)?;
+    let idle_days = if last_modified == 0 {
+        0
+    } else {
+        now_secs().saturating_sub(last_modified) / 86_400
+    };
+    if idle_days < min_age_days {
+        return Ok((
+            json!({
+                "action": "skip_recent",
+                "project": item.project,
+                "bytes": adoptable_bytes,
+            }),
+            0,
+        ));
+    }
+    if !store.can_pack(packable_bytes)? {
+        return Ok((
+            json!({
+                "action": "skip_low_space",
+                "project": item.project,
+                "bytes": adoptable_bytes,
+            }),
+            0,
+        ));
+    }
+    let lock_path = item.project.join("Cargo.lock");
+    let (lock_hash, lock_packages) =
+        lockfile::read_lock_summary(&lock_path).unwrap_or((None, Vec::new()));
+    meta.last_used = if last_modified > 0 {
+        last_modified
+    } else {
+        now_secs()
+    };
+    meta.builds = 1;
+    meta.lock_hash = lock_hash;
+    meta.lock_packages = lock_packages;
+    meta.toolchain_key = if crate::metadata::any_toolchain_env_set() {
+        None
+    } else {
+        crate::metadata::toolchain_key_from_rustc_info(&item.target_dir, false)
+    };
+    let cleanup_list: Vec<(String, PathBuf)> = pack_buckets
+        .iter()
+        .map(|(b, r, _)| (b.clone(), r.clone()))
+        .collect();
+    let staged = slot_staging_dir(&store.slots)?;
+    let stats = (|| -> Result<pack::PackStats> {
+        let stats = pack::freeze_external_buckets(staged.path(), &store.objects, pack_buckets)?;
+        write_json_atomic(&staged.path().join("meta.json"), &meta, true)?;
+        Ok(stats)
+    })()
+    .with_context(|| format!("adopt {}", item.project.display()))?;
+    let mut trash = Some(
+        tempfile::Builder::new()
+            .prefix(".dyrust-adopt-trash-")
+            .tempdir_in(&item.target_dir)?,
+    );
+    pack::publish_directory(staged.path(), &slot_path)
+        .with_context(|| format!("adopt {}", item.project.display()))?;
+    let _ = staged.keep();
+    crate::fs_util::sync_parent_dir(&slot_path);
+    let mut moved = Vec::new();
+    let move_res = (|| -> Result<()> {
+        let trash_dir = trash.as_ref().unwrap().path();
+        for (bucket, root) in &cleanup_list {
+            if bucket == "doc" || bucket.ends_with("/doc") {
+                if root.try_exists()? {
+                    pack::walk(root, |_, _| Ok(()))?;
+                    let dest = trash_dir.join(format!("item-{}", moved.len()));
+                    pack::publish_directory(root, &dest)?;
+                    moved.push((root.clone(), dest));
+                }
+                continue;
+            }
+            for sub in ADOPTABLE_SUBDIRS {
+                let dir = root.join(sub);
+                if dir.try_exists()? {
+                    pack::walk(&dir, |_, _| Ok(()))?;
+                    let dest = trash_dir.join(format!("item-{}", moved.len()));
+                    pack::publish_directory(&dir, &dest)?;
+                    moved.push((dir, dest));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = move_res {
+        let mut failed = false;
+        for (orig, tmp_dest) in moved.into_iter().rev() {
+            if pack::publish_directory(&tmp_dest, &orig).is_err() {
+                failed = true;
+            }
+        }
+        if failed {
+            if let Some(kept_path) = trash.take().map(tempfile::TempDir::keep) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "adopt {} (rollback incomplete; preserved at {})",
+                        item.project.display(),
+                        kept_path.display()
+                    )
+                });
+            }
+        } else {
+            let _ = crate::store::remove_slot(&slot_path);
+        }
+        return Err(err).with_context(|| format!("adopt {}", item.project.display()));
+    }
+    let trash_path = trash.take().unwrap().keep();
+    if let Err(err) = remove_dir_all_safe(&trash_path) {
+        eprintln!(
+            "dyrust: deferred cleanup of {}: {err}",
+            trash_path.display()
+        );
+    }
+    drop(cargo_lock);
+    Ok((
+        json!({
+            "action": "adopt",
+            "project": item.project,
+            "bytes": adoptable_bytes,
+            "packed_bytes": stats.logical_bytes,
+        }),
+        adoptable_bytes,
+    ))
+}
+
+pub(crate) fn run_scan(
+    roots: Vec<PathBuf>,
+    max_depth: usize,
+    pack_flag: bool,
+    min_age_days: u64,
+    apply: bool,
+    json: bool,
+) -> Result<i32> {
+    let search_roots = if roots.is_empty() {
+        vec![std::env::current_dir()?]
+    } else {
+        roots
+    };
+    let projects = discover(&search_roots, max_depth)?;
+    let mut actions = Vec::new();
+    let mut adopted_bytes = 0u64;
+
+    if pack_flag {
+        if apply {
+            let mut store = Store::open()?;
+            store.apply_default_policy();
+            for item in &projects {
+                if item.idle_days < min_age_days || item.adoptable_bytes == 0 {
+                    continue;
+                }
+                let (action, bytes) = adopt_project(&store, item, min_age_days)?;
+                adopted_bytes = adopted_bytes.saturating_add(bytes);
+                actions.push(action);
+            }
+        } else {
+            for item in &projects {
+                if item.idle_days < min_age_days || item.adoptable_bytes == 0 {
+                    continue;
+                }
+                let action = if slot_exists_readonly(&item.project, &item.target_dir)? {
+                    "skip_already_managed"
+                } else if target_is_locked(&item.target_dir)? {
+                    "skip_busy"
+                } else {
+                    "adopt"
+                };
+                if action == "adopt" {
+                    adopted_bytes = adopted_bytes.saturating_add(item.adoptable_bytes);
+                }
+                actions.push(json!({
+                    "action": action,
+                    "project": item.project,
+                    "bytes": item.adoptable_bytes,
+                }));
+            }
+        }
+    }
+
+    let total_bytes: u64 = projects
+        .iter()
+        .fold(0u64, |sum, p| sum.saturating_add(p.total_bytes));
+    let adoptable_bytes: u64 = projects
+        .iter()
+        .fold(0u64, |sum, p| sum.saturating_add(p.adoptable_bytes));
+    let report = json!({
+        "projects": projects,
+        "total_bytes": total_bytes,
+        "adoptable_bytes": adoptable_bytes,
+        "adopted_bytes": adopted_bytes,
+        "applied": pack_flag && apply,
+        "pack_requested": pack_flag,
+        "actions": actions,
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", display::render_scan(&report));
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_ignores_maven_target_and_skipped_dirs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rust_proj = root.path().join("rust-app");
+        fs::create_dir_all(rust_proj.join("target/debug/deps"))?;
+        fs::write(rust_proj.join("Cargo.toml"), "[package]\nname='a'\n")?;
+        fs::write(
+            rust_proj.join("target/debug/deps/liba.rlib"),
+            vec![1u8; 2048],
+        )?;
+        fs::write(rust_proj.join("target/debug/rust-app"), b"binary")?;
+
+        let java_proj = root.path().join("java-app");
+        fs::create_dir_all(java_proj.join("target/classes"))?;
+        fs::write(java_proj.join("pom.xml"), "<project/>")?;
+
+        let nested_git = root.path().join(".git/hidden");
+        fs::create_dir_all(nested_git.join("target/debug"))?;
+        fs::write(nested_git.join("Cargo.toml"), "[package]\nname='h'\n")?;
+
+        let found = discover(&[root.path().to_owned()], 6)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].project, rust_proj.canonicalize()?);
+        assert_eq!(found[0].adoptable_bytes, 2048);
+        assert_eq!(found[0].packable_bytes, 2048);
+        assert_eq!(found[0].total_bytes, 2054);
+        assert_eq!(found[0].profiles, vec!["debug"]);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_adopted_subdirs_preserves_final_binaries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let debug = root.path().join("target/debug");
+        fs::create_dir_all(debug.join("deps"))?;
+        fs::create_dir_all(debug.join("build"))?;
+        fs::create_dir_all(debug.join(".fingerprint"))?;
+        fs::create_dir_all(debug.join("incremental"))?;
+        let bin = debug.join("app.exe");
+        fs::write(&bin, b"exe")?;
+        remove_adopted_subdirs(&[("debug".into(), debug.clone())])?;
+        assert!(bin.is_file());
+        assert!(!debug.join("deps").exists());
+        assert!(!debug.join("build").exists());
+        assert!(!debug.join(".fingerprint").exists());
+        assert!(!debug.join("incremental").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_project_records_toolchain_key_from_rustc_info() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir)?;
+        let store = Store::temp_at(store_dir)?;
+        let proj = temp.path().join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(target.join("debug/deps"))?;
+        fs::write(proj.join("Cargo.toml"), "[package]\nname='app'\n")?;
+        fs::write(target.join("debug/deps/libapp.rlib"), vec![7u8; 1024])?;
+        let stdout = "rustc 1.93.0\ncommit-hash: deadbeef\n";
+        let rustc_info = json!({
+            "rustc_fingerprint": 1,
+            "outputs": {
+                "1": { "success": true, "stdout": stdout }
+            }
+        });
+        fs::write(
+            target.join(".rustc_info.json"),
+            serde_json::to_vec(&rustc_info)?,
+        )?;
+        let found = discover(std::slice::from_ref(&proj), 4)?;
+        assert_eq!(found.len(), 1);
+        let (skipped, _) = adopt_project(&store, &found[0], 1)?;
+        assert_eq!(skipped["action"], "skip_recent");
+        let (action, _) = adopt_project(&store, &found[0], 0)?;
+        assert_eq!(action["action"], "adopt");
+        let inv = store.inventories()?;
+        assert_eq!(inv.len(), 1);
+        assert_eq!(
+            inv[0].1.toolchain_key,
+            if crate::metadata::any_toolchain_env_set() {
+                None
+            } else {
+                crate::metadata::toolchain_key_from_rustc_info(&target, false)
+            }
+        );
+        if !crate::metadata::any_toolchain_env_set() {
+            assert!(inv[0].1.toolchain_key.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_is_locked_checks_profile_cargo_lock_and_packable_excludes_build() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let proj = temp.path().join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(target.join("debug/deps"))?;
+        fs::create_dir_all(target.join("debug/build"))?;
+        fs::write(proj.join("Cargo.toml"), "[package]\nname='app'\n")?;
+        fs::write(target.join("debug/deps/liba.rlib"), vec![1u8; 1024])?;
+        fs::write(target.join("debug/build/out"), vec![2u8; 4096])?;
+        let found = discover(std::slice::from_ref(&proj), 4)?;
+        assert_eq!(found[0].adoptable_bytes, 5120);
+        assert_eq!(found[0].packable_bytes, 1024);
+
+        let lock_path = target.join("debug/.cargo-lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        assert!(target_is_locked(&target)?);
+        drop(file);
+        assert!(!target_is_locked(&target)?);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path(), target.join("linked"))?;
+            assert!(target_is_locked(&target).is_err());
+        }
+        Ok(())
+    }
+}

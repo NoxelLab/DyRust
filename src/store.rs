@@ -1,0 +1,2225 @@
+use crate::{
+    CommandKind, auto, blob, cargo_home,
+    display::{self, ReportKind},
+    fs_util::{
+        available_space, ensure_dir, ensure_dir_create, ensure_regular, is_lock_held, is_plain,
+        is_plain_dir, now_secs, open_lock, open_lock_existing, open_lock_shared, project_missing,
+        read_json, remove_dir_all_safe, spawn_detached, try_open_lock_exclusive, valid_key,
+        write_json, write_json_atomic,
+    },
+    lockfile,
+    pack::{self, RestoreFilter, SlotArchive},
+    policy::{Policy, apply_policy_limits},
+    pool::PoolIndex,
+    settings,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const SLOT_STAGING: &str = ".dyrust-slot-";
+
+#[derive(Debug)]
+pub(crate) struct Reserve(pub(crate) &'static str);
+
+impl std::fmt::Display for Reserve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} volume below configured reserve", self.0)
+    }
+}
+
+impl std::error::Error for Reserve {}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Meta {
+    pub project: PathBuf,
+    pub target_dir: String,
+    pub slot: String,
+    pub last_used: u64,
+    pub builds: u64,
+    pub cost_ms: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    pub running: bool,
+    #[serde(default)]
+    pub recoverable: bool,
+    #[serde(default)]
+    pub lock_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_packages: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_members: Vec<String>,
+    #[serde(default)]
+    pub seeded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain_key: Option<String>,
+}
+
+impl Meta {
+    pub(crate) fn new(project: PathBuf, target_dir: String, slot: String) -> Self {
+        Self {
+            project,
+            target_dir,
+            slot,
+            last_used: now_secs(),
+            builds: 0,
+            cost_ms: 0,
+            bytes: 0,
+            running: false,
+            recoverable: true,
+            lock_hash: None,
+            lock_packages: Vec::new(),
+            workspace_members: Vec::new(),
+            seeded_bytes: 0,
+            toolchain_key: None,
+        }
+    }
+
+    pub(crate) fn id(&self) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &self.project,
+            &self.target_dir,
+            &self.slot,
+        ))?)))
+    }
+
+    pub(crate) fn recover(&mut self, slot: &Path) -> Result<()> {
+        if !self.running || !self.recoverable {
+            return Ok(());
+        }
+        let guard = match open_lock_existing(&slot.join("lease.lock")) {
+            Ok(file) => file,
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        if fs2::FileExt::try_lock_exclusive(&guard).is_err() {
+            return Ok(());
+        }
+        let child = slot.join("child.json");
+        match child.symlink_metadata() {
+            Ok(_) => {
+                let Ok(pid) = read_json::<u32>(&child) else {
+                    return Ok(());
+                };
+                if pid == 0 || !auto::process_gone(pid) {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let target = slot.join("target");
+                if is_plain_dir(&target) && crate::adopt::target_is_locked(&target).unwrap_or(true)
+                {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Ok(()),
+        }
+        self.running = false;
+        self.bytes = pack::size(&slot.join("target")).unwrap_or(0);
+        self.last_used = now_secs();
+        write_json(&slot.join("meta.json"), self)?;
+        if ensure_regular(&child).is_ok() {
+            let _ = fs::remove_file(child);
+        }
+        Ok(())
+    }
+
+    fn retention(&self) -> u128 {
+        let age = now_secs().saturating_sub(self.last_used) / 3600;
+        u128::from(self.cost_ms.clamp(1, 3_600_000)) * u128::from(self.builds.clamp(1, 16))
+            / u128::from(age.saturating_add(1))
+    }
+
+    pub(crate) fn expired(&self, days: Option<u64>) -> bool {
+        days.is_some_and(|d| now_secs().saturating_sub(self.last_used) >= d.saturating_mul(86_400))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CollectOpts<'a> {
+    pub apply: bool,
+    pub pack_days: Option<u64>,
+    pub cold_only: bool,
+    pub only_slot: Option<&'a str>,
+    pub prune: bool,
+    pub clear_pool: bool,
+    pub gc_exclusive: bool,
+    pub protected: Option<&'a Path>,
+}
+
+struct IdleSlot<'a> {
+    path: &'a Path,
+    meta: &'a Meta,
+    size: u64,
+    archived: bool,
+    orphaned: bool,
+    archive: Option<SlotArchive>,
+}
+
+pub(crate) struct Store {
+    pub configured: bool,
+    pub root: PathBuf,
+    pub slots: PathBuf,
+    pub objects: PathBuf,
+    pub gc_lock: PathBuf,
+    pub policy: Policy,
+    _guard: File,
+}
+
+static STORAGE_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn storage_base() -> Result<PathBuf> {
+    if let Some(path) = STORAGE_DIR_OVERRIDE.get() {
+        ensure!(path.is_absolute(), "DYRUST_STORAGE_DIR must be absolute");
+        return Ok(path.clone());
+    }
+    if let Some(path) = std::env::var_os("DYRUST_STORAGE_DIR") {
+        let path = PathBuf::from(path);
+        ensure!(path.is_absolute(), "DYRUST_STORAGE_DIR must be absolute");
+        return Ok(path);
+    }
+    Ok(std::env::home_dir()
+        .context("missing home directory")?
+        .join(".dyrust/storage"))
+}
+
+fn free_space_for(path: &Path) -> Option<u64> {
+    path.ancestors()
+        .find(|p| p.exists())
+        .and_then(|p| available_space(p).ok())
+}
+
+fn uninitialized_root() -> Result<Option<PathBuf>> {
+    let base = storage_base()?;
+    match base.symlink_metadata() {
+        Ok(m) => ensure!(is_plain(&m) && m.is_dir(), "unsafe storage base"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(base.join("managed-v1"))),
+        Err(e) => return Err(e.into()),
+    }
+    let root = base.join("managed-v1");
+    match root.symlink_metadata() {
+        Ok(m) => {
+            ensure!(is_plain(&m) && m.is_dir(), "unsafe managed directory");
+            Ok(None)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(root)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn inspect_readonly(settings: &settings::Settings) -> Result<Value> {
+    if let Some(root) = uninitialized_root()? {
+        let policy = Policy::built_in_defaults();
+        return Ok(json!({
+            "exists": false,
+            "root": root,
+            "policy": policy,
+            "settings": settings.report(policy.enabled),
+            "free_before_bytes": free_space_for(&root),
+            "total_logical_bytes": 0,
+            "saved_bytes": 0,
+            "saved_percent": 0.0,
+            "pool_crates": 0,
+            "pool_logical_bytes": 0,
+            "slots": [],
+            "actions": [],
+        }));
+    }
+    let mut store = Store::open()?;
+    store.apply_default_policy();
+    let mut info = store.collect(CollectOpts::default())?;
+    info["exists"] = json!(true);
+    info["settings"] = settings.report(store.policy.enabled);
+    Ok(info)
+}
+
+pub(crate) fn slot_staging_dir(slots: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(SLOT_STAGING)
+        .rand_bytes(12)
+        .tempdir_in(slots)?)
+}
+
+pub(crate) fn is_policy_disabled_readonly() -> Result<bool> {
+    let Ok(base) = storage_base() else {
+        return Ok(false);
+    };
+    let managed = base.join("managed-v1");
+    if !is_plain_dir(&base) || !is_plain_dir(&managed) {
+        return Ok(false);
+    }
+    let path = managed.join("policy.json");
+    match path.symlink_metadata() {
+        Ok(m) if is_plain(&m) && m.is_file() => Ok(!read_json::<Policy>(&path)?.enabled),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn has_slot_readonly(project: &Path, target_dir: &str, slot: &str) -> Result<bool> {
+    let Ok(base) = storage_base() else {
+        return Ok(false);
+    };
+    let managed = base.join("managed-v1");
+    let slots = managed.join("slots");
+    if !is_plain_dir(&base) || !is_plain_dir(&managed) || !is_plain_dir(&slots) {
+        return Ok(false);
+    }
+    let meta = Meta::new(project.to_owned(), target_dir.to_owned(), slot.to_owned());
+    Ok(slots.join(meta.id()?).try_exists()?)
+}
+
+fn cleanup_slot_temps(slots: &Path) -> Result<()> {
+    ensure_dir(slots)?;
+    for item in fs::read_dir(slots)? {
+        let item = item?;
+        if item
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix(SLOT_STAGING))
+            .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            let p = item.path();
+            pack::walk(&p, |_, _| Ok(()))?;
+            if let Err(err) = remove_dir_all_safe(&p) {
+                eprintln!("dyrust: deferred cleanup of {}: {err}", p.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    #[cfg(test)]
+    pub(crate) fn temp_at(root: PathBuf) -> Result<Self> {
+        let slots = root.join("slots");
+        let objects = root.join("objects");
+        if !slots.exists() {
+            fs::create_dir(&slots)?;
+        }
+        if !objects.exists() {
+            fs::create_dir(&objects)?;
+        }
+        let guard = open_lock(&root.join("lock"))?;
+        let gc_lock = root.join("gc.lock");
+        Ok(Self {
+            configured: false,
+            root,
+            slots,
+            objects,
+            gc_lock,
+            policy: Policy::built_in_defaults(),
+            _guard: guard,
+        })
+    }
+
+    pub(crate) fn open() -> Result<Self> {
+        let base = storage_base()?;
+        match base.symlink_metadata() {
+            Ok(m) => ensure!(is_plain(&m) && m.is_dir(), "unsafe storage base"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&base)?;
+                ensure_dir(&base)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let guard = open_lock(&base.join(".dyrust-storage.lock"))?;
+        let gc_lock = base.join(".dyrust-gc.lock");
+        let root = base.join("managed-v1");
+        let marker = root.join("owner");
+        if !root.try_exists()? {
+            fs::create_dir(&root)?;
+            if let Err(err) = write_json(&marker, &"dyrust-managed-v1") {
+                let _ = fs::remove_dir(&root);
+                return Err(err);
+            }
+        }
+        ensure_dir(&root)?;
+        ensure!(
+            read_json::<String>(&marker)? == "dyrust-managed-v1",
+            "unrecognized managed directory"
+        );
+        let slots = root.join("slots");
+        let objects = root.join("objects");
+        ensure_dir_create(&slots)?;
+        cleanup_slot_temps(&slots)?;
+        ensure_dir_create(&objects)?;
+        let config = root.join("policy.json");
+        let configured = config.try_exists()?;
+        let policy = if configured {
+            read_json(&config)?
+        } else {
+            Policy::default()
+        };
+        Ok(Self {
+            configured,
+            root,
+            slots,
+            objects,
+            gc_lock,
+            policy,
+            _guard: guard,
+        })
+    }
+
+    pub(crate) fn apply_default_policy(&mut self) {
+        if !self.configured {
+            self.policy = Policy::built_in_defaults();
+        }
+    }
+
+    pub(crate) fn recent(&self) -> bool {
+        read_json::<u64>(&self.root.join("last-auto.json"))
+            .is_ok_and(|t| now_secs().checked_sub(t).is_some_and(|age| age < 3600))
+    }
+
+    pub(crate) fn needs_maintenance(&self, measured: Option<u64>) -> bool {
+        if !self.recent() || self.low_free_space() {
+            return true;
+        }
+        if let Some(max) = self.policy.max_size {
+            if measured.is_some_and(|bytes| bytes >= max) {
+                return true;
+            }
+            if let Ok(slots) = self.inventories() {
+                let live_total = slots
+                    .iter()
+                    .fold(0u64, |acc, (_, m)| acc.saturating_add(m.bytes));
+                let cas_total = pack::size(&self.objects).unwrap_or(0);
+                if live_total.saturating_add(cas_total) >= max {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn inventories(&self) -> Result<Vec<(PathBuf, Meta)>> {
+        self.inventory_except(None)
+    }
+
+    pub(crate) fn inventory_except(&self, skip: Option<&Path>) -> Result<Vec<(PathBuf, Meta)>> {
+        let mut rows = Vec::new();
+        for item in fs::read_dir(&self.slots)? {
+            let item = item?;
+            let id = item.file_name();
+            if !id.to_str().is_some_and(valid_key) {
+                continue;
+            }
+            let slot = item.path();
+            if Some(slot.as_path()) == skip {
+                continue;
+            }
+            ensure_dir(&slot)?;
+            let mut meta: Meta = read_json(&slot.join("meta.json"))?;
+            ensure!(
+                id.to_str() == Some(&meta.id()?),
+                "managed slot identity mismatch"
+            );
+            meta.recover(&slot)?;
+            rows.push((slot, meta));
+        }
+        rows.sort_by_key(|(_, m)| (m.retention(), m.last_used));
+        Ok(rows)
+    }
+
+    fn external_object_refs(&self, skip: Option<&Path>) -> Result<HashSet<String>> {
+        let mut used = HashSet::new();
+        for (other, _) in self.inventory_except(skip)? {
+            if other.join("archive.json").try_exists()? {
+                for hash in SlotArchive::read(&other)?.all_hashes() {
+                    used.insert(hash);
+                }
+            }
+        }
+        let pool = PoolIndex::load(&self.root)?;
+        used.extend(pool.all_hashes());
+        Ok(used)
+    }
+
+    pub(crate) fn harvest_archive_to_pool(
+        &self,
+        archive: &SlotArchive,
+        meta: &Meta,
+    ) -> Result<bool> {
+        if self.policy.effective_pool_max_size() == 0 || meta.workspace_members.is_empty() {
+            return Ok(false);
+        }
+        let Some(expected_hash) = meta.lock_hash.as_deref() else {
+            return Ok(false);
+        };
+        let Some(lock_map) =
+            lockfile::verified_lock_package_map(&meta.project.join("Cargo.lock"), expected_hash)?
+        else {
+            return Ok(false);
+        };
+        if lock_map.is_empty() {
+            return Ok(false);
+        }
+        let members: HashSet<String> = meta.workspace_members.iter().cloned().collect();
+        let mut pool = PoolIndex::load(&self.root)?;
+        let changed = pool.harvest_archive(
+            archive,
+            &lock_map,
+            &members,
+            meta.toolchain_key.as_deref(),
+            &self.objects,
+        )?;
+        if changed {
+            pool.save(&self.root)?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn harvest_slot_to_pool(&self, slot: &Path, meta: &Meta) -> Result<bool> {
+        if self.policy.effective_pool_max_size() == 0 || meta.workspace_members.is_empty() {
+            return Ok(false);
+        }
+        let archive_path = slot.join("archive.json");
+        if !archive_path.try_exists()? {
+            return Ok(false);
+        }
+        let archive = SlotArchive::read(slot)?;
+        self.harvest_archive_to_pool(&archive, meta)
+    }
+
+    fn prune_unreferenced_objects(
+        &self,
+        slot: &Path,
+        mut candidates: HashSet<String>,
+        archive_path: &Path,
+        gc_exclusive: bool,
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let _gc = if gc_exclusive {
+            None
+        } else {
+            let Some(guard) = try_open_lock_exclusive(&self.gc_lock)? else {
+                return Ok(());
+            };
+            Some(guard)
+        };
+        if archive_path.try_exists()? {
+            for hash in SlotArchive::read(slot)?.all_hashes() {
+                candidates.remove(&hash);
+            }
+        }
+        for used in self.external_object_refs(Some(slot))? {
+            candidates.remove(&used);
+        }
+        for hash in candidates {
+            let path = self.objects.join(hash);
+            if ensure_regular(&path).is_ok() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_archived_buckets(&self, slot: &Path, filter: &RestoreFilter) -> Result<()> {
+        let archive_path = slot.join("archive.json");
+        if !archive_path.try_exists()? {
+            return Ok(());
+        }
+        let mut archive = SlotArchive::read(slot)?;
+        let dropped: Vec<String> = archive
+            .buckets
+            .keys()
+            .filter(|k| k.as_str() != pack::ROOT_BUCKET && filter.matches(k))
+            .cloned()
+            .collect();
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let mut candidates = HashSet::new();
+        for name in &dropped {
+            if let Some(manifest) = archive.buckets.remove(name) {
+                for e in manifest.entries.values() {
+                    if !e.hash.is_empty() {
+                        candidates.insert(e.hash.clone());
+                    }
+                }
+            }
+        }
+        pack::remove_index_buckets(slot, &dropped);
+        if archive.buckets.is_empty() {
+            fs::remove_file(&archive_path)?;
+        } else {
+            write_json_atomic(&archive_path, &archive, true)?;
+        }
+        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
+    }
+
+    pub(crate) fn clear_archived_buckets(&self, slot: &Path) -> Result<()> {
+        let archive_path = slot.join("archive.json");
+        if !archive_path.try_exists()? {
+            return Ok(());
+        }
+        let candidates = SlotArchive::read(slot)?.all_hashes();
+        fs::remove_file(&archive_path)?;
+        let index = slot.join("index.json");
+        if index.try_exists()? {
+            ensure_regular(&index)?;
+            let _ = fs::remove_file(index);
+        }
+        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
+    }
+
+    pub(crate) fn restore(&self, slot: &Path, filter: &RestoreFilter) -> Result<()> {
+        let archive_path = slot.join("archive.json");
+        if !archive_path.try_exists()? {
+            return Ok(());
+        }
+        let mut archive = SlotArchive::read(slot)?;
+        let mut candidates = HashSet::new();
+        if let Ok(meta) = read_json::<Meta>(&slot.join("meta.json"))
+            && meta.expired(self.policy.incremental_days)
+        {
+            let expired_inc: Vec<String> = archive
+                .buckets
+                .keys()
+                .filter(|k| pack::is_incremental_bucket(k))
+                .cloned()
+                .collect();
+            if !expired_inc.is_empty() {
+                let mut expired_candidates = HashSet::new();
+                for b in &expired_inc {
+                    if let Some(manifest) = archive.buckets.remove(b) {
+                        for e in manifest.entries.values() {
+                            if !e.hash.is_empty() {
+                                expired_candidates.insert(e.hash.clone());
+                            }
+                        }
+                    }
+                }
+                pack::remove_index_buckets(slot, &expired_inc);
+                if archive.buckets.is_empty() {
+                    fs::remove_file(&archive_path)?;
+                    return self.prune_unreferenced_objects(
+                        slot,
+                        expired_candidates,
+                        &archive_path,
+                        false,
+                    );
+                }
+                write_json_atomic(&archive_path, &archive, true)?;
+                self.prune_unreferenced_objects(slot, expired_candidates, &archive_path, false)?;
+            }
+        }
+        let selected: Vec<String> = archive
+            .buckets
+            .keys()
+            .filter(|name| filter.matches(name))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return self.prune_unreferenced_objects(slot, candidates, &archive_path, false);
+        }
+        for bucket in &selected {
+            for e in archive.buckets[bucket].entries.values() {
+                if !e.hash.is_empty() {
+                    candidates.insert(e.hash.clone());
+                }
+            }
+        }
+
+        if let Err(err) = pack::thaw_slot(slot, &self.objects, filter) {
+            let mut damaged_buckets = Vec::new();
+            for bucket in &selected {
+                let manifest = &archive.buckets[bucket];
+                let mut bucket_damaged = false;
+                for entry in manifest.entries.values().filter(|e| !e.hash.is_empty()) {
+                    match blob::verify_detailed(&self.objects, &entry.hash, entry.size) {
+                        blob::BlobCheck::Ok => {}
+                        blob::BlobCheck::Missing | blob::BlobCheck::SizeMismatch => {
+                            bucket_damaged = true;
+                        }
+                        blob::BlobCheck::Corrupt => {
+                            bucket_damaged = true;
+                            if let Ok(Some(_gc)) = try_open_lock_exclusive(&self.gc_lock) {
+                                let file = self.objects.join(&entry.hash);
+                                if ensure_regular(&file).is_ok() {
+                                    let quarantine = self.root.join("quarantine");
+                                    ensure_dir_create(&quarantine)?;
+                                    let dest = quarantine.join(format!(
+                                        "{}-{}",
+                                        entry.hash,
+                                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                                    ));
+                                    ensure!(!dest.try_exists()?, "quarantine collision");
+                                    fs::rename(file, dest)?;
+                                }
+                            }
+                        }
+                        blob::BlobCheck::TransientIo(io_err) => {
+                            return Err(err.context(format!(
+                                "transient I/O reading blob {}: {io_err}",
+                                entry.hash
+                            )));
+                        }
+                    }
+                }
+                if bucket_damaged {
+                    damaged_buckets.push(bucket.clone());
+                }
+            }
+            if damaged_buckets.is_empty() {
+                return Err(err);
+            }
+            if !archive_path.try_exists()? {
+                return Err(err);
+            }
+            let mut latest_archive = SlotArchive::read(slot)?;
+            let mut removed_any = false;
+            for bucket in &damaged_buckets {
+                if latest_archive.buckets.remove(bucket).is_some() {
+                    eprintln!("dyrust: damaged archive bucket `{bucket}` quarantined; rebuilding");
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                return Err(err);
+            }
+            pack::remove_index_buckets(slot, &damaged_buckets);
+            if latest_archive.buckets.is_empty() {
+                fs::remove_file(&archive_path)?;
+            } else {
+                write_json_atomic(&archive_path, &latest_archive, true)?;
+                if selected
+                    .iter()
+                    .any(|b| latest_archive.buckets.contains_key(b))
+                {
+                    pack::thaw_slot(slot, &self.objects, filter)?;
+                }
+            }
+        }
+        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
+    }
+
+    fn prune_archived_incrementals(
+        &self,
+        slot: &mut IdleSlot<'_>,
+        apply: bool,
+        apply_objects: bool,
+        refs: &mut BTreeMap<String, usize>,
+        plans: &mut Vec<Value>,
+    ) -> Result<u64> {
+        let Some(archive) = &mut slot.archive else {
+            return Ok(0);
+        };
+        let inc_buckets: Vec<String> = archive
+            .buckets
+            .keys()
+            .filter(|k| pack::is_incremental_bucket(k))
+            .cloned()
+            .collect();
+        if inc_buckets.is_empty() {
+            return Ok(0);
+        }
+        let mut reclaimed = 0u64;
+        let mut orphans = Vec::new();
+        for b in &inc_buckets {
+            if let Some(manifest) = archive.buckets.remove(b) {
+                plans.push(json!({
+                    "action": "incremental_archive",
+                    "path": format!("{}/{b}", slot.path.display()),
+                    "bytes": manifest.logical_bytes
+                }));
+                for e in manifest.entries.values().filter(|e| !e.hash.is_empty()) {
+                    if let Some(count) = refs.get_mut(&e.hash)
+                        && *count > 0
+                    {
+                        *count -= 1;
+                        if *count == 0 {
+                            orphans.push(e.hash.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if apply {
+            let archive_path = slot.path.join("archive.json");
+            pack::remove_index_buckets(slot.path, &inc_buckets);
+            if archive.buckets.is_empty() {
+                fs::remove_file(archive_path)?;
+            } else {
+                write_json_atomic(&archive_path, archive, true)?;
+            }
+        }
+        for hash in orphans {
+            reclaimed = reclaimed.saturating_add(remove_orphan_object(
+                &self.objects.join(&hash),
+                apply_objects,
+                plans,
+            )?);
+        }
+        Ok(reclaimed)
+    }
+
+    fn evict_slot(
+        &self,
+        slot: &IdleSlot<'_>,
+        action: &str,
+        apply: bool,
+        apply_objects: bool,
+        refs: &mut BTreeMap<String, usize>,
+        plans: &mut Vec<Value>,
+    ) -> Result<u64> {
+        plans.push(json!({"action": action, "path": slot.path, "bytes": slot.size}));
+        if apply {
+            remove_slot(slot.path)?;
+        }
+        let mut reclaimed = slot.size;
+        if let Some(archive) = &slot.archive {
+            for entry in archive
+                .buckets
+                .values()
+                .flat_map(|b| b.entries.values())
+                .filter(|e| !e.hash.is_empty())
+            {
+                let count = refs.get_mut(&entry.hash).context("missing reference")?;
+                *count -= 1;
+                if *count == 0 {
+                    reclaimed = reclaimed.saturating_add(remove_orphan_object(
+                        &self.objects.join(&entry.hash),
+                        apply_objects,
+                        plans,
+                    )?);
+                }
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    pub(crate) fn collect(&self, opts: CollectOpts<'_>) -> Result<Value> {
+        let _gc_guard = if opts.prune && opts.apply && !opts.gc_exclusive {
+            try_open_lock_exclusive(&self.gc_lock)?
+        } else {
+            None
+        };
+        let gc_held_exclusive = opts.gc_exclusive || _gc_guard.is_some();
+        let apply_objects = opts.apply && gc_held_exclusive;
+        let slots = self.inventories()?;
+        let mut plans = vec![];
+        let mut summary = vec![];
+        let stored = pack::size(&self.objects)?;
+        let quarantined = pack::size(&self.root.join("quarantine"))?;
+        let mut usage = stored.saturating_add(quarantined);
+        let mut total_logical = 0u64;
+        let mut refs = BTreeMap::<String, usize>::new();
+        let mut pool = if opts.prune && opts.apply {
+            PoolIndex::load(&self.root)?
+        } else {
+            PoolIndex::load(&self.root).unwrap_or_default()
+        };
+        for item in pool.profiles.values().flat_map(BTreeMap::values) {
+            for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
+                *refs.entry(e.hash.clone()).or_default() += 1;
+            }
+        }
+        let mut idle: Vec<IdleSlot<'_>> = vec![];
+        let mut busy = 0usize;
+        for (path, meta) in &slots {
+            let has_archive = path.join("archive.json").try_exists()?;
+            let archive = if has_archive {
+                Some(SlotArchive::read(path)?)
+            } else {
+                None
+            };
+            for item in archive
+                .iter()
+                .flat_map(|a| a.buckets.values())
+                .flat_map(|b| b.entries.values())
+                .filter(|e| !e.hash.is_empty())
+            {
+                *refs.entry(item.hash.clone()).or_default() += 1;
+            }
+            let is_protected = Some(path.as_path()) == opts.protected;
+            let slot_busy =
+                meta.running || (!is_protected && is_lock_held(&path.join("lease.lock")));
+            let active = slot_busy || is_protected;
+            let unpacked_bytes = if slot_busy {
+                busy += 1;
+                pack::size(&path.join("target")).unwrap_or(meta.bytes)
+            } else {
+                pack::size(&path.join("target"))?
+            };
+            let packed_logical_bytes = archive.as_ref().map_or(0, SlotArchive::logical_bytes);
+            let logical_bytes = unpacked_bytes.saturating_add(packed_logical_bytes);
+            let archived = has_archive && unpacked_bytes == 0;
+            let packed_profiles = archive
+                .as_ref()
+                .map(SlotArchive::profile_names)
+                .unwrap_or_default();
+            let unpacked_profiles = if slot_busy {
+                Vec::new()
+            } else {
+                pack::unpacked_profiles(&path.join("target")).unwrap_or_default()
+            };
+            let orphaned = project_missing(&meta.project);
+            usage = usage.saturating_add(unpacked_bytes);
+            total_logical = total_logical.saturating_add(logical_bytes);
+            summary.push(json!({
+                "project": meta.project,
+                "target_dir": meta.target_dir,
+                "slot": meta.slot,
+                "active": active,
+                "archived": archived,
+                "orphaned": orphaned,
+                "packed_profiles": packed_profiles,
+                "unpacked_profiles": unpacked_profiles,
+                "bytes": unpacked_bytes,
+                "logical_bytes": logical_bytes,
+                "seeded_bytes": meta.seeded_bytes,
+                "last_used": meta.last_used,
+                "builds": meta.builds,
+                "rebuild_ms": meta.cost_ms,
+            }));
+            if !active {
+                idle.push(IdleSlot {
+                    path,
+                    meta,
+                    size: unpacked_bytes,
+                    archived,
+                    orphaned,
+                    archive,
+                });
+            }
+        }
+        let saved_bytes = total_logical.saturating_sub(usage);
+        let saved_percent = if total_logical == 0 {
+            0.0
+        } else {
+            ((saved_bytes as f64 / total_logical as f64) * 1000.0).round() / 10.0
+        };
+        let free = available_space(&self.root)?;
+        let host_free = self
+            .policy
+            .host_volume
+            .as_ref()
+            .map(available_space)
+            .transpose()?;
+        let floor = self.policy.min_free_space.unwrap_or_default();
+        let free_deficit = floor
+            .saturating_sub(free)
+            .max(host_free.map_or(0, |hf| floor.saturating_sub(hf)));
+        let needed = usage
+            .saturating_sub(self.policy.max_size.unwrap_or(u64::MAX))
+            .max(free_deficit);
+        let mut reclaimed = 0u64;
+        let mut removed = HashSet::new();
+        let pool_crates_before = pool.crate_count();
+        let pool_logical_before = pool.total_logical_bytes();
+        let gc_deferred = opts.apply && opts.prune && !gc_held_exclusive;
+        if opts.prune && (!opts.apply || gc_held_exclusive) {
+            for slot in &idle {
+                if !slot.orphaned {
+                    continue;
+                }
+                reclaimed = reclaimed.saturating_add(self.evict_slot(
+                    slot,
+                    "evict_orphan",
+                    opts.apply,
+                    apply_objects,
+                    &mut refs,
+                    &mut plans,
+                )?);
+                removed.insert(slot.path);
+            }
+            for slot in &mut idle {
+                if removed.contains(slot.path)
+                    || !(slot.meta.expired(self.policy.incremental_days) || reclaimed < needed)
+                {
+                    continue;
+                }
+                if !slot.archived {
+                    let target = slot.path.join("target");
+                    for path in incremental(&target)? {
+                        let bytes = pack::size(&path)?;
+                        if bytes == 0 {
+                            continue;
+                        }
+                        plans.push(json!({"action": "incremental", "path": path, "bytes": bytes}));
+                        if opts.apply {
+                            remove_dir_all_safe(&path)?;
+                        }
+                        slot.size = slot.size.saturating_sub(bytes);
+                        reclaimed = reclaimed.saturating_add(bytes);
+                    }
+                }
+                reclaimed = reclaimed.saturating_add(self.prune_archived_incrementals(
+                    slot,
+                    opts.apply,
+                    apply_objects,
+                    &mut refs,
+                    &mut plans,
+                )?);
+            }
+            if !opts.apply || apply_objects {
+                for item in fs::read_dir(&self.objects)? {
+                    let path = item?.path();
+                    if let Some(k) = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| valid_key(s))
+                        && !refs.contains_key(k)
+                    {
+                        reclaimed = reclaimed.saturating_add(remove_orphan_object(
+                            &path,
+                            apply_objects,
+                            &mut plans,
+                        )?);
+                    }
+                }
+            }
+            for slot in &idle {
+                if removed.contains(slot.path)
+                    || (!slot.meta.expired(self.policy.inactive_days) && reclaimed >= needed)
+                {
+                    continue;
+                }
+                reclaimed = reclaimed.saturating_add(self.evict_slot(
+                    slot,
+                    "evict",
+                    opts.apply,
+                    apply_objects,
+                    &mut refs,
+                    &mut plans,
+                )?);
+                removed.insert(slot.path);
+            }
+            let pool_budget = if opts.clear_pool || reclaimed < needed {
+                0
+            } else {
+                self.policy.effective_pool_max_size()
+            };
+            let orphan_pool_hashes =
+                pool.evict_to_budget(pool_budget, &self.objects, &mut refs, &mut plans)?;
+            if opts.apply && pool.crate_count() != pool_crates_before {
+                pool.save(&self.root)?;
+            }
+            for hash in orphan_pool_hashes {
+                reclaimed = reclaimed.saturating_add(remove_orphan_object(
+                    &self.objects.join(&hash),
+                    apply_objects,
+                    &mut plans,
+                )?);
+            }
+            if opts.apply && opts.clear_pool {
+                crate::metadata::clear_cache(&self.root);
+            }
+        } else if gc_deferred {
+            for slot in &mut idle {
+                if removed.contains(slot.path)
+                    || slot.archived
+                    || !(slot.meta.expired(self.policy.incremental_days) || reclaimed < needed)
+                {
+                    continue;
+                }
+                let Ok(Some(_slot_lock)) = try_open_lock_exclusive(&slot.path.join("lease.lock"))
+                else {
+                    continue;
+                };
+                let target = slot.path.join("target");
+                for path in incremental(&target)? {
+                    let bytes = pack::size(&path)?;
+                    if bytes == 0 {
+                        continue;
+                    }
+                    plans.push(json!({"action": "incremental", "path": path, "bytes": bytes}));
+                    remove_dir_all_safe(&path)?;
+                    slot.size = slot.size.saturating_sub(bytes);
+                    reclaimed = reclaimed.saturating_add(bytes);
+                }
+            }
+        }
+        let (mut report_pool_crates, mut report_pool_logical) = if opts.apply {
+            (pool.crate_count(), pool.total_logical_bytes())
+        } else {
+            (pool_crates_before, pool_logical_before)
+        };
+        let mut harvested = false;
+        if opts.pack_days.is_some() {
+            for slot in idle {
+                if let Some(only) = opts.only_slot
+                    && slot.path.file_name().and_then(|s| s.to_str()) != Some(only)
+                {
+                    continue;
+                }
+                if removed.contains(slot.path) || !slot.meta.expired(opts.pack_days) {
+                    continue;
+                }
+                let target_bytes = if opts.cold_only {
+                    pack::cold_size(
+                        &slot.path.join("target"),
+                        slot.archive.as_ref().map(|a| &a.buckets),
+                    )?
+                } else {
+                    slot.size
+                };
+                if target_bytes == 0 {
+                    continue;
+                }
+                if !self.can_pack(target_bytes)? {
+                    plans.push(json!({"action": "skip_low_space", "path": slot.path}));
+                    continue;
+                }
+                if opts.apply {
+                    let Ok(Some(_slot_lock)) =
+                        try_open_lock_exclusive(&slot.path.join("lease.lock"))
+                    else {
+                        continue;
+                    };
+                    plans.push(json!({"action": "pack", "path": slot.path, "bytes": target_bytes}));
+                    let stats =
+                        pack::freeze_slot_filtered(slot.path, &self.objects, opts.cold_only)?;
+                    if !stats.replaced_hashes.is_empty() {
+                        self.prune_unreferenced_objects(
+                            slot.path,
+                            stats.replaced_hashes,
+                            &slot.path.join("archive.json"),
+                            gc_held_exclusive,
+                        )?;
+                    }
+                    if !opts.cold_only
+                        && matches!(self.harvest_slot_to_pool(slot.path, slot.meta), Ok(true))
+                    {
+                        harvested = true;
+                    }
+                    let meta_path = slot.path.join("meta.json");
+                    if let Ok(mut updated) = read_json::<Meta>(&meta_path) {
+                        updated.bytes = pack::size(&slot.path.join("target")).unwrap_or(0);
+                        let _ = write_json(&meta_path, &updated);
+                    }
+                } else {
+                    plans.push(json!({"action": "pack", "path": slot.path, "bytes": target_bytes}));
+                }
+            }
+        }
+        if harvested && let Ok(updated_pool) = PoolIndex::load(&self.root) {
+            report_pool_crates = updated_pool.crate_count();
+            report_pool_logical = updated_pool.total_logical_bytes();
+        }
+        Ok(json!({
+            "root": self.root,
+            "policy": self.policy,
+            "slots": summary,
+            "active_excluded": busy,
+            "quarantine_bytes": quarantined,
+            "before_bytes": usage,
+            "total_logical_bytes": total_logical,
+            "saved_bytes": saved_bytes,
+            "saved_percent": saved_percent,
+            "objects_bytes": stored,
+            "pool_crates": report_pool_crates,
+            "pool_logical_bytes": report_pool_logical,
+            "free_before_bytes": free,
+            "host_free_bytes": host_free,
+            "requested_bytes": needed,
+            "planned_removal_bytes": reclaimed,
+            "free_after_bytes": available_space(&self.root)?,
+            "applied": opts.apply,
+            "gc_deferred": gc_deferred,
+            "actions": plans
+        }))
+    }
+
+    pub(crate) fn can_pack(&self, size: u64) -> Result<bool> {
+        can_pack_at(&self.root, self.policy.host_volume.as_deref(), size)
+    }
+
+    pub(crate) fn pack_test(&self, slot: &Path, meta: &Meta, size: u64) -> Result<()> {
+        if size > 0
+            && self.can_pack(size)?
+            && !self
+                .inventory_except(Some(slot))?
+                .iter()
+                .any(|(_, m)| m.running)
+        {
+            let stats = pack::freeze_slot_filtered(slot, &self.objects, false)?;
+            if !stats.replaced_hashes.is_empty() {
+                self.prune_unreferenced_objects(
+                    slot,
+                    stats.replaced_hashes,
+                    &slot.join("archive.json"),
+                    false,
+                )?;
+            }
+            let _ = self.harvest_slot_to_pool(slot, meta);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn low_free_space(&self) -> bool {
+        let Some(min) = self.policy.min_free_space else {
+            return false;
+        };
+        let free = available_space(&self.root).ok();
+        let host = self
+            .policy
+            .host_volume
+            .as_ref()
+            .and_then(|p| available_space(p).ok());
+        free.is_some_and(|f| f < min) || host.is_some_and(|f| f < min)
+    }
+
+    pub(crate) fn maintain(&self, protected: Option<&Path>, completed: bool) -> Result<()> {
+        if !self.policy.enabled {
+            return Ok(());
+        }
+        let result = self.collect(CollectOpts {
+            apply: true,
+            pack_days: self.policy.cold_days,
+            prune: true,
+            protected,
+            ..Default::default()
+        })?;
+        let mut remaining = result["requested_bytes"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_sub(result["planned_removal_bytes"].as_u64().unwrap_or_default());
+        if completed
+            && remaining > 0
+            && let Some(path) = protected
+            && is_plain_dir(path)
+            && let Ok(Some(_slot_lock)) = try_open_lock_exclusive(&path.join("lease.lock"))
+            && read_json::<Meta>(&path.join("meta.json")).is_ok_and(|m| !m.running)
+        {
+            for inc in incremental(&path.join("target"))? {
+                let bytes = pack::size(&inc)?;
+                remove_dir_all_safe(&inc)?;
+                remaining = remaining.saturating_sub(bytes);
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining > 0 {
+            eprintln!("dyrust: budget cannot be met with idle targets alone");
+        }
+        let gc_deferred = result["gc_deferred"] == true;
+        if completed && !(gc_deferred && remaining > 0) {
+            write_json(&self.root.join("last-auto.json"), &now_secs())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn incremental(target: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for (bucket, root, files_only) in pack::discover_live_buckets(target)? {
+        if files_only || bucket == pack::ROOT_BUCKET || bucket == "doc" || bucket.ends_with("/doc")
+        {
+            continue;
+        }
+        let candidate = root.join("incremental");
+        if is_plain_dir(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    Ok(dirs)
+}
+
+pub(crate) fn remove_orphan_object(
+    path: &Path,
+    apply: bool,
+    plans: &mut Vec<Value>,
+) -> Result<u64> {
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    let bytes = ensure_regular(path)?.len();
+    if apply {
+        fs::remove_file(path)?;
+    }
+    plans.push(json!({"action": "orphan", "path": path, "bytes": bytes}));
+    Ok(bytes)
+}
+
+pub(crate) fn remove_slot(slot: &Path) -> Result<()> {
+    ensure_dir(slot)?;
+    pack::walk(slot, |_, _| Ok(()))?;
+    let parent = slot.parent().context("missing slots parent")?;
+    let trash = slot_staging_dir(parent)?;
+    let moved = trash.path().join("slot");
+    pack::publish_directory(slot, &moved)?;
+    remove_dir_all_safe(&moved)?;
+    Ok(())
+}
+
+fn spawn_self_detached(args: &[&str]) -> Result<u32> {
+    let exe = std::env::current_exe()?;
+    ensure_regular(&exe)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    spawn_detached(&mut cmd)
+}
+
+pub(crate) fn spawn_background_slot_pack(slot_id: &str) -> Result<u32> {
+    spawn_self_detached(&[
+        "pack",
+        "--apply",
+        "--if-enabled",
+        "--min-age-days",
+        "0",
+        "--slot-id",
+        slot_id,
+    ])
+}
+
+pub(crate) fn spawn_background_maintain() -> Result<u32> {
+    spawn_self_detached(&["prune", "--apply", "--if-enabled"])
+}
+
+fn can_pack_at(root: &Path, host_volume: Option<&Path>, size: u64) -> Result<bool> {
+    let host = host_volume
+        .map(available_space)
+        .transpose()?
+        .unwrap_or(u64::MAX);
+    Ok(available_space(root)?.min(host) >= estimated_pack_bytes(size))
+}
+
+struct PackUnlockedOpts<'a> {
+    gc_lock_path: &'a Path,
+    min_age_days: u64,
+    cold_only: bool,
+    only_slot: Option<&'a str>,
+    host_volume_override: Option<PathBuf>,
+    pool_max_size_override: Option<u64>,
+    require_enabled: bool,
+}
+
+struct PackUnlockedOutcome {
+    plans: Vec<Value>,
+    harvested: bool,
+}
+
+fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome> {
+    let gc_shared = open_lock_shared(opts.gc_lock_path)?;
+    let mut store = Store::open()?;
+    store.apply_default_policy();
+    if opts.require_enabled && !store.policy.enabled {
+        return Ok(PackUnlockedOutcome {
+            plans: Vec::new(),
+            harvested: false,
+        });
+    }
+    let root = store.root.clone();
+    let objects = store.objects.clone();
+    let host_volume = opts
+        .host_volume_override
+        .or_else(|| store.policy.host_volume.clone());
+    let mut plans = Vec::new();
+    let mut candidates = Vec::new();
+    for (slot_path, meta) in store.inventories()? {
+        if let Some(only) = opts.only_slot
+            && slot_path.file_name().and_then(|s| s.to_str()) != Some(only)
+        {
+            continue;
+        }
+        if meta.running
+            || is_lock_held(&slot_path.join("lease.lock"))
+            || !meta.expired(Some(opts.min_age_days))
+        {
+            continue;
+        }
+        let archive = if slot_path.join("archive.json").try_exists()? {
+            SlotArchive::read(&slot_path).ok()
+        } else {
+            None
+        };
+        let target_bytes = if opts.cold_only {
+            pack::cold_size(
+                &slot_path.join("target"),
+                archive.as_ref().map(|a| &a.buckets),
+            )?
+        } else {
+            pack::size(&slot_path.join("target"))?
+        };
+        if target_bytes == 0 {
+            continue;
+        }
+        if !can_pack_at(&root, host_volume.as_deref(), target_bytes)? {
+            plans.push(json!({"action": "skip_low_space", "path": slot_path}));
+            continue;
+        }
+        candidates.push(slot_path);
+    }
+    drop(store);
+
+    let mut replaced_by_slot: Vec<(PathBuf, HashSet<String>)> = Vec::new();
+    let mut harvested = false;
+    for slot_path in candidates {
+        if !is_plain_dir(&slot_path) {
+            continue;
+        }
+        let lease_lock = match try_open_lock_exclusive(&slot_path.join("lease.lock")) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => continue,
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let meta_path = slot_path.join("meta.json");
+        let Ok(mut current_meta) = read_json::<Meta>(&meta_path) else {
+            continue;
+        };
+        if current_meta.running || !current_meta.expired(Some(opts.min_age_days)) {
+            continue;
+        }
+        let existing_archive = if slot_path.join("archive.json").try_exists()? {
+            SlotArchive::read(&slot_path).ok()
+        } else {
+            None
+        };
+        let actual_bytes = if opts.cold_only {
+            pack::cold_size(
+                &slot_path.join("target"),
+                existing_archive.as_ref().map(|a| &a.buckets),
+            )?
+        } else {
+            pack::size(&slot_path.join("target"))?
+        };
+        if actual_bytes == 0 {
+            continue;
+        }
+        if !can_pack_at(&root, host_volume.as_deref(), actual_bytes)? {
+            plans.push(json!({"action": "skip_low_space", "path": slot_path}));
+            continue;
+        }
+        let stats = pack::freeze_slot_filtered(&slot_path, &objects, opts.cold_only)?;
+        current_meta.bytes = pack::size(&slot_path.join("target")).unwrap_or(0);
+        let _ = write_json(&meta_path, &current_meta);
+        let archive_for_pool = if !opts.cold_only
+            && !current_meta.workspace_members.is_empty()
+            && slot_path.join("archive.json").try_exists()?
+        {
+            SlotArchive::read(&slot_path).ok()
+        } else {
+            None
+        };
+        drop(lease_lock);
+
+        plans.push(json!({"action": "pack", "path": slot_path, "bytes": actual_bytes}));
+        if !stats.replaced_hashes.is_empty() {
+            replaced_by_slot.push((slot_path.clone(), stats.replaced_hashes));
+        }
+        if let Some(archive) = archive_for_pool {
+            let mut store = Store::open()?;
+            store.apply_default_policy();
+            if opts.require_enabled && !store.policy.enabled {
+                break;
+            }
+            if let Some(cap) = opts.pool_max_size_override {
+                store.policy.pool_max_size = Some(cap);
+            }
+            if matches!(
+                store.harvest_archive_to_pool(&archive, &current_meta),
+                Ok(true)
+            ) {
+                harvested = true;
+            }
+        }
+    }
+    drop(gc_shared);
+
+    if !replaced_by_slot.is_empty() {
+        let store = Store::open()?;
+        for (slot_path, hashes) in replaced_by_slot {
+            let _ = store.prune_unreferenced_objects(
+                &slot_path,
+                hashes,
+                &slot_path.join("archive.json"),
+                false,
+            );
+        }
+    }
+    Ok(PackUnlockedOutcome { plans, harvested })
+}
+
+fn execute_pack_apply(
+    min_age_days: u64,
+    cold_only: bool,
+    only_slot: Option<&str>,
+    require_enabled: bool,
+) -> Result<(PathBuf, Value)> {
+    let init = Store::open()?;
+    let gc_lock_path = init.gc_lock.clone();
+    let root = init.root.clone();
+    drop(init);
+
+    let outcome = pack_slots_unlocked(PackUnlockedOpts {
+        gc_lock_path: &gc_lock_path,
+        min_age_days,
+        cold_only,
+        only_slot,
+        host_volume_override: None,
+        pool_max_size_override: None,
+        require_enabled,
+    })?;
+    let mut after = Store::open()?;
+    after.apply_default_policy();
+    let mut report = after.collect(CollectOpts::default())?;
+    report["applied"] = json!(true);
+    report["actions"] = json!(outcome.plans);
+    Ok((root, report))
+}
+
+fn merge_cargo_cache_report(report: &mut Value, cache: Value) {
+    let extra = cache["planned_removal_bytes"].as_u64().unwrap_or(0);
+    report["planned_removal_bytes"] = json!(
+        report["planned_removal_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(extra)
+    );
+    if let (Some(actions), Some(cache_actions)) = (
+        report["actions"].as_array_mut(),
+        cache["actions"].as_array(),
+    ) {
+        actions.extend(cache_actions.iter().cloned());
+    }
+    report["cargo_cache"] = cache;
+}
+
+pub(crate) fn execute(command: CommandKind) -> Result<i32> {
+    if let CommandKind::Prune {
+        storage_dir: Some(dir),
+        ..
+    } = &command
+    {
+        ensure!(dir.is_absolute(), "DYRUST_STORAGE_DIR must be absolute");
+        let _ = STORAGE_DIR_OVERRIDE.set(dir.clone());
+    }
+    if let CommandKind::Pack {
+        if_enabled: true,
+        json,
+        ..
+    } = &command
+        && (!settings::Settings::load()?.enabled
+            || uninitialized_root()?.is_some()
+            || is_policy_disabled_readonly()?)
+    {
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"skipped": true}))?
+            );
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Pack {
+        apply: true,
+        min_age_days,
+        cold_only,
+        background: true,
+        slot_id,
+        if_enabled,
+        json,
+        ..
+    } = &command
+    {
+        let age = min_age_days.to_string();
+        let mut args = vec!["pack", "--apply", "--min-age-days", &age];
+        if *if_enabled {
+            args.push("--if-enabled");
+        }
+        if *cold_only {
+            args.push("--cold-only");
+        }
+        if let Some(id) = slot_id {
+            args.push("--slot-id");
+            args.push(id);
+        }
+        let pid = spawn_self_detached(&args)?;
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "background": true,
+                    "pid": pid,
+                    "applied": false,
+                    "cold_only": cold_only,
+                    "slot_id": slot_id,
+                }))?
+            );
+        } else {
+            println!("Started background pack (pid {pid})");
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Prune {
+        if_enabled: true,
+        json,
+        ..
+    } = &command
+        && (!settings::Settings::load()?.enabled
+            || uninitialized_root()?.is_some()
+            || is_policy_disabled_readonly()?)
+    {
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"skipped": true}))?
+            );
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Prune {
+        limits,
+        cargo_cache: true,
+        all: false,
+        if_enabled: false,
+        apply,
+        json,
+        ..
+    } = &command
+        && !limits.any_limit_set()
+    {
+        let cache = cargo_home::prune_cache(*apply)?;
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&cache)?);
+        } else {
+            print!("{}", display::render_cargo_cache_prune(&cache));
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Policy {
+        limits,
+        background_pack: false,
+        sync_pack: false,
+        disable: false,
+        reset: false,
+        json,
+    } = &command
+        && !limits.any_limit_set()
+        && let Some(root) = uninitialized_root()?
+    {
+        let policy = Policy::built_in_defaults();
+        let report = json!({ "root": root, "policy": policy, "exists": false });
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", display::render(ReportKind::Policy, &root, &report));
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Pack {
+        apply: true,
+        min_age_days,
+        cold_only,
+        background: false,
+        slot_id,
+        if_enabled,
+        json,
+        ..
+    } = &command
+    {
+        let (root, report) =
+            execute_pack_apply(*min_age_days, *cold_only, slot_id.as_deref(), *if_enabled)?;
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", display::render(ReportKind::Pack, &root, &report));
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Prune {
+        apply: true,
+        if_enabled: true,
+        json,
+        ..
+    } = &command
+    {
+        let mut check = Store::open()?;
+        check.apply_default_policy();
+        if !check.policy.enabled {
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"skipped": true}))?
+                );
+            }
+            return Ok(0);
+        }
+    }
+    let _gc_ex = if matches!(command, CommandKind::Prune { apply: true, .. }) {
+        let init = Store::open()?;
+        let gc_path = init.gc_lock.clone();
+        drop(init);
+        Some(open_lock(&gc_path)?)
+    } else {
+        None
+    };
+    let mut store = Store::open()?;
+    if let CommandKind::Prune {
+        if_enabled: true,
+        json,
+        ..
+    } = &command
+    {
+        store.apply_default_policy();
+        if !store.policy.enabled {
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"skipped": true}))?
+                );
+            }
+            return Ok(0);
+        }
+    }
+    let (kind, report, json) = match command {
+        CommandKind::Pack {
+            apply,
+            min_age_days,
+            cold_only,
+            slot_id,
+            if_enabled,
+            json,
+            ..
+        } => {
+            store.apply_default_policy();
+            if if_enabled && !store.policy.enabled {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"skipped": true}))?
+                    );
+                }
+                return Ok(0);
+            }
+            (
+                ReportKind::Pack,
+                store.collect(CollectOpts {
+                    apply,
+                    pack_days: Some(min_age_days),
+                    cold_only,
+                    only_slot: slot_id.as_deref(),
+                    ..Default::default()
+                })?,
+                json,
+            )
+        }
+        CommandKind::Prune {
+            apply,
+            limits,
+            cargo_cache,
+            all,
+            if_enabled,
+            json,
+            ..
+        } => {
+            if all {
+                store.policy = Policy {
+                    enabled: true,
+                    inactive_days: Some(0),
+                    ..Policy::default()
+                };
+            } else if limits.any_retention_limit_set() || limits.pool_max_size.is_some() {
+                store.policy = Policy::default();
+                store.policy.merge(limits)?;
+            } else if limits.host_volume.is_some() {
+                store.apply_default_policy();
+                store.policy.merge(limits)?;
+            } else {
+                store.apply_default_policy();
+            }
+            if apply {
+                let mut report = store.collect(CollectOpts {
+                    apply: true,
+                    pack_days: None,
+                    prune: true,
+                    clear_pool: all,
+                    gc_exclusive: true,
+                    ..Default::default()
+                })?;
+                let pack_days = if all { None } else { store.policy.cold_days };
+                let host_volume = store.policy.host_volume.clone();
+                let pool_max_size = store.policy.effective_pool_max_size();
+                let root = store.root.clone();
+                let gc_path = store.gc_lock.clone();
+                let initial_last_auto = if if_enabled {
+                    read_json::<u64>(&store.root.join("last-auto.json")).ok()
+                } else {
+                    None
+                };
+                drop(store);
+                drop(_gc_ex);
+                if let Some(days) = pack_days {
+                    let outcome = pack_slots_unlocked(PackUnlockedOpts {
+                        gc_lock_path: &gc_path,
+                        min_age_days: days,
+                        cold_only: false,
+                        only_slot: None,
+                        host_volume_override: host_volume,
+                        pool_max_size_override: Some(pool_max_size),
+                        require_enabled: if_enabled,
+                    })?;
+                    if let Some(actions) = report["actions"].as_array_mut() {
+                        actions.extend(outcome.plans);
+                    }
+                    if outcome.harvested
+                        && let Ok(updated_pool) = PoolIndex::load(&root)
+                    {
+                        report["pool_crates"] = json!(updated_pool.crate_count());
+                        report["pool_logical_bytes"] = json!(updated_pool.total_logical_bytes());
+                    }
+                    report["free_after_bytes"] = json!(available_space(&root)?);
+                }
+                if if_enabled && let Ok(mut after) = Store::open() {
+                    after.apply_default_policy();
+                    if after.policy.enabled
+                        && read_json::<u64>(&after.root.join("last-auto.json")).ok()
+                            == initial_last_auto
+                    {
+                        let _ = write_json(&after.root.join("last-auto.json"), &now_secs());
+                    }
+                }
+                if cargo_cache {
+                    merge_cargo_cache_report(&mut report, cargo_home::prune_cache(true)?);
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", display::render(ReportKind::Prune, &root, &report));
+                }
+                return Ok(0);
+            }
+            let mut report = store.collect(CollectOpts {
+                apply: false,
+                pack_days: store.policy.cold_days,
+                prune: true,
+                clear_pool: all,
+                ..Default::default()
+            })?;
+            if cargo_cache {
+                merge_cargo_cache_report(&mut report, cargo_home::prune_cache(false)?);
+            }
+            (ReportKind::Prune, report, json)
+        }
+        CommandKind::Policy {
+            limits,
+            background_pack,
+            sync_pack,
+            disable,
+            reset,
+            json,
+        } => {
+            let bg_mode = if background_pack {
+                Some(true)
+            } else if sync_pack {
+                Some(false)
+            } else {
+                None
+            };
+            if disable {
+                store.apply_default_policy();
+                store.policy.enabled = false;
+                write_json(&store.root.join("policy.json"), &store.policy)?;
+            } else if reset {
+                let config = store.root.join("policy.json");
+                if config.try_exists()? {
+                    ensure_regular(&config)?;
+                    fs::remove_file(config)?;
+                }
+                store.configured = false;
+                store.policy = Policy::built_in_defaults();
+            } else if limits.any_limit_set() || bg_mode.is_some() {
+                apply_policy_limits(&mut store.policy, store.configured, limits, bg_mode)?;
+                write_json(&store.root.join("last-auto.json"), &0_u64)?;
+                write_json(&store.root.join("policy.json"), &store.policy)?;
+            } else {
+                store.apply_default_policy();
+            }
+            (
+                ReportKind::Policy,
+                json!({"root": store.root, "policy": store.policy}),
+                json,
+            )
+        }
+        _ => unreachable!(),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", display::render(kind, &store.root, &report));
+    }
+    Ok(0)
+}
+
+fn estimated_pack_bytes(size: u64) -> u64 {
+    if size <= (4 << 20) {
+        size.saturating_add(1 << 20)
+    } else {
+        (size / 2).saturating_add(16 << 20)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_pack_estimates_scratch_without_blocking_on_min_free_space() -> Result<()> {
+        assert_eq!(estimated_pack_bytes(1024), 1024 + (1 << 20));
+        assert_eq!(estimated_pack_bytes(4 << 20), 5 << 20);
+        assert_eq!(estimated_pack_bytes(100 << 20), 66 << 20);
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_owned();
+        let slots = root.join("slots");
+        let objects = root.join("objects");
+        fs::create_dir(&slots)?;
+        fs::create_dir(&objects)?;
+        let guard = open_lock(&root.join("lock"))?;
+        let gc_lock = root.join("gc.lock");
+        let store = Store {
+            configured: true,
+            root,
+            slots,
+            objects,
+            gc_lock,
+            policy: Policy {
+                enabled: true,
+                min_free_space: Some(u64::MAX),
+                ..Policy::default()
+            },
+            _guard: guard,
+        };
+        assert!(store.can_pack(1024)?);
+        assert!(!store.can_pack(u64::MAX)?);
+        Ok(())
+    }
+
+    fn temp_store() -> Result<(tempfile::TempDir, Store)> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::temp_at(temp.path().to_owned())?;
+        Ok((temp, store))
+    }
+
+    #[test]
+    fn needs_maintenance_checks_combined_max_size_even_when_unconfigured() -> Result<()> {
+        let (_temp, mut store) = temp_store()?;
+        write_json(&store.root.join("last-auto.json"), &now_secs())?;
+        store.policy.min_free_space = None;
+        store.policy.max_size = Some(1000);
+        for (name, bytes) in [("p1", 600u64), ("p2", 600u64)] {
+            let mut meta = Meta::new(
+                store.root.join(name),
+                store.root.join(name).to_string_lossy().into_owned(),
+                "default".into(),
+            );
+            meta.bytes = bytes;
+            let slot = store.slots.join(meta.id()?);
+            fs::create_dir(&slot)?;
+            write_json(&slot.join("meta.json"), &meta)?;
+        }
+        assert!(!store.configured);
+        assert!(store.needs_maintenance(Some(600)));
+        store.policy.max_size = Some(1500);
+        assert!(!store.needs_maintenance(Some(600)));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_discovers_custom_profiles_under_triples() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let plain_inc = target.join("debug/incremental");
+        let triple_inc = target.join("x86_64-unknown-linux-gnu/custom/incremental");
+        fs::create_dir_all(&plain_inc)?;
+        fs::create_dir_all(target.join("x86_64-unknown-linux-gnu/custom/deps"))?;
+        fs::create_dir_all(&triple_inc)?;
+        fs::create_dir_all(target.join("doc/incremental"))?;
+        let found = incremental(&target)?;
+        assert_eq!(found, vec![plain_inc, triple_inc]);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_drops_expired_incremental_bucket_without_decompressing() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let mut meta = Meta::new(
+            store.root.join("proj"),
+            store
+                .root
+                .join("proj/target")
+                .to_string_lossy()
+                .into_owned(),
+            "default".to_owned(),
+        );
+        meta.last_used = now_secs().saturating_sub(10 * 86_400);
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug/deps"))?;
+        fs::create_dir_all(slot.join("target/debug/incremental"))?;
+        fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+        fs::write(slot.join("target/debug/incremental/old"), vec![2u8; 4096])?;
+        write_json(&slot.join("meta.json"), &meta)?;
+        pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+        let filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_host_for_targets: true,
+        };
+        store.restore(&slot, &filter)?;
+        assert!(slot.join("target/debug/deps/a.rlib").is_file());
+        assert!(!slot.join("target/debug/incremental").exists());
+        assert!(!slot.join("archive.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_slot_temps_and_remove_slot_leave_no_residues() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let stale = store.slots.join(format!("{SLOT_STAGING}123456789abc"));
+        let keep = store.slots.join("other-dir");
+        fs::create_dir_all(stale.join("target"))?;
+        fs::write(stale.join("meta.json"), b"{}")?;
+        fs::create_dir(&keep)?;
+        cleanup_slot_temps(&store.slots)?;
+        assert!(!stale.exists());
+        assert!(keep.is_dir());
+
+        let meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug"))?;
+        fs::write(slot.join("target/debug/a"), b"x")?;
+        fs::write(slot.join(".tmpabcdef"), b"partial")?;
+        write_json(&slot.join("meta.json"), &meta)?;
+        remove_slot(&slot)?;
+        assert!(!slot.exists());
+        assert!(store.inventories()?.is_empty());
+        assert!(
+            fs::read_dir(&store.slots)?
+                .filter_map(Result::ok)
+                .all(|e| e.file_name() == "other-dir")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_archived_buckets_removes_only_matching_buckets_and_unreferenced_blobs() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug/deps"))?;
+        fs::create_dir_all(slot.join("target/release/deps"))?;
+        fs::write(
+            slot.join("target/CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
+        fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+        fs::write(slot.join("target/release/deps/b.rlib"), vec![2u8; 4096])?;
+        write_json(&slot.join("meta.json"), &meta)?;
+        pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+        let before = SlotArchive::read(&slot)?;
+        let release_hash = before.buckets["release"].entries["deps/b.rlib"]
+            .hash
+            .clone();
+        let debug_hash = before.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+
+        let filter = RestoreFilter::Profiles {
+            profile: Some("release".into()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_host_for_targets: true,
+        };
+        store.drop_archived_buckets(&slot, &filter)?;
+
+        let after = SlotArchive::read(&slot)?;
+        assert!(!after.buckets.contains_key("release"));
+        assert!(after.buckets.contains_key("debug"));
+        assert!(after.buckets.contains_key(pack::ROOT_BUCKET));
+        assert!(!store.objects.join(release_hash).exists());
+        assert!(store.objects.join(debug_hash).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_gc_and_lease_locks_do_not_block_status_or_skip_unsafe_gc() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target"))?;
+        write_json(&slot.join("meta.json"), &meta)?;
+
+        let blob_hash = "a".repeat(64);
+        let blob_path = store.objects.join(&blob_hash);
+        fs::write(&blob_path, b"keep")?;
+
+        let _gc_sh = open_lock_shared(&store.gc_lock)?;
+        let _lease_ex = open_lock(&slot.join("lease.lock"))?;
+
+        let report = store.collect(CollectOpts::default())?;
+        assert_eq!(report["slots"][0]["active"], true);
+        let candidates: HashSet<String> = [blob_hash.clone()].into_iter().collect();
+        store.prune_unreferenced_objects(
+            &slot,
+            candidates.clone(),
+            &slot.join("archive.json"),
+            false,
+        )?;
+        assert!(blob_path.exists());
+        store.prune_unreferenced_objects(&slot, candidates, &slot.join("archive.json"), true)?;
+        assert!(!blob_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recover_clears_running_slot_when_child_json_missing_and_lock_free() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let mut meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.running = true;
+        meta.recoverable = true;
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target"))?;
+        fs::write(slot.join("lease.lock"), b"")?;
+        write_json(&slot.join("meta.json"), &meta)?;
+
+        meta.recover(&slot)?;
+        assert!(!meta.running);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_protects_running_slot_when_child_json_missing_and_target_locked() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let mut meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.running = true;
+        meta.recoverable = true;
+        let slot = store.slots.join(meta.id()?);
+        let debug_dir = slot.join("target/debug");
+        fs::create_dir_all(&debug_dir)?;
+        fs::write(slot.join("lease.lock"), b"")?;
+        write_json(&slot.join("meta.json"), &meta)?;
+        let _cargo_lock = open_lock(&debug_dir.join(".cargo-lock"))?;
+
+        meta.recover(&slot)?;
+        assert!(meta.running);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_size_mismatch_does_not_quarantine_healthy_shared_blob() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let meta = Meta::new(
+            store.root.join("p"),
+            store.root.join("p/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug/deps"))?;
+        fs::write(slot.join("target/debug/deps/a.rlib"), vec![3u8; 64])?;
+        write_json(&slot.join("meta.json"), &meta)?;
+        pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+        let meta2 = Meta::new(
+            store.root.join("p2"),
+            store.root.join("p2/target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        let slot2 = store.slots.join(meta2.id()?);
+        fs::create_dir_all(slot2.join("target/debug/deps"))?;
+        fs::write(slot2.join("target/debug/deps/a.rlib"), vec![3u8; 64])?;
+        write_json(&slot2.join("meta.json"), &meta2)?;
+        pack::freeze_slot_filtered(&slot2, &store.objects, false)?;
+
+        let mut archive = SlotArchive::read(&slot)?;
+        let hash = archive.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+        archive
+            .buckets
+            .get_mut("debug")
+            .unwrap()
+            .entries
+            .get_mut("deps/a.rlib")
+            .unwrap()
+            .size = 128;
+        write_json(&slot.join("archive.json"), &archive)?;
+
+        store.restore(&slot, &RestoreFilter::All)?;
+        assert!(store.objects.join(&hash).exists());
+        assert!(!store.root.join("quarantine").exists());
+        assert!(!slot.join("archive.json").exists());
+        store.restore(&slot2, &RestoreFilter::All)?;
+        assert!(slot2.join("target/debug/deps/a.rlib").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn collect_defers_eviction_and_pool_gc_when_gc_shared_lock_is_held() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let mut meta = Meta::new(
+            store.root.join("missing-proj"),
+            store
+                .root
+                .join("missing-proj/target")
+                .to_string_lossy()
+                .into_owned(),
+            "default".into(),
+        );
+        meta.last_used = 0;
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug/deps"))?;
+        fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 1024])?;
+        write_json(&slot.join("meta.json"), &meta)?;
+
+        let _gc_sh = open_lock_shared(&store.gc_lock)?;
+        let report = store.collect(CollectOpts {
+            apply: true,
+            prune: true,
+            ..Default::default()
+        })?;
+        assert_eq!(report["gc_deferred"], true);
+        assert_eq!(report["planned_removal_bytes"], 0);
+        assert!(slot.exists());
+        Ok(())
+    }
+}

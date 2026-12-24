@@ -1,0 +1,303 @@
+use crate::{
+    auto, blob,
+    fs_util::{
+        available_space, enable_ntfs_compression, ensure_dir, ensure_regular, is_plain_dir,
+        now_secs, read_json, sha256_file, try_open_lock_exclusive, write_json,
+    },
+    lockfile,
+    pack::{self, RestoreFilter, SlotArchive},
+    seed,
+    store::{Meta, Reserve, Store},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    path::PathBuf,
+    time::Instant,
+};
+
+pub(crate) struct Lease {
+    _lock: File,
+    pub target: PathBuf,
+    pub meta: Meta,
+    pub start: Instant,
+}
+
+pub(crate) struct LeaseRequest {
+    pub store: Store,
+    pub project: PathBuf,
+    pub target_dir: String,
+    pub slot: String,
+    pub restore_filter: RestoreFilter,
+    pub clean_action: auto::CleanAction,
+    pub workspace_members: HashSet<String>,
+    pub toolchain_arg: Option<std::ffi::OsString>,
+    pub lean_test: bool,
+}
+
+impl Lease {
+    pub(crate) fn begin(req: LeaseRequest) -> Result<Self> {
+        let LeaseRequest {
+            store,
+            project,
+            target_dir,
+            slot,
+            restore_filter,
+            clean_action,
+            workspace_members,
+            toolchain_arg,
+            lean_test,
+        } = req;
+        let start = Instant::now();
+        let mut meta = Meta::new(project, target_dir, slot);
+        let path = store.slots.join(meta.id()?);
+        if path.try_exists()? {
+            ensure_dir(&path)?;
+            let mut previous: Meta = read_json(&path.join("meta.json"))?;
+            ensure!(previous.id()? == meta.id()?, "wrong target owner");
+            previous.recover(&path)?;
+            ensure!(!previous.running, auto::Busy);
+            meta = previous;
+        } else {
+            let staged = crate::store::slot_staging_dir(&store.slots)?;
+            write_json(&staged.path().join("meta.json"), &meta)?;
+            pack::publish_directory(staged.path(), &path)?;
+            let _ = staged.keep();
+        }
+        let Some(lease_lock) = try_open_lock_exclusive(&path.join("lease.lock"))? else {
+            return Err(auto::Busy.into());
+        };
+        pack::cleanup_restore(&path)?;
+        if !store.recent()
+            && let Some(_gc) = try_open_lock_exclusive(&store.gc_lock)?
+        {
+            blob::cleanup_temps(&store.objects)?;
+        }
+        if let Some(min) = store.policy.min_free_space.filter(|_| store.policy.enabled) {
+            let needed = if clean_action != auto::CleanAction::None {
+                min
+            } else {
+                reserve_bytes(
+                    &path,
+                    min,
+                    &restore_filter,
+                    meta.expired(store.policy.incremental_days),
+                )?
+            };
+            let low = available_space(&path)? < needed
+                || match &store.policy.host_volume {
+                    Some(host) => available_space(host)? < needed,
+                    None => false,
+                };
+            if low {
+                store.maintain(Some(&path), false)?;
+            }
+            ensure!(available_space(&path)? >= needed, Reserve("managed"));
+            if let Some(host) = &store.policy.host_volume {
+                ensure!(available_space(host)? >= needed, Reserve("host"));
+            }
+        }
+        let target = path.join("target");
+        if target.try_exists()? {
+            ensure_dir(&target)?;
+        }
+        match clean_action {
+            auto::CleanAction::Full => store.clear_archived_buckets(&path)?,
+            auto::CleanAction::DropMatching => {
+                store.drop_archived_buckets(&path, &restore_filter)?
+            }
+            auto::CleanAction::None => store.restore(&path, &restore_filter)?,
+        }
+        let mut members: Vec<String> = workspace_members.iter().cloned().collect();
+        members.sort();
+        meta.workspace_members = members;
+        if clean_action == auto::CleanAction::None
+            && let RestoreFilter::Profiles {
+                profile: Some(ref profile),
+                ref target_triples,
+                ..
+            } = restore_filter
+            && target_triples.is_empty()
+            && let lock_path = meta.project.join("Cargo.lock")
+            && let Ok(Some(lock_hash)) = sha256_file(&lock_path, 16 << 20)
+            && (meta.builds == 0 || meta.lock_hash.as_deref() != Some(lock_hash.as_str()))
+        {
+            let lock_packages = lockfile::lock_package_fingerprints(&lock_path).unwrap_or_default();
+            meta.lock_hash = Some(lock_hash.clone());
+            meta.lock_packages = lock_packages.clone();
+            let wanted_toolchain =
+                crate::metadata::toolchain_key_from_cmd(toolchain_arg.as_deref(), lean_test);
+            if meta.toolchain_key.is_some()
+                && meta.toolchain_key.as_deref() != wanted_toolchain.as_deref()
+            {
+                let meta_path = path.join("meta.json");
+                if let Ok(mut persisted) = read_json::<Meta>(&meta_path) {
+                    persisted.toolchain_key = None;
+                    write_json(&meta_path, &persisted)?;
+                }
+                meta.toolchain_key = None;
+            }
+            if let Some(report) = seed::seed_slot(seed::SeedRequest {
+                store: &store,
+                dest_target: &target,
+                profile,
+                lock_path: &lock_path,
+                lock_hash: &lock_hash,
+                lock_packages: &lock_packages,
+                preferred_slot: &meta.slot,
+                workspace_members: &workspace_members,
+                toolchain_key: wanted_toolchain.as_deref(),
+            }) {
+                meta.seeded_bytes = meta.seeded_bytes.saturating_add(report.bytes);
+            }
+        }
+        if !target.try_exists()? {
+            fs::create_dir(&target)?;
+            enable_ntfs_compression(&target);
+        }
+        ensure_dir(&target)?;
+        let child = path.join("child.json");
+        if child.try_exists()? {
+            ensure_regular(&child)?;
+            fs::remove_file(child)?;
+        }
+        meta.toolchain_key = None;
+        meta.running = true;
+        meta.recoverable = true;
+        write_json(&path.join("meta.json"), &meta)?;
+        Ok(Self {
+            _lock: lease_lock,
+            target,
+            meta,
+            start,
+        })
+    }
+
+    pub(crate) fn abort(self) -> Result<()> {
+        let Self {
+            target,
+            mut meta,
+            _lock,
+            ..
+        } = self;
+        let path = target.parent().context("missing slot")?.to_owned();
+        meta.running = false;
+        write_json(&path.join("meta.json"), &meta)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, pack_test: bool, lean_test: bool) -> Result<()> {
+        let Self {
+            target,
+            mut meta,
+            start,
+            _lock,
+        } = self;
+        let path = target.parent().context("missing slot")?.to_owned();
+        let measured = pack::size(&target).ok();
+        ensure_dir(&path)?;
+        meta.running = false;
+        if let Some(bytes) = measured {
+            meta.bytes = bytes;
+        }
+        meta.toolchain_key = crate::metadata::toolchain_key_from_rustc_info(&target, lean_test);
+        let lock_path = meta.project.join("Cargo.lock");
+        meta.lock_hash = sha256_file(&lock_path, 16 << 20).ok().flatten();
+        meta.lock_packages = if meta.lock_hash.is_some() {
+            lockfile::lock_package_fingerprints(&lock_path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        meta.last_used = now_secs();
+        meta.builds = meta.builds.saturating_add(1);
+        meta.cost_ms = meta.cost_ms.max(start.elapsed().as_millis() as u64);
+        write_json(&path.join("meta.json"), &meta)?;
+        let finished_builds = meta.builds;
+        let finished_last_used = meta.last_used;
+        let slot_id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        drop(_lock);
+
+        let mut store = Store::open()?;
+        ensure!(path == store.slots.join(meta.id()?), "wrong storage root");
+        store.apply_default_policy();
+        let bg_pack = store.policy.background_pack;
+        let run_pack = pack_test && store.policy.enabled && measured.is_some();
+        let sync_pack_size = if run_pack && !bg_pack { measured } else { None };
+        if sync_pack_size.is_some()
+            && is_plain_dir(&path)
+            && let Ok(Some(_pack_lock)) = try_open_lock_exclusive(&path.join("lease.lock"))
+            && let Ok(mut current) = read_json::<Meta>(&path.join("meta.json"))
+            && !current.running
+            && current.builds == finished_builds
+            && current.last_used == finished_last_used
+            && let Ok(actual_size) = pack::size(&target)
+        {
+            match store.pack_test(&path, &current, actual_size) {
+                Ok(()) => {
+                    current.bytes = pack::size(&target).unwrap_or(0);
+                    let _ = write_json(&path.join("meta.json"), &current);
+                    meta = current;
+                }
+                Err(err) => eprintln!("dyrust: test archive skipped: {err:#}"),
+            }
+        }
+        let low_space = store.low_free_space();
+        let needs_bg_maintain = bg_pack
+            && !run_pack
+            && store.policy.enabled
+            && store.needs_maintenance(Some(meta.bytes))
+            && !low_space;
+        let needs_sync_maintain = store.policy.enabled
+            && store.needs_maintenance(Some(meta.bytes))
+            && !needs_bg_maintain
+            && !(run_pack && bg_pack && !low_space);
+        if run_pack && bg_pack {
+            if low_space
+                && store.policy.enabled
+                && let Err(err) = store.maintain(Some(&path), true)
+            {
+                eprintln!("dyrust: maintenance failed: {err:#}");
+            }
+            drop(store);
+            if let Err(err) = crate::store::spawn_background_slot_pack(&slot_id) {
+                eprintln!("dyrust: background pack failed: {err:#}");
+            }
+        } else if needs_bg_maintain {
+            drop(store);
+            if let Err(err) = crate::store::spawn_background_maintain() {
+                eprintln!("dyrust: background maintenance failed: {err:#}");
+            }
+        } else if needs_sync_maintain && let Err(err) = store.maintain(Some(&path), true) {
+            eprintln!("dyrust: maintenance failed: {err:#}");
+        }
+        Ok(())
+    }
+}
+
+fn reserve_bytes(
+    path: &std::path::Path,
+    min: u64,
+    filter: &RestoreFilter,
+    expired_incremental: bool,
+) -> Result<u64> {
+    if path.join("archive.json").try_exists()? {
+        let archive = SlotArchive::read(path)?;
+        archive
+            .buckets
+            .iter()
+            .filter(|(name, _)| {
+                filter.matches(name) && !(expired_incremental && pack::is_incremental_bucket(name))
+            })
+            .flat_map(|(_, b)| b.entries.values())
+            .filter(|e| e.link.is_none())
+            .try_fold(min, |n, e| n.checked_add(e.size))
+            .context("size overflow")
+    } else {
+        Ok(min)
+    }
+}

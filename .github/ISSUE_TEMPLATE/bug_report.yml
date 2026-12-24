@@ -1,0 +1,15 @@
+name: Storage bug
+description: Report unexpected disk usage, cleanup, restoration or Cargo behavior
+body:
+  - type: textarea
+    attributes:
+      label: Environment
+      description: OS, filesystem, Cargo and DyRust versions, storage mode
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Include commands and expected and observed behavior. Redact private paths.
+    validations:
+      required: true

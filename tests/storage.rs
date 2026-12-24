@@ -1,0 +1,1754 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir='outside'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='disk_probe'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[test] fn check(){assert_eq!(env!(\"BUILT\"),\"yes\");}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rustc-env=BUILT=yes");
+        std::fs::write(std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("probe.bin"),vec![5u8;65536]).unwrap();
+    }"#,
+    )
+    .unwrap();
+    dir
+}
+
+fn cmd(root: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_dyrust"));
+    c.current_dir(root)
+        .env("DYRUST_STORAGE_DIR", root.join("store"))
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .env_remove("DYRUST_STORAGE_SLOT")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env("CARGO_NET_OFFLINE", "true");
+    c
+}
+
+fn ok(root: &Path, args: &[&str]) -> Output {
+    let output = cmd(root).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn report(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_slice(&ok(root, args).stdout).unwrap()
+}
+
+fn cargo_supports_build_dir(root: &Path) -> bool {
+    let metadata = Command::new("cargo")
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .args(["metadata", "--no-deps", "--format-version=1"])
+        .output()
+        .unwrap();
+    !serde_json::from_slice::<Value>(&metadata.stdout).unwrap()["build_directory"].is_null()
+}
+
+#[test]
+fn shell_hook_forwards_cargo_arguments_and_failures() {
+    let project = project();
+    let root = project.path();
+    let mut manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[features]\na = []\nb = []\n");
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_dyrust")).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let paths =
+        std::env::join_paths(std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path)))
+            .unwrap();
+    #[cfg(windows)]
+    let (shell, args) = (
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+        Set-StrictMode -Version Latest
+        Invoke-Expression (dyrust setup powershell | Out-String)
+        cargo | Out-Null
+        if ($LASTEXITCODE -ne 0) { exit 9 }
+        cargo --version
+        if ($LASTEXITCODE -ne 0) { exit 10 }
+        $targs = @('--offline', '--lib')
+        $bargs = @('--exact', 'check')
+        $result = cargo test @targs -- @bargs
+        if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 16 }
+        $empty = @()
+        $result = cargo test @empty --offline --lib -- @bargs
+        if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 17 }
+        cargo test --offline --lib -- --exact check
+        if ($LASTEXITCODE -ne 0) { exit 11 }
+        cargo test --invalid-dyrust-test-flag
+        if ($LASTEXITCODE -eq 0) { exit 18 }
+        $result = cargo test --offline --lib -- --exact no_such_test
+        if ($LASTEXITCODE -ne 0 -or !($result -match '0 passed')) { exit 19 }
+        cargo check --offline --features a,b
+        if ($LASTEXITCODE -ne 0) { exit 12 }
+        cargo check --invalid-dyrust-test-flag
+        exit $LASTEXITCODE
+    "#,
+        ][..],
+    );
+    #[cfg(not(windows))]
+    let (shell, args) = (
+        "sh",
+        &[
+            "-c",
+            r#"
+        eval "$(dyrust setup bash)"
+        cargo >/dev/null || exit 9
+        cargo --version || exit 10
+        cargo test --offline --lib -- --exact check || exit 11
+        cargo check --invalid-dyrust-test-flag
+    "#,
+        ][..],
+    );
+    let out = Command::new(shell)
+        .args(args)
+        .current_dir(root)
+        .env("PATH", paths)
+        .env("DYRUST_STORAGE_DIR", root.join("store"))
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid-dyrust-test-flag"),
+        "{out:?}"
+    );
+    assert!(!out.status.success());
+    assert!(!matches!(out.status.code(), Some(9..=19)), "{out:?}");
+}
+
+#[test]
+fn storage_modes_are_visible_and_off_keeps_cargo_in_charge() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+    let invoke = |mode: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dyrust"));
+        c.current_dir(root)
+            .args(["status", "--json"])
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", mode)
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        c
+    };
+    for mode in ["auto", "lean", "compact", "off"] {
+        let out = invoke(mode).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let settings = &report["managed"]["settings"];
+        assert_eq!(settings["mode"], mode);
+        assert_eq!(settings["enabled"], mode != "off");
+        assert_eq!(settings["lean_test"], mode == "lean");
+        assert_eq!(settings["pack_after_test"], mode == "compact");
+        assert_eq!(report["managed"]["exists"], false);
+    }
+    assert!(!store.exists());
+    let out = invoke("unknown").output().unwrap();
+    assert!(!out.status.success());
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["ok"], false);
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap()
+            .contains("DYRUST_STORAGE_MODE")
+    );
+    assert!(err.get("diagnostics").is_none());
+    let out = cmd(root)
+        .env("DYRUST_STORAGE_MODE", "off")
+        .env("DYRUST_STORAGE_DIR", root.join("untouched"))
+        .args(["check", "--offline"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!root.join("untouched").exists());
+}
+
+#[test]
+fn lean_tests_keep_assertions_and_rebuild_when_debug_is_restored() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let run = |mode: &str, debug: Option<&str>| {
+        let mut c = cmd(root);
+        c.env("DYRUST_STORAGE_MODE", mode).args([
+            "test",
+            "--offline",
+            "--lib",
+            "--",
+            "--nocapture",
+        ]);
+        for key in [
+            "CARGO_PROFILE_TEST_DEBUG",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_PROFILE_DEV_STRIP",
+            "CARGO_PROFILE_TEST_STRIP",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+        ] {
+            c.env_remove(key);
+        }
+        if let Some(value) = debug {
+            c.env("CARGO_PROFILE_TEST_DEBUG", value);
+        }
+        c.output().unwrap()
+    };
+    let source = root.join("src/lib.rs");
+    fs::write(
+        &source,
+        r#"#[test] fn check() {
+        assert!(cfg!(debug_assertions));
+        assert_eq!(option_env!("CARGO_PROFILE_TEST_DEBUG"), std::env::var("CARGO_PROFILE_TEST_DEBUG").ok().as_deref());
+        assert_eq!(option_env!("CARGO_PROFILE_TEST_STRIP"), std::env::var("CARGO_PROFILE_TEST_STRIP").ok().as_deref());
+        println!("profile {:?} {:?}", option_env!("CARGO_PROFILE_TEST_DEBUG"), option_env!("CARGO_PROFILE_TEST_STRIP"));
+    }"#,
+    )
+    .unwrap();
+    for (mode, debug, expected) in [
+        ("lean", None, r#"profile Some("0") Some("debuginfo")"#),
+        ("auto", None, "profile None None"),
+        ("lean", Some("2"), r#"profile Some("2") None"#),
+    ] {
+        let out = run(mode, debug);
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expected),
+            "{out:?}"
+        );
+    }
+    fs::write(
+        source,
+        "#[test] fn edited(){panic!(\"lean edit reached\");}",
+    )
+    .unwrap();
+    let out = run("lean", None);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lean edit reached"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn automatic_builds_keep_final_outputs_and_respect_overrides() {
+    let project = project();
+    let root = project.path();
+    let build = || {
+        let mut c = cmd(root);
+        c.args(["build", "--offline"]);
+        c
+    };
+    let out = build().output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join("outside/debug/libdisk_probe.rlib").exists());
+    if !cargo_supports_build_dir(root) {
+        assert!(!root.join("store").exists());
+        return;
+    }
+    assert!(!root.join("outside/debug/incremental").exists());
+    let out = build().arg("--message-format=json").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"fresh\":true"));
+    let status = || report(root, &["status", "--json"]);
+    assert_eq!(status()["managed"]["slots"][0]["builds"], 2);
+    assert!(
+        build()
+            .arg("--target-dir=override")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(root.join("override/debug/libdisk_probe.rlib").is_file());
+    assert!(
+        build()
+            .env("CARGO_BUILD_BUILD_DIR", root.join("custom"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(root.join("custom/debug/build").is_dir());
+    ok(root, &["policy", "--min-free-space", "9999TiB"]);
+    let denied = build().output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("reserve"));
+    ok(root, &["policy", "--disable"]);
+    assert!(build().status().unwrap().success());
+    assert!(root.join("outside/debug/build").is_dir());
+    assert_eq!(status()["managed"]["slots"][0]["builds"], 2);
+}
+
+#[test]
+fn cargo_target_is_read_only_and_managed_outputs_round_trip() {
+    let project = project();
+    let root = project.path();
+    let external = root.join("outside/debug/incremental");
+    fs::create_dir_all(&external).unwrap();
+    let sentinel = external.join("sentinel");
+    fs::write(&sentinel, "unmanaged").unwrap();
+    let status = report(root, &["status", "--json"]);
+    assert_eq!(status["target"]["unique_bytes"], 9, "{status}");
+    assert_eq!(status["managed"]["exists"], false);
+    assert!(!root.join("store").exists());
+    assert!(!root.join("Cargo.lock").exists());
+    let test = ["test", "--lib", "--quiet", "--offline"];
+    ok(root, &test);
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let before = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(before["slots"][0]["active"], false);
+    let size = before["before_bytes"].as_u64().unwrap();
+    assert!(size > 65536);
+    let status_text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
+    assert!(!status_text.contains("Preview:"));
+    assert!(!status_text.contains("{\""));
+    let pack_preview = String::from_utf8(ok(root, &["pack", "--dry-run"]).stdout).unwrap();
+    assert!(pack_preview.contains("selected for packing:"));
+    assert!(!pack_preview.contains("removal"));
+    let preview = report(root, &["prune", "--max-size", "0", "--dry-run", "--json"]);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["planned_removal_bytes"], size);
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["before_bytes"],
+        size
+    );
+    let pack_applied = String::from_utf8(ok(root, &["pack", "--apply"]).stdout).unwrap();
+    assert!(pack_applied.contains("Packed:"));
+    let packed = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(packed["slots"][0]["archived"], true);
+    assert!(packed["objects_bytes"].as_u64().unwrap() > 0);
+    ok(root, &test);
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["objects_bytes"],
+        0
+    );
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[test] fn edited(){panic!(\"new source\");}",
+    )
+    .unwrap();
+    let fail = cmd(root).args(test).output().unwrap();
+    assert_eq!(fail.status.code(), Some(101), "{fail:?}");
+    assert!(String::from_utf8_lossy(&fail.stdout).contains("new source"));
+    ok(root, &["prune", "--inactive-days", "0", "--apply"]);
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["before_bytes"],
+        0
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unmanaged");
+}
+
+#[test]
+fn status_detects_duplicates_works_outside_workspace_and_missing_manifest_falls_back() {
+    let project = project();
+    let root = project.path();
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("a"), b"duplicate-bytes").unwrap();
+    fs::write(target.join("b"), b"duplicate-bytes").unwrap();
+    let analysis = report(
+        root,
+        &["status", "--target-dir", "target", "--duplicates", "--json"],
+    );
+    assert_eq!(analysis["target"]["duplicates"]["group_count"], 1);
+    assert_eq!(analysis["target"]["duplicates"]["bytes"], 15);
+    let outside = tempfile::tempdir().unwrap();
+    let bare = report(outside.path(), &["status", "--json"]);
+    assert!(bare["target"].is_null());
+    assert_eq!(bare["managed"]["exists"], false);
+    assert!(!outside.path().join("store").exists());
+    let out = cmd(root)
+        .args(["check", "--manifest-path"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--manifest-path"), "{stderr}");
+}
+
+#[test]
+fn automatic_eviction_respects_active_jobs() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rustc-env=BUILT=yes");
+        std::fs::write("ready","").unwrap();
+        for _ in 0..1500{
+            if std::path::Path::new("release").exists(){return;}
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("timeout");
+    }"#,
+    )
+    .unwrap();
+    ok(root, &["policy", "--max-size", "0", "--inactive-days", "0"]);
+    let mut first = cmd(root)
+        .args(["check", "--offline"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !root.join("ready").exists() {
+        assert!(first.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(90));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let prune = report(root, &["prune", "--apply", "--json"]);
+    assert_eq!(prune["active_excluded"], 1);
+    assert!(prune["actions"].as_array().unwrap().is_empty());
+    let mut waiter = cmd(root)
+        .args(["check", "--offline"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(waiter.try_wait().unwrap().is_none());
+    fs::write(root.join("release"), "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+    let slot = fs::read_dir(root.join("store/managed-v1/slots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(slot.join("target/debug/build").is_dir());
+    assert!(!slot.join("target/debug/incremental").exists());
+    ok(root, &["policy", "--disable"]);
+}
+
+#[test]
+fn cargo_proxy_resolves_config_changes_slots_and_clean() {
+    let project = project();
+    let root = project.path();
+    let run = |args: &[&str], slot: &str| {
+        let out = cmd(root)
+            .args(args)
+            .env("DYRUST_STORAGE_SLOT", slot)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let status = || report(root, &["status", "--json"])["managed"].clone();
+    let ide = report(root, &["setup", "ide"]);
+    assert_eq!(ide["rust-analyzer.check.overrideCommand"][1], "check");
+    assert_eq!(
+        ide["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"],
+        "rust-analyzer"
+    );
+    run(&["check", "--offline"], "editor");
+    if !root.join("store/managed-v1/slots").exists() {
+        return;
+    }
+    run(&["check", "--offline"], "agent");
+    assert_eq!(status()["slots"].as_array().unwrap().len(), 2);
+    run(&["clean"], "agent");
+    let data = status();
+    assert_eq!(
+        data["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["bytes"].as_u64().unwrap() > 0)
+            .count(),
+        1,
+        "{data}"
+    );
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget-dir='next'\n",
+    )
+    .unwrap();
+    run(&["build", "--offline"], "editor");
+    assert!(root.join("next/debug/libdisk_probe.rlib").exists());
+    assert_eq!(status()["slots"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn interrupted_wrapper_protects_live_child_and_recovers_after_exit() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rustc-env=BUILT=yes");
+        std::fs::write("ready","").unwrap();
+        for _ in 0..500 {
+            if std::path::Path::new("release").exists(){return;}
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }"#,
+    )
+    .unwrap();
+    let mut parent = cmd(root)
+        .args(["check", "--offline"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !root.join("ready").exists() {
+        assert!(parent.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    let report_live = report(
+        root,
+        &["prune", "--inactive-days", "0", "--apply", "--json"],
+    );
+    fs::write(root.join("release"), "").unwrap();
+    assert_eq!(report_live["active_excluded"], 1);
+    let start = Instant::now();
+    while report(root, &["status", "--json"])["managed"]["active_excluded"] != 0 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ok(root, &["test", "--lib", "--offline"]);
+}
+
+#[test]
+fn compact_mode_packs_after_passing_tests_and_keeps_requested_executables() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let run = |opts: &[&str]| {
+        cmd(root)
+            .env("DYRUST_STORAGE_MODE", "compact")
+            .args(["test", "--offline", "--lib"])
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    let archived = || {
+        report(root, &["status", "--json"])["managed"]["slots"][0]["archived"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(run(&[]).status.success());
+    assert!(archived());
+    assert!(run(&["--no-run"]).status.success());
+    assert!(!archived());
+    assert!(run(&["--message-format=json"]).status.success());
+    assert!(!archived());
+    assert!(run(&[]).status.success());
+    assert!(archived());
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[test] fn changed(){panic!(\"changed\")}",
+    )
+    .unwrap();
+    let failed = run(&[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("changed"));
+    assert!(!archived());
+}
+
+#[test]
+fn corrupt_archive_is_quarantined_and_rebuilt() {
+    let project = project();
+    let root = project.path();
+    let build = || {
+        cmd(root)
+            .args(["test", "--lib", "--offline"])
+            .output()
+            .unwrap()
+    };
+    assert!(build().status.success());
+    if !root.join("store").exists() {
+        return;
+    }
+    ok(root, &["pack", "--apply"]);
+    let file = fs::read_dir(root.join("store/managed-v1/objects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(file, "broken").unwrap();
+    let out = build();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["quarantine_bytes"],
+        6
+    );
+}
+
+#[test]
+fn foreign_stores_fail_closed() {
+    let project = project();
+    let root = project.path();
+    fs::create_dir_all(root.join("store/managed-v1")).unwrap();
+    assert!(
+        !cmd(root)
+            .args(["prune", "--max-size", "0", "--apply"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(root.join("store/managed-v1").exists());
+}
+
+#[test]
+fn incremental_prune_keeps_build_outputs_and_shared_archives() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    for name in ["agent-one", "agent-two"] {
+        let out = cmd(root)
+            .env("DYRUST_STORAGE_SLOT", name)
+            .args(["check", "--offline"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let slots = root.join("store/managed-v1/slots");
+    let paths: Vec<_> = fs::read_dir(&slots)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 2);
+    for path in &paths {
+        let inc = path.join("target/debug/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        fs::write(inc.join("sample"), "retire only this generation").unwrap();
+        fs::write(path.join("target/debug/common"), [3; 2048]).unwrap();
+    }
+    let plan = report(
+        root,
+        &["prune", "--incremental-days", "0", "--apply", "--json"],
+    );
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 2, "{plan}");
+    for path in &paths {
+        assert!(!path.join("target/debug/incremental").exists());
+        assert!(path.join("target/debug/build").exists());
+    }
+    ok(root, &["pack", "--apply"]);
+    for name in ["agent-one", "agent-two"] {
+        let out = cmd(root)
+            .env("DYRUST_STORAGE_SLOT", name)
+            .args(["check", "--offline"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    for path in paths {
+        assert_eq!(
+            fs::read(path.join("target/debug/common")).unwrap(),
+            [3; 2048]
+        );
+    }
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["objects_bytes"],
+        0
+    );
+}
+
+#[test]
+fn reserve_prevents_cargo_start_and_does_not_touch_external_target() {
+    let project = project();
+    let root = project.path();
+    ok(
+        root,
+        &[
+            "policy",
+            "--min-free-space",
+            "9999TiB",
+            "--host-volume",
+            root.to_str().unwrap(),
+        ],
+    );
+    let result = cmd(root).args(["check", "--offline"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("reserve"));
+    assert!(!root.join("Cargo.lock").exists());
+    assert!(!root.join("outside").exists());
+}
+
+#[test]
+fn policy_view_disable_and_reset_work_as_expected() {
+    let project = project();
+    let root = project.path();
+    let initial = report(root, &["policy", "--json"]);
+    assert_eq!(initial["exists"], false);
+    assert_eq!(initial["policy"]["enabled"], true);
+    assert!(!root.join("store").exists());
+
+    let saved = report(root, &["policy", "--max-size", "1GiB", "--json"]);
+    assert_eq!(saved["policy"]["enabled"], true);
+    assert_eq!(saved["policy"]["max_size"], 1u64 << 30);
+
+    let disabled = report(root, &["policy", "--disable", "--json"]);
+    assert_eq!(disabled["policy"]["enabled"], false);
+
+    let reset = report(root, &["policy", "--reset", "--json"]);
+    assert_eq!(reset["policy"]["enabled"], true);
+    assert_eq!(reset["policy"]["max_size"], 20u64 << 30);
+    assert!(!root.join("store/managed-v1/policy.json").exists());
+}
+
+fn plain_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='scan_probe'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn val() -> u32 { 42 }\n#[test] fn ok() { assert_eq!(val(), 42); }\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn scan_discovers_and_adopts_unmanaged_target_preserving_binaries_and_auto_restoring() {
+    let project = plain_project();
+    let root = project.path();
+    let build = Command::new("cargo")
+        .current_dir(root)
+        .args(["build", "--offline"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let rlib = root.join("target/debug/libscan_probe.rlib");
+    assert!(rlib.is_file());
+
+    let scanned = report(root, &["scan", root.to_str().unwrap(), "--json"]);
+    assert_eq!(scanned["projects"].as_array().unwrap().len(), 1);
+    assert!(scanned["adoptable_bytes"].as_u64().unwrap() > 0);
+    assert!(!root.join("store").exists());
+
+    let preview = report(
+        root,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--pack",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["actions"][0]["action"], "adopt");
+    assert!(root.join("target/debug/deps").is_dir());
+
+    let adopted = report(
+        root,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--pack",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert_eq!(adopted["applied"], true);
+    assert_eq!(adopted["actions"][0]["action"], "adopt");
+    assert!(rlib.is_file());
+    assert!(!root.join("target/debug/deps").exists());
+    assert!(!root.join("target/debug/.fingerprint").exists());
+
+    let status = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(status["slots"][0]["archived"], true);
+    assert!(status["objects_bytes"].as_u64().unwrap() > 0);
+
+    ok(root, &["test", "--lib", "--offline"]);
+    assert!(rlib.is_file());
+    let after = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after["slots"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["objects_bytes"], 0, "{after}");
+}
+
+#[test]
+fn scan_skips_target_with_active_cargo_lock() {
+    let project = plain_project();
+    let root = project.path();
+    let deps = root.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::write(deps.join("libscan_probe.rlib"), vec![7u8; 4096]).unwrap();
+    let lock_path = root.join("target/debug/.cargo-lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+
+    let res = report(
+        root,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--pack",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert_eq!(res["actions"][0]["action"], "skip_busy");
+    assert!(deps.is_dir());
+    drop(lock_file);
+}
+
+#[test]
+fn profile_partitioned_restore_keeps_unused_profiles_packed() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    ok(root, &["build", "--release", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+    let packed = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(packed["slots"][0]["archived"], true);
+    assert_eq!(
+        packed["slots"][0]["packed_profiles"],
+        serde_json::json!(["debug", "release"])
+    );
+
+    ok(root, &["test", "--lib", "--offline"]);
+    let after_debug = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(
+        after_debug["slots"][0]["unpacked_profiles"],
+        serde_json::json!(["debug"])
+    );
+    assert_eq!(
+        after_debug["slots"][0]["packed_profiles"],
+        serde_json::json!(["release"])
+    );
+    assert!(after_debug["objects_bytes"].as_u64().unwrap() > 0);
+
+    ok(root, &["build", "--release", "--offline"]);
+    let after_release = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after_release["objects_bytes"], 0);
+}
+
+#[test]
+fn orphaned_workspace_is_flagged_and_evicted_before_inactive_days() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let project_dir = holder.path().join("temp_ws");
+    fs::create_dir_all(project_dir.join("src")).unwrap();
+    fs::write(
+        project_dir.join("Cargo.toml"),
+        "[package]\nname='orphan_probe'\nversion='1.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("src/lib.rs"), "pub fn x() -> u8 { 1 }\n").unwrap();
+    if !cargo_supports_build_dir(&project_dir) {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(&project_dir)
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .args(["check", "--offline"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    fs::remove_dir_all(&project_dir).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(holder.path())
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let val: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(val["managed"]["slots"][0]["orphaned"], true);
+
+    let prune = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(holder.path())
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .args(["prune", "--inactive-days", "365", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(prune.status.success(), "{prune:?}");
+    let pruned: Value = serde_json::from_slice(&prune.stdout).unwrap();
+    assert_eq!(pruned["actions"][0]["action"], "evict_orphan");
+
+    let after = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(holder.path())
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env("DYRUST_STORAGE_MODE", "auto")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let after_val: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after_val["managed"]["slots"], serde_json::json!([]));
+}
+
+#[test]
+fn worktree_warm_seed_reuses_external_dependency_across_checkouts() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let dep = holder.path().join("shared_dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(dep.join("src/lib.rs"), "pub fn answer() -> u32 { 7 }\n").unwrap();
+
+    let make_wt = |name: &str| {
+        let wt = holder.path().join(name);
+        fs::create_dir_all(wt.join("src")).unwrap();
+        let dep_path = dep.to_string_lossy().replace('\\', "/");
+        fs::write(
+            wt.join("Cargo.toml"),
+            format!(
+                "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{dep_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            wt.join("src/lib.rs"),
+            "pub fn run() -> u32 { shared_dep::answer() }\n",
+        )
+        .unwrap();
+        wt
+    };
+
+    let wt1 = make_wt("wt1");
+    if !cargo_supports_build_dir(&wt1) {
+        return;
+    }
+    let wt2 = make_wt("wt2");
+    let wt3 = make_wt("wt3");
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&wt1, &["check", "--offline"]).status.success());
+    let lock_bytes = fs::read(wt1.join("Cargo.lock")).unwrap();
+    fs::write(wt2.join("Cargo.lock"), &lock_bytes).unwrap();
+    fs::write(wt3.join("Cargo.lock"), &lock_bytes).unwrap();
+
+    let out2 = run_dy(&wt2, &["check", "--offline", "--message-format=json"]);
+    assert!(out2.status.success(), "{out2:?}");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("\"name\":\"shared_dep\"") && stdout2.contains("\"fresh\":true"),
+        "{stdout2}"
+    );
+
+    assert!(run_dy(&wt1, &["pack", "--apply"]).status.success());
+    assert!(run_dy(&wt2, &["pack", "--apply"]).status.success());
+    let out3 = run_dy(&wt3, &["check", "--offline", "--message-format=json"]);
+    assert!(out3.status.success(), "{out3:?}");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        stdout3.contains("\"name\":\"shared_dep\"") && stdout3.contains("\"fresh\":true"),
+        "{stdout3}"
+    );
+    let status = run_dy(&wt3, &["status", "--json"]);
+    let val: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let slots = val["managed"]["slots"].as_array().unwrap();
+    let wt2_slot = slots
+        .iter()
+        .find(|s| s["project"].as_str().unwrap().ends_with("wt2"))
+        .unwrap();
+    let wt3_slot = slots
+        .iter()
+        .find(|s| s["project"].as_str().unwrap().ends_with("wt3"))
+        .unwrap();
+    assert!(wt2_slot["seeded_bytes"].as_u64().unwrap() > 0, "{wt2_slot}");
+    assert!(wt3_slot["seeded_bytes"].as_u64().unwrap() > 0, "{wt3_slot}");
+}
+
+#[test]
+fn setup_install_and_uninstall_round_trip_for_shell_and_ide() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    for (target, file_name) in [
+        ("bash", ".bashrc"),
+        ("powershell", "profile.ps1"),
+        ("ide", "settings.json"),
+    ] {
+        let dest = root.join(file_name);
+        ok(
+            root,
+            &[
+                "setup",
+                target,
+                "--install",
+                "--path",
+                dest.to_str().unwrap(),
+            ],
+        );
+        let once = fs::read_to_string(&dest).unwrap();
+        ok(
+            root,
+            &[
+                "setup",
+                target,
+                "--install",
+                "--path",
+                dest.to_str().unwrap(),
+            ],
+        );
+        let twice = fs::read_to_string(&dest).unwrap();
+        assert_eq!(once, twice, "{target} install not idempotent");
+        ok(
+            root,
+            &[
+                "setup",
+                target,
+                "--uninstall",
+                "--path",
+                dest.to_str().unwrap(),
+            ],
+        );
+        let after = fs::read_to_string(&dest).unwrap();
+        assert!(!after.contains("dyrust"), "{target}: {after}");
+    }
+}
+
+#[test]
+fn status_and_prune_handle_cargo_home_cache_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cargo_home = root.join("cargo_home");
+    for rel in [
+        "registry/cache/index",
+        "registry/src/index",
+        "registry/index/index",
+        "git/checkouts/repo",
+        "git/db/repo",
+        "bin",
+    ] {
+        fs::create_dir_all(cargo_home.join(rel)).unwrap();
+    }
+    fs::write(
+        cargo_home.join("registry/cache/index/a.crate"),
+        vec![1u8; 100],
+    )
+    .unwrap();
+    fs::write(cargo_home.join("registry/src/index/lib.rs"), vec![2u8; 200]).unwrap();
+    fs::write(
+        cargo_home.join("git/checkouts/repo/main.rs"),
+        vec![3u8; 300],
+    )
+    .unwrap();
+    fs::write(cargo_home.join("bin/tool"), b"keep").unwrap();
+
+    let status_out = cmd(root)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["cargo_home"]["reclaimable_bytes"], 600);
+
+    let preview_out = cmd(root)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["prune", "--cargo-cache", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(preview_out.status.success(), "{preview_out:?}");
+    let preview_val: Value = serde_json::from_slice(&preview_out.stdout).unwrap();
+    assert_eq!(preview_val["planned_removal_bytes"], 600);
+    assert!(cargo_home.join("registry/cache/index/a.crate").is_file());
+
+    let lock_path = cargo_home.join(".package-cache");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+    let locked_out = cmd(root)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["prune", "--cargo-cache", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(!locked_out.status.success(), "{locked_out:?}");
+    assert!(cargo_home.join("registry/cache/index/a.crate").is_file());
+    drop(lock_file);
+
+    let apply_out = cmd(root)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["prune", "--cargo-cache", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(apply_out.status.success(), "{apply_out:?}");
+    assert!(!cargo_home.join("registry/cache").exists());
+    assert!(!cargo_home.join("registry/src").exists());
+    assert!(!cargo_home.join("git/checkouts").exists());
+    assert_eq!(fs::read(cargo_home.join("bin/tool")).unwrap(), b"keep");
+}
+
+#[test]
+fn corrupt_single_profile_quarantines_only_damaged_bucket() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    ok(root, &["build", "--release", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+
+    let slots = root.join("store/managed-v1/slots");
+    let slot_path = fs::read_dir(&slots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive: Value =
+        serde_json::from_slice(&fs::read(slot_path.join("archive.json")).unwrap()).unwrap();
+    let release_hashes: std::collections::HashSet<&str> = archive["buckets"]["release"]["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|e| e["hash"].as_str().filter(|h| !h.is_empty()))
+        .collect();
+    let debug_only_hash = archive["buckets"]["debug"]["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|e| e["hash"].as_str().filter(|h| !h.is_empty()))
+        .find(|h| !release_hashes.contains(h))
+        .unwrap()
+        .to_owned();
+    let object = root.join("store/managed-v1/objects").join(&debug_only_hash);
+    fs::write(&object, b"broken").unwrap();
+
+    ok(root, &["test", "--lib", "--offline"]);
+    let after_debug = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after_debug["quarantine_bytes"], 6);
+    assert_eq!(
+        after_debug["slots"][0]["packed_profiles"],
+        serde_json::json!(["release"])
+    );
+    ok(root, &["build", "--release", "--offline"]);
+    let after_release = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after_release["objects_bytes"], 0);
+}
+
+#[test]
+fn status_reports_savings_summary_when_packed() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["test", "--lib", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+    let status = report(root, &["status", "--json"])["managed"].clone();
+    let logical = status["total_logical_bytes"].as_u64().unwrap();
+    let stored = status["before_bytes"].as_u64().unwrap();
+    let saved = status["saved_bytes"].as_u64().unwrap();
+    assert!(logical > stored, "{status}");
+    assert_eq!(saved, logical - stored);
+    assert!(status["saved_percent"].as_f64().unwrap() > 0.0);
+
+    let text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
+    assert!(text.contains("Saved:"), "{text}");
+}
+
+#[test]
+fn worktree_warm_seed_reuses_external_dependency_with_modified_cargo_lock() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let shared = holder.path().join("shared_dep");
+    let extra = holder.path().join("extra_dep");
+    for (dir, name, body) in [
+        (&shared, "shared_dep", "pub fn answer() -> u32 { 7 }\n"),
+        (&extra, "extra_dep", "pub fn extra() -> u32 { 11 }\n"),
+    ] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), body).unwrap();
+    }
+
+    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let extra_path = extra.to_string_lossy().replace('\\', "/");
+    let wt1 = holder.path().join("wt1");
+    fs::create_dir_all(wt1.join("src")).unwrap();
+    fs::write(
+        wt1.join("Cargo.toml"),
+        format!(
+            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("src/lib.rs"),
+        "pub fn run() -> u32 { shared_dep::answer() }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&wt1) {
+        return;
+    }
+
+    let wt2 = holder.path().join("wt2");
+    fs::create_dir_all(wt2.join("src")).unwrap();
+    fs::write(
+        wt2.join("Cargo.toml"),
+        format!(
+            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\nextra_dep={{path='{extra_path}'}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        wt2.join("src/lib.rs"),
+        "pub fn run() -> u32 { shared_dep::answer() + extra_dep::extra() }\n",
+    )
+    .unwrap();
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&wt1, &["check", "--offline"]).status.success());
+    let lockgen = Command::new("cargo")
+        .current_dir(&wt2)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    assert_ne!(
+        fs::read(wt1.join("Cargo.lock")).unwrap(),
+        fs::read(wt2.join("Cargo.lock")).unwrap()
+    );
+    let out2 = run_dy(&wt2, &["check", "--offline", "--message-format=json"]);
+    assert!(out2.status.success(), "{out2:?}");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("\"name\":\"shared_dep\"") && stdout2.contains("\"fresh\":true"),
+        "{stdout2}"
+    );
+    let status = run_dy(&wt2, &["status", "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    let val: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let wt2_slot = val["managed"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["project"].as_str().unwrap().ends_with("wt2"))
+        .unwrap();
+    assert!(wt2_slot["seeded_bytes"].as_u64().unwrap() > 0, "{wt2_slot}");
+}
+
+#[test]
+fn prune_all_previews_and_clears_idle_storage() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["test", "--lib", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+
+    let preview = report(root, &["prune", "--all", "--dry-run", "--json"]);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["slots"].as_array().unwrap().len(), 1);
+    assert!(preview["planned_removal_bytes"].as_u64().unwrap() > 0);
+    let still_there = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(still_there["slots"].as_array().unwrap().len(), 1);
+
+    let applied = report(root, &["prune", "--all", "--apply", "--json"]);
+    assert_eq!(applied["applied"], true);
+    let after = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after["slots"], serde_json::json!([]));
+    assert_eq!(after["objects_bytes"], 0);
+}
+
+#[test]
+fn global_pool_seeds_unrelated_project_and_clears_on_prune_all() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let shared = holder.path().join("shared_dep");
+    fs::create_dir_all(shared.join("src")).unwrap();
+    fs::write(
+        shared.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(shared.join("src/lib.rs"), "pub fn answer() -> u32 { 7 }\n").unwrap();
+    let shared_path = shared.to_string_lossy().replace('\\', "/");
+
+    let make_app = |dir_name: &str, pkg: &str| {
+        let dir = holder.path().join(dir_name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn run() -> u32 { shared_dep::answer() }\n",
+        )
+        .unwrap();
+        dir
+    };
+
+    let app_a = make_app("app_a", "app_a");
+    if !cargo_supports_build_dir(&app_a) {
+        return;
+    }
+    let app_b = make_app("app_b", "app_b");
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&app_a, &["check", "--offline"]).status.success());
+    assert!(run_dy(&app_a, &["pack", "--apply"]).status.success());
+    let after_pack: Value =
+        serde_json::from_slice(&run_dy(&app_a, &["status", "--json"]).stdout).unwrap();
+    assert!(
+        after_pack["managed"]["pool_crates"].as_u64().unwrap() >= 1,
+        "{after_pack}"
+    );
+
+    assert!(
+        run_dy(holder.path(), &["prune", "--inactive-days", "0", "--apply"])
+            .status
+            .success()
+    );
+    let after_evict: Value =
+        serde_json::from_slice(&run_dy(holder.path(), &["status", "--json"]).stdout).unwrap();
+    assert_eq!(after_evict["managed"]["slots"], serde_json::json!([]));
+    assert!(after_evict["managed"]["pool_crates"].as_u64().unwrap() >= 1);
+
+    let lockgen = Command::new("cargo")
+        .current_dir(&app_b)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+
+    let out_b = run_dy(&app_b, &["check", "--offline", "--message-format=json"]);
+    assert!(out_b.status.success(), "{out_b:?}");
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(
+        stdout_b.contains("\"name\":\"shared_dep\"") && stdout_b.contains("\"fresh\":true"),
+        "{stdout_b}"
+    );
+    let status_b: Value =
+        serde_json::from_slice(&run_dy(&app_b, &["status", "--json"]).stdout).unwrap();
+    assert!(
+        status_b["managed"]["slots"][0]["seeded_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{status_b}"
+    );
+
+    let pruned: Value = serde_json::from_slice(
+        &run_dy(holder.path(), &["prune", "--all", "--apply", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(pruned["pool_crates"], 0, "{pruned}");
+    let after_all: Value =
+        serde_json::from_slice(&run_dy(holder.path(), &["status", "--json"]).stdout).unwrap();
+    assert_eq!(after_all["managed"]["pool_crates"], 0, "{after_all}");
+    assert_eq!(after_all["managed"]["objects_bytes"], 0, "{after_all}");
+}
+
+#[test]
+fn delta_reseed_syncs_new_dependency_into_existing_slot() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let shared = holder.path().join("shared_dep");
+    let extra = holder.path().join("extra_dep");
+    for (dir, name, body) in [
+        (&shared, "shared_dep", "pub fn answer() -> u32 { 7 }\n"),
+        (&extra, "extra_dep", "pub fn extra() -> u32 { 11 }\n"),
+    ] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), body).unwrap();
+    }
+    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let extra_path = extra.to_string_lossy().replace('\\', "/");
+
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        format!(
+            "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub fn run() -> u32 { shared_dep::answer() }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+    let lockgen = Command::new("cargo")
+        .current_dir(&app)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+
+    let run_slot = |slot: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&app)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("DYRUST_STORAGE_SLOT", slot)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(
+        run_slot("default", &["check", "--offline"])
+            .status
+            .success()
+    );
+    assert!(
+        run_slot("rust-analyzer", &["check", "--offline"])
+            .status
+            .success()
+    );
+
+    fs::write(
+        app.join("Cargo.toml"),
+        format!(
+            "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\nextra_dep={{path='{extra_path}'}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub fn run() -> u32 { shared_dep::answer() + extra_dep::extra() }\n",
+    )
+    .unwrap();
+    let lockgen2 = Command::new("cargo")
+        .current_dir(&app)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen2.status.success(), "{lockgen2:?}");
+
+    assert!(
+        run_slot("default", &["check", "--offline"])
+            .status
+            .success()
+    );
+    let out_ra = run_slot(
+        "rust-analyzer",
+        &["check", "--offline", "--message-format=json"],
+    );
+    assert!(out_ra.status.success(), "{out_ra:?}");
+    let stdout_ra = String::from_utf8_lossy(&out_ra.stdout);
+    assert!(
+        stdout_ra.contains("\"name\":\"extra_dep\"") && stdout_ra.contains("\"fresh\":true"),
+        "{stdout_ra}"
+    );
+    let status: Value =
+        serde_json::from_slice(&run_slot("rust-analyzer", &["status", "--json"]).stdout).unwrap();
+    let ra_slot = status["managed"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slot"] == "rust-analyzer")
+        .unwrap();
+    assert!(ra_slot["seeded_bytes"].as_u64().unwrap() > 0, "{ra_slot}");
+}
+
+#[test]
+fn cold_only_pack_compresses_incremental_while_keeping_deps_live() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["test", "--lib", "--offline"]);
+    let slots = root.join("store/managed-v1/slots");
+    let slot_path = fs::read_dir(&slots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let inc_dir = slot_path.join("target/debug/incremental");
+    if !inc_dir.is_dir() {
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::write(inc_dir.join("state"), vec![9u8; 4096]).unwrap();
+    }
+
+    ok(root, &["pack", "--cold-only", "--apply"]);
+    let status = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(
+        status["slots"][0]["packed_profiles"],
+        serde_json::json!(["debug@incremental"])
+    );
+    assert_eq!(
+        status["slots"][0]["unpacked_profiles"],
+        serde_json::json!(["debug"])
+    );
+    assert!(slot_path.join("target/debug/deps").is_dir());
+    assert!(!inc_dir.exists());
+
+    ok(root, &["test", "--lib", "--offline"]);
+}
+
+#[test]
+fn background_pack_and_schedule_setup_round_trip() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["test", "--lib", "--offline"]);
+
+    let bg = report(root, &["pack", "--apply", "--background", "--json"]);
+    assert_eq!(bg["background"], true, "{bg}");
+    assert!(bg["pid"].as_u64().unwrap() > 0, "{bg}");
+
+    let mut archived = false;
+    for _ in 0..100 {
+        let status = report(root, &["status", "--json"])["managed"].clone();
+        if status["slots"][0]["archived"] == true {
+            archived = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(archived, "background pack did not finish in time");
+
+    let custom = root.join(if cfg!(target_os = "linux") {
+        "systemd-user"
+    } else {
+        "dyrust-task.xml"
+    });
+    ok(
+        root,
+        &[
+            "setup",
+            "schedule",
+            "--install",
+            "--path",
+            custom.to_str().unwrap(),
+        ],
+    );
+    assert!(custom.exists());
+    ok(
+        root,
+        &[
+            "setup",
+            "schedule",
+            "--uninstall",
+            "--path",
+            custom.to_str().unwrap(),
+        ],
+    );
+    if cfg!(target_os = "linux") {
+        assert!(!custom.join("dyrust-maintenance.timer").exists());
+    } else {
+        assert!(!custom.exists());
+    }
+
+    ok(root, &["policy", "--disable"]);
+    let skipped = report(root, &["prune", "--apply", "--if-enabled", "--json"]);
+    assert_eq!(skipped["skipped"], true, "{skipped}");
+    let after = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after["slots"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn leading_global_flags_and_meta_cache_route_through_managed_storage() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["--offline", "check"]);
+    let first = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(first["slots"].as_array().unwrap().len(), 1);
+    assert!(root.join("store/managed-v1/meta-cache").is_dir());
+
+    ok(root, &["--offline", "check"]);
+    let second = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(second["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(second["slots"][0]["builds"], 2);
+}
+
+#[test]
+fn prune_apply_packs_cold_slot_outside_global_lock() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["check", "--offline"]);
+    let pruned = report(root, &["prune", "--cold-days", "0", "--apply", "--json"]);
+    assert_eq!(pruned["applied"], true, "{pruned}");
+    assert!(
+        pruned["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "pack"),
+        "{pruned}"
+    );
+    let after = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after["slots"][0]["archived"], true, "{after}");
+}
+
+#[test]
+fn pack_apply_returns_updated_stats_and_unmanaged_cargo_ignores_mode_typo() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let ver = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(root)
+        .env("DYRUST_STORAGE_MODE", "typo")
+        .args(["cargo", "--version"])
+        .output()
+        .unwrap();
+    assert!(ver.status.success(), "{ver:?}");
+
+    ok(root, &["check", "--offline"]);
+    let packed = report(root, &["pack", "--apply", "--json"]);
+    assert_eq!(packed["applied"], true, "{packed}");
+    assert_eq!(packed["slots"][0]["archived"], true, "{packed}");
+    assert!(packed["objects_bytes"].as_u64().unwrap() > 0, "{packed}");
+}
+
+#[test]
+fn unmanaged_clean_does_not_initialize_store() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+    let out = cmd(root).args(["clean", "--offline"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!store.join("managed-v1").exists());
+    assert!(!store.join("managed-v1/meta-cache").exists());
+}

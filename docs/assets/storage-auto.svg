@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 459" role="img">
+<title>Idle storage reduction after packing managed Cargo intermediates</title>
+<rect width="760" height="459" rx="12" fill="#101c2b"/>
+<g font-family="system-ui,sans-serif" fill="#eef5ff" font-size="13">
+<text x="18" y="28" font-size="17" font-weight="600">Idle storage reduction after compression</text>
+<text x="18" y="52" fill="#b6c8df">Project · OS</text>
+<text x="726" y="52" text-anchor="end" fill="#b6c8df">Active → packed (MiB)</text>
+<text x="18" y="79">percent-encoding-2.3.2 · Windows</text>
+<rect x="275" y="69" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="69" width="142.00" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="79" text-anchor="end">62.3%</text>
+<text x="726" y="79" text-anchor="end">30.5 → 11.5</text>
+<text x="18" y="115">httpdate-1.0.4 · Windows</text>
+<rect x="275" y="105" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="105" width="177.87" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="115" text-anchor="end">78.0%</text>
+<text x="726" y="115" text-anchor="end">643.5 → 141.5</text>
+<text x="18" y="151">percent-encoding-2.3.2 · WSL2</text>
+<rect x="275" y="141" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="141" width="155.72" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="151" text-anchor="end">68.3%</text>
+<text x="726" y="151" text-anchor="end">29.6 → 9.4</text>
+<text x="18" y="187">httpdate-1.0.4 · WSL2</text>
+<rect x="275" y="177" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="177" width="205.99" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="187" text-anchor="end">90.3%</text>
+<text x="726" y="187" text-anchor="end">681.3 → 65.8</text>
+<text x="18" y="223">grep-regex-0.1.15 · Windows</text>
+<rect x="275" y="213" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="213" width="177.99" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="223" text-anchor="end">78.1%</text>
+<text x="726" y="223" text-anchor="end">133.6 → 29.3</text>
+<text x="18" y="259">tokio-1.54.2 · Windows</text>
+<rect x="275" y="249" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="249" width="163.90" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="259" text-anchor="end">71.9%</text>
+<text x="726" y="259" text-anchor="end">827.9 → 232.8</text>
+<text x="18" y="295">bevy_ecs-0.19.0 · Windows</text>
+<rect x="275" y="285" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="285" width="147.65" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="295" text-anchor="end">64.8%</text>
+<text x="726" y="295" text-anchor="end">2,211.7 → 779.4</text>
+<text x="18" y="331">axum-0.8.9 * · Windows</text>
+<rect x="275" y="321" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="321" width="159.88" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="331" text-anchor="end">70.1%</text>
+<text x="726" y="331" text-anchor="end">166.2 → 49.7</text>
+<text x="18" y="367">tauri-2.13.1 * · Windows</text>
+<rect x="275" y="357" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="357" width="177.32" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="367" text-anchor="end">77.8%</text>
+<text x="726" y="367" text-anchor="end">1,758.1 → 390.8</text>
+<text x="18" y="403">ra_ap_syntax-0.0.285 * · Windows</text>
+<rect x="275" y="393" width="228" height="11" rx="4" fill="#30425a"/>
+<rect x="275" y="393" width="169.09" height="11" rx="4" fill="#58d6bf"/>
+<text x="558" y="403" text-anchor="end">74.2%</text>
+<text x="726" y="403" text-anchor="end">310.3 → 80.2</text>
+<text x="18" y="445" fill="#b6c8df">* Consumer test. Logical file sizes, including final outputs. No live disk savings implied.</text></g></svg>

@@ -1,0 +1,2168 @@
+[
+  {
+    "name": "percent-encoding-2.3.2",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+    "copies": 3,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.93.0 (083ac5135 2025-12-15)",
+        "rustc": "rustc 1.93.0 (254b59607 2026-01-19)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 1239.37,
+            "end_bytes": 7947136,
+            "peak_bytes": 7947514,
+            "samples": 17,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 173150208
+          },
+          {
+            "ms": 990.05,
+            "end_bytes": 15894270,
+            "peak_bytes": 15894648,
+            "samples": 13,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 136814592
+          },
+          {
+            "ms": 1225.52,
+            "end_bytes": 23841406,
+            "peak_bytes": 23841406,
+            "samples": 17,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 135856128
+          }
+        ],
+        "warm": [
+          {
+            "ms": 430.68,
+            "end_bytes": 23841406,
+            "peak_bytes": 23841406,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 31064064
+          },
+          {
+            "ms": 311.66,
+            "end_bytes": 23841406,
+            "peak_bytes": 23841406,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 34635776
+          },
+          {
+            "ms": 425.49,
+            "end_bytes": 23841406,
+            "peak_bytes": 23841406,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 34635776
+          }
+        ],
+        "edit": [
+          {
+            "ms": 1127.25,
+            "end_bytes": 26531201,
+            "peak_bytes": 27721522,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 116310016
+          },
+          {
+            "ms": 876.44,
+            "end_bytes": 29220996,
+            "peak_bytes": 29222965,
+            "samples": 10,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 155582464
+          },
+          {
+            "ms": 974.7,
+            "end_bytes": 31910791,
+            "peak_bytes": 33101112,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 118661120
+          }
+        ],
+        "restore": [
+          {
+            "ms": 466.14,
+            "end_bytes": 31910791,
+            "peak_bytes": 31910791,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 30973952
+          },
+          {
+            "ms": 258.35,
+            "end_bytes": 31910791,
+            "peak_bytes": 31910791,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 30973952
+          },
+          {
+            "ms": 500.44,
+            "end_bytes": 31910791,
+            "peak_bytes": 31910791,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 34701312
+          }
+        ]
+      },
+      "peak_bytes": 33101112,
+      "peak_tree_rss_bytes": 173150208,
+      "end_bytes": 31910791,
+      "packed_bytes": null,
+      "restored_bytes": 31910791
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.93.0 (083ac5135 2025-12-15)",
+        "rustc": "rustc 1.93.0 (254b59607 2026-01-19)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 2611.12,
+            "end_bytes": 7970420,
+            "peak_bytes": 7971134,
+            "samples": 35,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 168316928
+          },
+          {
+            "ms": 2802.83,
+            "end_bytes": 15940812,
+            "peak_bytes": 16369046,
+            "samples": 36,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 186310656
+          },
+          {
+            "ms": 2286.57,
+            "end_bytes": 23911203,
+            "peak_bytes": 23911203,
+            "samples": 28,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 156516352
+          }
+        ],
+        "warm": [
+          {
+            "ms": 359.25,
+            "end_bytes": 23911203,
+            "peak_bytes": 23911208,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 70144000
+          },
+          {
+            "ms": 520.78,
+            "end_bytes": 23911203,
+            "peak_bytes": 23911208,
+            "samples": 6,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 73953280
+          },
+          {
+            "ms": 510.58,
+            "end_bytes": 23911203,
+            "peak_bytes": 23911208,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 74199040
+          }
+        ],
+        "edit": [
+          {
+            "ms": 1311.28,
+            "end_bytes": 26600998,
+            "peak_bytes": 27791324,
+            "samples": 16,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 155725824
+          },
+          {
+            "ms": 1278.13,
+            "end_bytes": 29290792,
+            "peak_bytes": 30481118,
+            "samples": 15,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 185233408
+          },
+          {
+            "ms": 1200.88,
+            "end_bytes": 31980587,
+            "peak_bytes": 33170913,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 191729664
+          }
+        ],
+        "pack": [
+          {
+            "ms": 734.74,
+            "end_bytes": 12062559,
+            "peak_bytes": 34935329,
+            "samples": 9,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 8359936
+          }
+        ],
+        "restore": [
+          {
+            "ms": 436.63,
+            "end_bytes": 19800987,
+            "peak_bytes": 19800992,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 70840320
+          },
+          {
+            "ms": 458.68,
+            "end_bytes": 27480572,
+            "peak_bytes": 29359294,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 70856704
+          },
+          {
+            "ms": 457.2,
+            "end_bytes": 35202231,
+            "peak_bytes": 35202236,
+            "samples": 6,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 74440704
+          }
+        ]
+      },
+      "peak_bytes": 35202236,
+      "peak_tree_rss_bytes": 191729664,
+      "end_bytes": 31980587,
+      "packed_bytes": 12062559,
+      "restored_bytes": 35202231
+    }
+  },
+  {
+    "name": "httpdate-1.0.4",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3",
+    "copies": 3,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.93.0 (083ac5135 2025-12-15)",
+        "rustc": "rustc 1.93.0 (254b59607 2026-01-19)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 28552.16,
+            "end_bytes": 222331485,
+            "peak_bytes": 222331880,
+            "samples": 372,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 829595648
+          },
+          {
+            "ms": 16848.03,
+            "end_bytes": 444662968,
+            "peak_bytes": 473855987,
+            "samples": 176,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 913465344
+          },
+          {
+            "ms": 13056.04,
+            "end_bytes": 666994451,
+            "peak_bytes": 666994451,
+            "samples": 133,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 843141120
+          }
+        ],
+        "warm": [
+          {
+            "ms": 255.32,
+            "end_bytes": 666994451,
+            "peak_bytes": 666994451,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49627136
+          },
+          {
+            "ms": 251.6,
+            "end_bytes": 666994451,
+            "peak_bytes": 666994451,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49446912
+          },
+          {
+            "ms": 252.48,
+            "end_bytes": 666994451,
+            "peak_bytes": 666994451,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49123328
+          }
+        ],
+        "edit": [
+          {
+            "ms": 756.14,
+            "end_bytes": 669506427,
+            "peak_bytes": 670699812,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 101658624
+          },
+          {
+            "ms": 763.76,
+            "end_bytes": 672018403,
+            "peak_bytes": 673211788,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 108699648
+          },
+          {
+            "ms": 747.36,
+            "end_bytes": 674530378,
+            "peak_bytes": 675723763,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 147746816
+          }
+        ],
+        "restore": [
+          {
+            "ms": 249.51,
+            "end_bytes": 674530378,
+            "peak_bytes": 674530378,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49369088
+          },
+          {
+            "ms": 245.7,
+            "end_bytes": 674530378,
+            "peak_bytes": 674530378,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 35348480
+          },
+          {
+            "ms": 246.15,
+            "end_bytes": 674530378,
+            "peak_bytes": 674530378,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49389568
+          }
+        ]
+      },
+      "peak_bytes": 675723763,
+      "peak_tree_rss_bytes": 913465344,
+      "end_bytes": 674530378,
+      "packed_bytes": null,
+      "restored_bytes": 674530378
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.93.0 (083ac5135 2025-12-15)",
+        "rustc": "rustc 1.93.0 (254b59607 2026-01-19)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 13736.6,
+            "end_bytes": 222395580,
+            "peak_bytes": 239394250,
+            "samples": 176,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 985714688
+          },
+          {
+            "ms": 12855.23,
+            "end_bytes": 444791130,
+            "peak_bytes": 444791130,
+            "samples": 146,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 901480448
+          },
+          {
+            "ms": 12719.28,
+            "end_bytes": 667186679,
+            "peak_bytes": 669089789,
+            "samples": 126,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 892727296
+          }
+        ],
+        "warm": [
+          {
+            "ms": 340.88,
+            "end_bytes": 667186679,
+            "peak_bytes": 667186686,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 48783360
+          },
+          {
+            "ms": 325.25,
+            "end_bytes": 667186679,
+            "peak_bytes": 667186686,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 50155520
+          },
+          {
+            "ms": 319.9,
+            "end_bytes": 667186679,
+            "peak_bytes": 667186686,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 49831936
+          }
+        ],
+        "edit": [
+          {
+            "ms": 880.85,
+            "end_bytes": 669706845,
+            "peak_bytes": 669706852,
+            "samples": 8,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 104579072
+          },
+          {
+            "ms": 1058.73,
+            "end_bytes": 672227012,
+            "peak_bytes": 673412212,
+            "samples": 9,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 117391360
+          },
+          {
+            "ms": 1057.49,
+            "end_bytes": 674747180,
+            "peak_bytes": 675932380,
+            "samples": 9,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 107626496
+          }
+        ],
+        "pack": [
+          {
+            "ms": 3276.62,
+            "end_bytes": 148346199,
+            "peak_bytes": 735558054,
+            "samples": 35,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 11366400
+          }
+        ],
+        "restore": [
+          {
+            "ms": 2340.31,
+            "end_bytes": 330566171,
+            "peak_bytes": 397042321,
+            "samples": 19,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 57303040
+          },
+          {
+            "ms": 1453.93,
+            "end_bytes": 512777758,
+            "peak_bytes": 554122491,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 55128064
+          },
+          {
+            "ms": 1740.94,
+            "end_bytes": 677691944,
+            "peak_bytes": 757435773,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": 55205888
+          }
+        ]
+      },
+      "peak_bytes": 757435773,
+      "peak_tree_rss_bytes": 985714688,
+      "end_bytes": 674747180,
+      "packed_bytes": 148346199,
+      "restored_bytes": 677691944
+    }
+  },
+  {
+    "name": "percent-encoding-2.3.2",
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "system": "WSL2",
+    "archive_sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+    "copies": 3,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 224.56,
+            "end_bytes": 10360068,
+            "peak_bytes": 10362593,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 202.38,
+            "end_bytes": 20720140,
+            "peak_bytes": 20720140,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 198.43,
+            "end_bytes": 31080212,
+            "peak_bytes": 31080212,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 14.75,
+            "end_bytes": 31080212,
+            "peak_bytes": 31080212,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 13.08,
+            "end_bytes": 31080212,
+            "peak_bytes": 31080212,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 15.85,
+            "end_bytes": 31080212,
+            "peak_bytes": 31080212,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 83.53,
+            "end_bytes": 31056867,
+            "peak_bytes": 31080212,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 86.05,
+            "end_bytes": 31033517,
+            "peak_bytes": 31056867,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 85.7,
+            "end_bytes": 31010167,
+            "peak_bytes": 31033517,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 13.98,
+            "end_bytes": 31010167,
+            "peak_bytes": 31010167,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 12.14,
+            "end_bytes": 31010167,
+            "peak_bytes": 31010167,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 12.87,
+            "end_bytes": 31010167,
+            "peak_bytes": 31010167,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 31080212,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 31010167,
+      "packed_bytes": null,
+      "restored_bytes": 31010167
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 213.81,
+            "end_bytes": 10360873,
+            "peak_bytes": 10363738,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 203.71,
+            "end_bytes": 20721713,
+            "peak_bytes": 20722020,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 203.41,
+            "end_bytes": 31082561,
+            "peak_bytes": 31082561,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 18.91,
+            "end_bytes": 31082561,
+            "peak_bytes": 31082561,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 17.68,
+            "end_bytes": 31082561,
+            "peak_bytes": 31082561,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 17.82,
+            "end_bytes": 31082561,
+            "peak_bytes": 31082561,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 87.93,
+            "end_bytes": 31059213,
+            "peak_bytes": 31082561,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 85.62,
+            "end_bytes": 31035870,
+            "peak_bytes": 31059213,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 89.19,
+            "end_bytes": 31012519,
+            "peak_bytes": 32973849,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 236.25,
+            "end_bytes": 9831884,
+            "peak_bytes": 33343366,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 33.69,
+            "end_bytes": 16893259,
+            "peak_bytes": 16893259,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 32.54,
+            "end_bytes": 23954666,
+            "peak_bytes": 23954666,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 32.92,
+            "end_bytes": 31012519,
+            "peak_bytes": 31012519,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 33343366,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 31012519,
+      "packed_bytes": 9831884,
+      "restored_bytes": 31012519
+    }
+  },
+  {
+    "name": "httpdate-1.0.4",
+    "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "system": "WSL2",
+    "archive_sha256": "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3",
+    "copies": 3,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 6613.84,
+            "end_bytes": 238125770,
+            "peak_bytes": 238125770,
+            "samples": 123,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 6483.61,
+            "end_bytes": 476251537,
+            "peak_bytes": 476251537,
+            "samples": 114,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 6658.01,
+            "end_bytes": 714377299,
+            "peak_bytes": 721733151,
+            "samples": 110,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 41.17,
+            "end_bytes": 714377299,
+            "peak_bytes": 714377299,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 38.14,
+            "end_bytes": 714377299,
+            "peak_bytes": 714377299,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 38.07,
+            "end_bytes": 714377299,
+            "peak_bytes": 714377299,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 119.63,
+            "end_bytes": 714348079,
+            "peak_bytes": 715230022,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 109.84,
+            "end_bytes": 714318864,
+            "peak_bytes": 714610353,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 107.6,
+            "end_bytes": 714289653,
+            "peak_bytes": 714974933,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 36.45,
+            "end_bytes": 714289653,
+            "peak_bytes": 714289653,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 36.79,
+            "end_bytes": 714289653,
+            "peak_bytes": 714289653,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 37.81,
+            "end_bytes": 714289653,
+            "peak_bytes": 714289653,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 721733151,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 714289653,
+      "packed_bytes": null,
+      "restored_bytes": 714289653
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 6605.74,
+            "end_bytes": 238144600,
+            "peak_bytes": 238144600,
+            "samples": 122,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 6459.14,
+            "end_bytes": 476289174,
+            "peak_bytes": 479721200,
+            "samples": 112,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 6548.59,
+            "end_bytes": 714433748,
+            "peak_bytes": 725395688,
+            "samples": 106,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 53.92,
+            "end_bytes": 714433748,
+            "peak_bytes": 714434076,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 48.74,
+            "end_bytes": 714433748,
+            "peak_bytes": 714433748,
+            "samples": 0,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 58.98,
+            "end_bytes": 714433748,
+            "peak_bytes": 714434076,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 128.62,
+            "end_bytes": 714404531,
+            "peak_bytes": 714433748,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 166.3,
+            "end_bytes": 714375313,
+            "peak_bytes": 714404531,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 209.95,
+            "end_bytes": 714346088,
+            "peak_bytes": 716055311,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 1466.36,
+            "end_bytes": 68947524,
+            "peak_bytes": 776155209,
+            "samples": 25,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 168.16,
+            "end_bytes": 303657566,
+            "peak_bytes": 303657573,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 158.97,
+            "end_bytes": 538367513,
+            "peak_bytes": 538367513,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 206.82,
+            "end_bytes": 714346088,
+            "peak_bytes": 753001996,
+            "samples": 3,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 776155209,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 714346088,
+      "packed_bytes": 68947524,
+      "restored_bytes": 714346088
+    }
+  },
+  {
+    "name": "grep-regex-0.1.15",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 14592.84,
+            "end_bytes": 64061219,
+            "peak_bytes": 65459165,
+            "samples": 286,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 3625.5,
+            "end_bytes": 128122436,
+            "peak_bytes": 128161534,
+            "samples": 67,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 67.04,
+            "end_bytes": 128122436,
+            "peak_bytes": 128122436,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 67.32,
+            "end_bytes": 128122436,
+            "peak_bytes": 128122436,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 790.16,
+            "end_bytes": 134045735,
+            "peak_bytes": 134087065,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 689.92,
+            "end_bytes": 139969039,
+            "peak_bytes": 143731073,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 64.87,
+            "end_bytes": 139969039,
+            "peak_bytes": 139969039,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 62.69,
+            "end_bytes": 139969039,
+            "peak_bytes": 139969039,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 143731073,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 139969039,
+      "packed_bytes": null,
+      "restored_bytes": 139969039
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 3772.39,
+            "end_bytes": 64096839,
+            "peak_bytes": 64159512,
+            "samples": 72,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 3976.54,
+            "end_bytes": 128193644,
+            "peak_bytes": 128256327,
+            "samples": 71,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 114.52,
+            "end_bytes": 128193643,
+            "peak_bytes": 128193963,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 105.06,
+            "end_bytes": 128193643,
+            "peak_bytes": 128193649,
+            "samples": 1,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 683.06,
+            "end_bytes": 134116941,
+            "peak_bytes": 134181527,
+            "samples": 11,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 692.57,
+            "end_bytes": 140040242,
+            "peak_bytes": 140104828,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 676.25,
+            "end_bytes": 30715641,
+            "peak_bytes": 162301689,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 584.17,
+            "end_bytes": 93547338,
+            "peak_bytes": 101933385,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 383.06,
+            "end_bytes": 142502490,
+            "peak_bytes": 164677839,
+            "samples": 6,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 164677839,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 140040242,
+      "packed_bytes": 30715641,
+      "restored_bytes": 142502490
+    }
+  },
+  {
+    "name": "tokio-1.54.2",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": false,
+    "features": "full,test-util",
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 15783.15,
+            "end_bytes": 349539837,
+            "peak_bytes": 349611446,
+            "samples": 259,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 15437.12,
+            "end_bytes": 699079671,
+            "peak_bytes": 699151280,
+            "samples": 207,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 1039.65,
+            "end_bytes": 699079671,
+            "peak_bytes": 699079671,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1009.12,
+            "end_bytes": 699079671,
+            "peak_bytes": 699079671,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 3013.89,
+            "end_bytes": 783496765,
+            "peak_bytes": 783580441,
+            "samples": 40,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 3038.45,
+            "end_bytes": 867913859,
+            "peak_bytes": 867997535,
+            "samples": 38,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 1007.92,
+            "end_bytes": 867913859,
+            "peak_bytes": 867913859,
+            "samples": 13,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1005.01,
+            "end_bytes": 867913859,
+            "peak_bytes": 867913859,
+            "samples": 13,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 867997535,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 867913859,
+      "packed_bytes": null,
+      "restored_bytes": 867913859
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 15662.72,
+            "end_bytes": 349630742,
+            "peak_bytes": 349758101,
+            "samples": 238,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 30156.32,
+            "end_bytes": 699261448,
+            "peak_bytes": 699388817,
+            "samples": 304,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 1294.27,
+            "end_bytes": 699261449,
+            "peak_bytes": 699261456,
+            "samples": 15,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1160.2,
+            "end_bytes": 699261449,
+            "peak_bytes": 699261456,
+            "samples": 15,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 3869.02,
+            "end_bytes": 783686728,
+            "peak_bytes": 784702895,
+            "samples": 45,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 3531.1,
+            "end_bytes": 868112005,
+            "peak_bytes": 869128172,
+            "samples": 42,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 4906.03,
+            "end_bytes": 244064605,
+            "peak_bytes": 1021501674,
+            "samples": 51,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 2145.5,
+            "end_bytes": 599912601,
+            "peak_bytes": 663012831,
+            "samples": 30,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 3040.14,
+            "end_bytes": 892908141,
+            "peak_bytes": 1031083283,
+            "samples": 30,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 1031083283,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 868112005,
+      "packed_bytes": 244064605,
+      "restored_bytes": 892908141
+    }
+  },
+  {
+    "name": "bevy_ecs-0.19.0",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": false,
+    "features": null,
+    "locked": true,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 76143.01,
+            "end_bytes": 795685214,
+            "peak_bytes": 802138758,
+            "samples": 1130,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 93690.73,
+            "end_bytes": 1591370437,
+            "peak_bytes": 1597823981,
+            "samples": 922,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 1460.38,
+            "end_bytes": 1591370437,
+            "peak_bytes": 1591370437,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1431.56,
+            "end_bytes": 1591370437,
+            "peak_bytes": 1591370437,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 14498.18,
+            "end_bytes": 1955148953,
+            "peak_bytes": 1966823155,
+            "samples": 154,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 13782.44,
+            "end_bytes": 2318927538,
+            "peak_bytes": 2350395660,
+            "samples": 121,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 1462.93,
+            "end_bytes": 2318927538,
+            "peak_bytes": 2318927538,
+            "samples": 10,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1023.54,
+            "end_bytes": 2318927538,
+            "peak_bytes": 2318927538,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 2350395660,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 2318927538,
+      "packed_bytes": null,
+      "restored_bytes": 2318927538
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 216910.12,
+            "end_bytes": 795794607,
+            "peak_bytes": 802255306,
+            "samples": 2839,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 213183.42,
+            "end_bytes": 1591589179,
+            "peak_bytes": 1591723616,
+            "samples": 2353,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 7815.13,
+            "end_bytes": 1591589179,
+            "peak_bytes": 1591589186,
+            "samples": 76,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1519.69,
+            "end_bytes": 1591589179,
+            "peak_bytes": 1591589186,
+            "samples": 12,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 50151.47,
+            "end_bytes": 1955367676,
+            "peak_bytes": 1967097870,
+            "samples": 527,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 15028.73,
+            "end_bytes": 2319146197,
+            "peak_bytes": 2330876391,
+            "samples": 184,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 9490.32,
+            "end_bytes": 817265984,
+            "peak_bytes": 2747616912,
+            "samples": 120,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 5247.32,
+            "end_bytes": 1761476554,
+            "peak_bytes": 2133913646,
+            "samples": 72,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 8055.1,
+            "end_bytes": 2665892524,
+            "peak_bytes": 3083268786,
+            "samples": 93,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 3083268786,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 2319146197,
+      "packed_bytes": 817265984,
+      "restored_bytes": 2665892524
+    }
+  },
+  {
+    "name": "axum-0.8.9",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": true,
+    "features": null,
+    "locked": false,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 35235.31,
+            "end_bytes": 86428094,
+            "peak_bytes": 86442742,
+            "samples": 565,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 87228.99,
+            "end_bytes": 172856186,
+            "peak_bytes": 173266097,
+            "samples": 1431,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 4143.48,
+            "end_bytes": 172856186,
+            "peak_bytes": 172856186,
+            "samples": 60,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 654.36,
+            "end_bytes": 172856186,
+            "peak_bytes": 172856186,
+            "samples": 8,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 8745.69,
+            "end_bytes": 173539002,
+            "peak_bytes": 174727966,
+            "samples": 129,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 40599.08,
+            "end_bytes": 174221818,
+            "peak_bytes": 175410782,
+            "samples": 613,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 849.26,
+            "end_bytes": 174221818,
+            "peak_bytes": 174221818,
+            "samples": 11,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 664.04,
+            "end_bytes": 174221818,
+            "peak_bytes": 174221818,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 175410782,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 174221818,
+      "packed_bytes": null,
+      "restored_bytes": 174221818
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 32842.52,
+            "end_bytes": 86452658,
+            "peak_bytes": 86452658,
+            "samples": 574,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 12071.85,
+            "end_bytes": 172905285,
+            "peak_bytes": 172927148,
+            "samples": 175,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 1401.62,
+            "end_bytes": 172905285,
+            "peak_bytes": 172905645,
+            "samples": 18,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1076.17,
+            "end_bytes": 172905286,
+            "peak_bytes": 172905292,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 3177.73,
+            "end_bytes": 173588102,
+            "peak_bytes": 174783954,
+            "samples": 48,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 2319.66,
+            "end_bytes": 174270918,
+            "peak_bytes": 175466770,
+            "samples": 34,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 6678.23,
+            "end_bytes": 52066488,
+            "peak_bytes": 204823985,
+            "samples": 109,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 964.42,
+            "end_bytes": 122224055,
+            "peak_bytes": 142490685,
+            "samples": 13,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1513.48,
+            "end_bytes": 183159159,
+            "peak_bytes": 215556623,
+            "samples": 19,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 215556623,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 174270918,
+      "packed_bytes": 52066488,
+      "restored_bytes": 183159159
+    }
+  },
+  {
+    "name": "tauri-2.13.1",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": true,
+    "features": null,
+    "locked": false,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 65423.08,
+            "end_bytes": 919661671,
+            "peak_bytes": 919781135,
+            "samples": 587,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 55991.7,
+            "end_bytes": 1839321606,
+            "peak_bytes": 1839321606,
+            "samples": 342,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 868.82,
+            "end_bytes": 1839321606,
+            "peak_bytes": 1839321606,
+            "samples": 6,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 659.1,
+            "end_bytes": 1839321606,
+            "peak_bytes": 1839321606,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 1551.85,
+            "end_bytes": 1841099123,
+            "peak_bytes": 1841797961,
+            "samples": 11,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 1211.66,
+            "end_bytes": 1842876620,
+            "peak_bytes": 1843575458,
+            "samples": 9,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 491.9,
+            "end_bytes": 1842876620,
+            "peak_bytes": 1842876620,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 482.7,
+            "end_bytes": 1842876620,
+            "peak_bytes": 1842876620,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 1843575458,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 1842876620,
+      "packed_bytes": null,
+      "restored_bytes": 1842876620
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 52212.2,
+            "end_bytes": 919963207,
+            "peak_bytes": 919963207,
+            "samples": 488,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 56408.49,
+            "end_bytes": 1839926384,
+            "peak_bytes": 1839989464,
+            "samples": 258,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 1308.24,
+            "end_bytes": 1839926382,
+            "peak_bytes": 1839926743,
+            "samples": 7,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 660.57,
+            "end_bytes": 1839926382,
+            "peak_bytes": 1839926389,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 3470.18,
+            "end_bytes": 1841712093,
+            "peak_bytes": 1842426926,
+            "samples": 15,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 2375.43,
+            "end_bytes": 1843497801,
+            "peak_bytes": 1844212634,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 21727.19,
+            "end_bytes": 409747177,
+            "peak_bytes": 2111569568,
+            "samples": 135,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 11816.37,
+            "end_bytes": 1196489575,
+            "peak_bytes": 1373131895,
+            "samples": 60,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 9145.17,
+            "end_bytes": 1856771842,
+            "peak_bytes": 2156754584,
+            "samples": 32,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 2156754584,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 1843497801,
+      "packed_bytes": 409747177,
+      "restored_bytes": 1856771842
+    }
+  },
+  {
+    "name": "ra_ap_syntax-0.0.285",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "system": "Windows",
+    "archive_sha256": null,
+    "copies": 2,
+    "consumer": true,
+    "features": null,
+    "locked": false,
+    "sample_interval": 0.05,
+    "cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 9965.36,
+            "end_bytes": 162229483,
+            "peak_bytes": 163620985,
+            "samples": 165,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 12854.89,
+            "end_bytes": 324458966,
+            "peak_bytes": 324476004,
+            "samples": 159,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 2076.37,
+            "end_bytes": 324458966,
+            "peak_bytes": 324458966,
+            "samples": 24,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 226.2,
+            "end_bytes": 324458966,
+            "peak_bytes": 324458966,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 865.63,
+            "end_bytes": 324855498,
+            "peak_bytes": 325389452,
+            "samples": 8,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 758.24,
+            "end_bytes": 325252030,
+            "peak_bytes": 325785984,
+            "samples": 9,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 234.15,
+            "end_bytes": 325252030,
+            "peak_bytes": 325252030,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 188.34,
+            "end_bytes": 325252030,
+            "peak_bytes": 325252030,
+            "samples": 2,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 325785984,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 325252030,
+      "packed_bytes": null,
+      "restored_bytes": 325252030
+    },
+    "dyrust-cargo": {
+      "versions": {
+        "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+      },
+      "phases": {
+        "cold": [
+          {
+            "ms": 18468.47,
+            "end_bytes": 162300682,
+            "peak_bytes": 162326411,
+            "samples": 257,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 17860.98,
+            "end_bytes": 324601331,
+            "peak_bytes": 324627072,
+            "samples": 208,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "warm": [
+          {
+            "ms": 567.31,
+            "end_bytes": 324601331,
+            "peak_bytes": 324601338,
+            "samples": 5,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 352.01,
+            "end_bytes": 324601331,
+            "peak_bytes": 324601338,
+            "samples": 4,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "edit": [
+          {
+            "ms": 1068.7,
+            "end_bytes": 324997862,
+            "peak_bytes": 325540193,
+            "samples": 11,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 963.8,
+            "end_bytes": 325394394,
+            "peak_bytes": 325936725,
+            "samples": 10,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "pack": [
+          {
+            "ms": 3918.49,
+            "end_bytes": 84079976,
+            "peak_bytes": 377900005,
+            "samples": 41,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ],
+        "restore": [
+          {
+            "ms": 974.79,
+            "end_bytes": 218887512,
+            "peak_bytes": 255317575,
+            "samples": 14,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          },
+          {
+            "ms": 967.7,
+            "end_bytes": 332671383,
+            "peak_bytes": 382584158,
+            "samples": 13,
+            "missed_samples": 0,
+            "peak_tree_rss_bytes": null
+          }
+        ]
+      },
+      "peak_bytes": 382584158,
+      "peak_tree_rss_bytes": null,
+      "end_bytes": 325394394,
+      "packed_bytes": 84079976,
+      "restored_bytes": 332671383
+    }
+  }
+]

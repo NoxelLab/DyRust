@@ -1,0 +1,885 @@
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, BufWriter, Read, Write},
+    path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn valid_key(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn format_bytes(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let (factor, unit) = if n >= 1_u64 << 40 {
+        (1_u64 << 40, "TiB")
+    } else if n >= 1_u64 << 30 {
+        (1_u64 << 30, "GiB")
+    } else if n >= 1_u64 << 20 {
+        (1_u64 << 20, "MiB")
+    } else {
+        (1024, "KiB")
+    };
+    format!("{:.2} {unit}", n as f64 / factor as f64)
+}
+
+pub(crate) fn is_plain(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() || meta.is_file()
+}
+
+pub(crate) fn strip_trailing_sep(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+pub(crate) fn is_plain_dir(path: &Path) -> bool {
+    let clean = strip_trailing_sep(path);
+    clean
+        .symlink_metadata()
+        .is_ok_and(|m| is_plain(&m) && m.is_dir())
+}
+
+pub(crate) fn sync_if_ntfs_compressed(file: &File, size: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    if size >= 1 << 20 {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED
+            != 0
+        {
+            file.sync_all()?;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (file, size);
+    Ok(())
+}
+
+pub(crate) fn ensure_dir(path: &Path) -> Result<()> {
+    let clean = strip_trailing_sep(path);
+    let meta = clean.symlink_metadata()?;
+    ensure!(
+        is_plain(&meta) && meta.is_dir(),
+        "unsafe directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn ensure_dir_create(path: &Path) -> Result<()> {
+    let clean = strip_trailing_sep(path);
+    match clean.symlink_metadata() {
+        Ok(m) => {
+            ensure!(
+                is_plain(&m) && m.is_dir(),
+                "unsafe directory: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&clean) {
+            Ok(()) => ensure_dir(&clean),
+            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => ensure_dir(&clean),
+            Err(ce) => Err(ce.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn ensure_regular(path: &Path) -> Result<Metadata> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        is_plain(&meta) && meta.is_file(),
+        "unsafe file: {}",
+        path.display()
+    );
+    Ok(meta)
+}
+
+pub(crate) fn open_regular_read(path: &Path) -> Result<File> {
+    ensure_regular(path).with_context(|| format!("inspect {path:?}"))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
+    let meta = file.metadata()?;
+    ensure!(
+        is_plain(&meta) && meta.is_file(),
+        "expected regular file {path:?}"
+    );
+    Ok(file)
+}
+
+fn open_lock_file(path: &Path, create: bool) -> Result<File> {
+    match path.symlink_metadata() {
+        Ok(m) => ensure!(
+            is_plain(&m) && m.is_file(),
+            "unsafe lock: {}",
+            path.display()
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && create => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        is_plain(&meta) && meta.is_file(),
+        "unsafe lock: {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn is_lock_contended(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock
+        || (err.raw_os_error().is_some()
+            && err.raw_os_error() == fs2::lock_contended_error().raw_os_error())
+}
+
+pub(crate) fn open_lock(path: &Path) -> Result<File> {
+    let file = open_lock_file(path, true)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn try_open_lock_exclusive(path: &Path) -> Result<Option<File>> {
+    let file = open_lock_file(path, true)?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if is_lock_contended(&e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn open_lock_shared(path: &Path) -> Result<File> {
+    let file = open_lock_file(path, true)?;
+    fs2::FileExt::lock_shared(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn is_lock_held(path: &Path) -> bool {
+    let file = match open_lock_existing(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return err
+                .downcast_ref::<io::Error>()
+                .is_none_or(|e| e.kind() != io::ErrorKind::NotFound);
+        }
+    };
+    fs2::FileExt::try_lock_exclusive(&file).is_err()
+}
+
+pub(crate) fn open_lock_existing(path: &Path) -> Result<File> {
+    open_lock_file(path, false)
+}
+
+pub(crate) fn enable_ntfs_compression(path: &Path) {
+    #[cfg(not(windows))]
+    let _ = path;
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::{
+            Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+            System::IO::DeviceIoControl,
+        };
+        let Ok(directory) = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return;
+        };
+        if !directory
+            .metadata()
+            .is_ok_and(|m| is_plain(&m) && m.is_dir())
+        {
+            return;
+        }
+        const FSCTL_SET_COMPRESSION: u32 = 0x0009_c040;
+        let default_format: u16 = 1;
+        let mut returned = 0;
+        // SAFETY: synchronous request with a live directory handle and USHORT input.
+        unsafe {
+            DeviceIoControl(
+                directory.as_raw_handle(),
+                FSCTL_SET_COMPRESSION,
+                std::ptr::from_ref(&default_format).cast(),
+                2,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
+    let mut input = open_regular_read(src)?;
+    let meta = input.metadata()?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn fclonefileat(
+                srcfd: libc::c_int,
+                dst_dirfd: libc::c_int,
+                dst: *const libc::c_char,
+                flags: u32,
+            ) -> libc::c_int;
+        }
+        if let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) {
+            // SAFETY: input is an open regular file descriptor and c_dst is a valid NUL-terminated string.
+            let rc = unsafe { fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(err.into());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        let mut out = File::create_new(dst)?;
+        #[cfg(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))]
+        const FICLONE: libc::Ioctl = 0x8004_9409 as libc::Ioctl;
+        #[cfg(not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )))]
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+        // SAFETY: both file descriptors are open regular files for the duration of the ioctl.
+        let cloned = unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, input.as_raw_fd()) } == 0;
+        if !cloned && let Err(err) = io::copy(&mut input, &mut out) {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(err.into());
+        }
+        if let Ok(mtime) = meta.modified() {
+            let _ = out.set_modified(mtime);
+        }
+        let _ = out.set_permissions(fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ));
+        Ok(cloned)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut out = File::create_new(dst)?;
+        if let Err(err) = io::copy(&mut input, &mut out) {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(err.into());
+        }
+        if let Ok(mtime) = meta.modified() {
+            let _ = out.set_modified(mtime);
+        }
+        if let Err(err) = sync_if_ntfs_compressed(&out, meta.len()) {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = out.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ));
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn spawn_detached(cmd: &mut std::process::Command) -> Result<u32> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS,
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid and nice are async-signal-safe and touch no Rust allocations.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::nice(10);
+                Ok(())
+            });
+        }
+    }
+    Ok(cmd.spawn()?.id())
+}
+
+pub(crate) fn single_link(file: &File) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() == 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file owns a live handle and info is writable for the entire call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: the call succeeded and initialized the structure.
+        Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("cannot check link count on this platform")
+}
+
+#[cfg(not(windows))]
+pub(crate) fn available_space(path: impl AsRef<Path>) -> io::Result<u64> {
+    fs2::available_space(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn available_space(path: impl AsRef<Path>) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut name: Vec<_> = path.as_ref().as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    name.push(0);
+    let mut available = 0;
+    // SAFETY: terminated directory name, writable caller quota, optional outputs omitted.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = open_regular_read(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.len() <= 64 << 20, "invalid metadata");
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 64 << 20, "oversize metadata");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn persist_with_retry(mut tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..10u64 {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if attempt < 9
+                        && (err.error.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.error.raw_os_error(), Some(5 | 32))) =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 5));
+                }
+                Err(err) => return Err(err.error.into()),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        tmp.persist(path)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn persist_noclobber_with_retry(
+    mut tmp: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..10u64 {
+            match tmp.persist_noclobber(path) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(err)
+                    if attempt < 9
+                        && (err.error.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.error.raw_os_error(), Some(5 | 32))) =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 5));
+                }
+                Err(err) => return Err(err.error.into()),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        match tmp.persist_noclobber(path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.error.into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_tree(root: &Path) {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, SetFileAttributesW};
+    let mut stack = vec![root.to_owned()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_plain(&meta) {
+            continue;
+        }
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_READONLY != 0 {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+            // SAFETY: wide is a valid NUL-terminated UTF-16 path string.
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), cleared);
+            }
+        }
+        if meta.is_dir()
+            && let Ok(entries) = fs::read_dir(&path)
+        {
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_dir_all_safe(path: &Path) -> Result<()> {
+    let clean = strip_trailing_sep(path);
+    match clean.symlink_metadata() {
+        Ok(m) => ensure!(
+            is_plain(&m) && m.is_dir(),
+            "unsafe directory: {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..6u64 {
+            match fs::remove_dir_all(&clean) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err)
+                    if attempt < 5
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    if attempt == 0 {
+                        clear_readonly_tree(&clean);
+                    }
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 10));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        match last_err {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::remove_dir_all(&clean) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json_atomic(path, value, true)
+}
+
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
+    {
+        let mut buf = BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut buf, value)?;
+        buf.flush()?;
+    }
+    ensure!(
+        tmp.as_file().metadata()?.len() <= 64 << 20,
+        "oversize metadata"
+    );
+    if durable {
+        tmp.as_file().sync_all()?;
+    }
+    persist_with_retry(tmp, path)?;
+    if durable {
+        sync_parent_dir(path);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().context("missing parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().sync_all()?;
+    persist_with_retry(tmp, path)?;
+    sync_parent_dir(path);
+    Ok(())
+}
+
+pub(crate) fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
+    write_bytes_atomic(path, content.as_bytes())
+}
+
+#[cfg(unix)]
+fn is_unmounted_posix_mount(project: &Path) -> bool {
+    use std::ffi::OsStr;
+    let comps: Vec<&OsStr> = project.components().map(|c| c.as_os_str()).collect();
+    let mount_depth = match comps.as_slice() {
+        [root, top, _, ..]
+            if *root == OsStr::new("/")
+                && (*top == OsStr::new("mnt") || *top == OsStr::new("Volumes")) =>
+        {
+            Some(3)
+        }
+        [root, top, _, _, ..] if *root == OsStr::new("/") && *top == OsStr::new("media") => Some(4),
+        [root, run, media, _, _, ..]
+            if *root == OsStr::new("/")
+                && *run == OsStr::new("run")
+                && *media == OsStr::new("media") =>
+        {
+            Some(5)
+        }
+        _ => None,
+    };
+    let Some(depth) = mount_depth else {
+        return false;
+    };
+    let mount_point: PathBuf = comps[..depth].iter().collect();
+    match fs::read_dir(&mount_point) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn project_missing(project: &Path) -> bool {
+    let Some(root) = project.ancestors().last() else {
+        return false;
+    };
+    if !root.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    if is_unmounted_posix_mount(project) {
+        return false;
+    }
+    matches!(
+        fs::symlink_metadata(project),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    )
+}
+
+pub(crate) fn canonical_path_string(path: &Path) -> Result<String> {
+    if path.try_exists()? {
+        return Ok(path.canonicalize()?.to_string_lossy().into_owned());
+    }
+    let abs = std::path::absolute(path)?;
+    let mut cur = PathBuf::new();
+    let mut rest = Vec::new();
+    let mut missing = false;
+    for comp in abs.components() {
+        if !missing {
+            match comp {
+                Component::Prefix(p) => cur.push(p.as_os_str()),
+                Component::RootDir => cur.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.try_exists()? {
+                        cur = cur.canonicalize()?;
+                    }
+                    cur.pop();
+                }
+                Component::Normal(c) => {
+                    let next = cur.join(c);
+                    if next.try_exists()? {
+                        cur = next;
+                    } else {
+                        missing = true;
+                        rest.push(comp);
+                    }
+                }
+            }
+        } else {
+            rest.push(comp);
+        }
+    }
+    let mut base = if cur.try_exists()? {
+        cur.canonicalize()?
+    } else {
+        cur
+    };
+    for comp in rest {
+        match comp {
+            Component::Normal(c) => base.push(c),
+            Component::ParentDir => {
+                base.pop();
+            }
+            _ => {}
+        }
+        if base.try_exists().unwrap_or(false)
+            && let Ok(canon) = base.canonicalize()
+        {
+            base = canon;
+        }
+    }
+    Ok(base.to_string_lossy().into_owned())
+}
+
+pub(crate) fn sha256_file(path: &Path, max_bytes: u64) -> Result<Option<String>> {
+    match path.symlink_metadata() {
+        Ok(m) => ensure!(
+            is_plain(&m) && m.is_file(),
+            "unsafe file: {}",
+            path.display()
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let file = open_regular_read(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.len() <= max_bytes,
+        "file too large: {}",
+        path.display()
+    );
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        ensure!(total <= max_bytes, "file too large: {}", path.display());
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_bytes_across_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(2048), "2.00 KiB");
+        assert_eq!(format_bytes(3 << 20), "3.00 MiB");
+        assert_eq!(format_bytes(4 << 30), "4.00 GiB");
+        assert_eq!(format_bytes(5 << 40), "5.00 TiB");
+    }
+
+    #[test]
+    fn canonical_path_string_matches_before_and_after_creation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let nested = temp.path().join("a/b/c");
+        let before = canonical_path_string(&nested)?;
+        fs::create_dir_all(&nested)?;
+        let after = canonical_path_string(&nested)?;
+        assert_eq!(before, after);
+
+        let dotdot = temp.path().join("missing/../target");
+        let before_dd = canonical_path_string(&dotdot)?;
+        fs::create_dir_all(temp.path().join("target"))?;
+        let after_dd = canonical_path_string(&temp.path().join("target"))?;
+        assert_eq!(before_dd, after_dd);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_dir_all_safe_clears_readonly_files_and_sha256_enforces_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("ro");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("pack.idx");
+        fs::write(&file, b"readonly-data")?;
+        let mut perms = fs::metadata(&file)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms)?;
+
+        assert!(sha256_file(&file, 4).is_err());
+        assert!(sha256_file(&file, 64)?.is_some());
+        assert!(remove_dir_all_safe(&file).is_err());
+
+        remove_dir_all_safe(&dir)?;
+        assert!(!dir.exists());
+        remove_dir_all_safe(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn project_missing_distinguishes_existing_and_deleted_dirs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ws = temp.path().join("ws");
+        fs::create_dir(&ws)?;
+        assert!(!project_missing(&ws));
+        fs::remove_dir(&ws)?;
+        assert!(project_missing(&ws));
+        Ok(())
+    }
+
+    #[test]
+    fn clone_or_copy_preserves_contents_and_rejects_existing_dest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let payload = vec![5u8; 4096];
+        fs::write(&src, &payload)?;
+        let _ = clone_or_copy(&src, &dst)?;
+        assert_eq!(fs::read(&dst)?, payload);
+        assert!(clone_or_copy(&src, &dst).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn strip_trailing_sep_removes_trailing_separators() {
+        assert_eq!(strip_trailing_sep(Path::new("a/b/")), PathBuf::from("a/b"));
+        assert_eq!(
+            strip_trailing_sep(Path::new("a/b///")),
+            PathBuf::from("a/b")
+        );
+        assert_eq!(strip_trailing_sep(Path::new("/")), PathBuf::from("/"));
+        #[cfg(windows)]
+        assert_eq!(
+            strip_trailing_sep(Path::new(r"C:\foo\bar\")),
+            PathBuf::from(r"C:\foo\bar")
+        );
+    }
+
+    #[test]
+    fn shared_and_nonblocking_exclusive_locks_behave_as_expected() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lock = temp.path().join("gc.lock");
+        assert!(!is_lock_held(&lock));
+
+        let sh1 = open_lock_shared(&lock)?;
+        let sh2 = open_lock_shared(&lock)?;
+        assert!(is_lock_held(&lock));
+        assert!(try_open_lock_exclusive(&lock)?.is_none());
+        drop(sh1);
+        drop(sh2);
+        assert!(!is_lock_held(&lock));
+
+        let ex = try_open_lock_exclusive(&lock)?.unwrap();
+        assert!(is_lock_held(&lock));
+        assert!(try_open_lock_exclusive(&lock)?.is_none());
+        drop(ex);
+        assert!(!is_lock_held(&lock));
+        Ok(())
+    }
+}
