@@ -45,10 +45,17 @@ jobs:
             bin_ext: ".exe"
             cross_aarch64: false
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             archive_ext: tar.gz
             bin_ext: ""
             cross_aarch64: false
+            verify_arch: arm64
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_aarch64: false
+            verify_arch: x86_64
 
     steps:
       - uses: actions/checkout@v4
@@ -90,10 +97,19 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: >
           cargo build --release --locked
           --bin dyrust
           --target ${{ matrix.target }}
+
+      - name: Verify macOS binary architecture
+        if: matrix.verify_arch != ''
+        shell: bash
+        run: |
+          info="$(file "target/${{ matrix.target }}/release/dyrust")"
+          echo "$info"
+          echo "$info" | grep -q "${{ matrix.verify_arch }}"
 
       - name: Package Unix archive
         if: matrix.archive_ext == 'tar.gz'
