@@ -1,0 +1,373 @@
+use crate::{
+    blob,
+    fs_util::{ensure_dir_create, file_disk_bytes, is_plain_path, try_reflink, valid_key},
+    layout, os_compress,
+};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const HOT_MIN_FILE_BYTES: u64 = 64 * 1024;
+const HOT_TEMP: &str = ".dyrust-hot-";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_immutable_artifact_ext(file: &str) -> bool {
+    [".rlib", ".rmeta", ".so", ".dylib", ".dll", ".a", ".lib"]
+        .iter()
+        .any(|ext| file.ends_with(ext))
+}
+
+fn crate_stem(file: &str) -> &str {
+    let stem = file.split('.').next().unwrap_or(file);
+    let stem = if file.ends_with(".rlib")
+        || file.ends_with(".rmeta")
+        || file.ends_with(".so")
+        || file.ends_with(".dylib")
+        || file.ends_with(".a")
+    {
+        stem.strip_prefix("lib").unwrap_or(stem)
+    } else {
+        stem
+    };
+    layout::strip_hex_suffix(stem)
+}
+
+pub(crate) fn is_immutable_dep_artifact(rel: &str, workspace_members: &HashSet<String>) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (pkg, file) = match parts.as_slice() {
+        ["deps", file] => (crate_stem(file), *file),
+        ["build", pkg, hash, "out", file] if layout::is_unit_hash(hash) => (*pkg, *file),
+        _ => return false,
+    };
+    if !is_immutable_artifact_ext(file) || layout::file_hash(file).is_none() {
+        return false;
+    }
+    let norm = pkg.replace('-', "_");
+    !workspace_members.contains(&norm)
+}
+
+pub(crate) fn normalized_members(members: &HashSet<String>) -> HashSet<String> {
+    members.iter().map(|m| m.replace('-', "_")).collect()
+}
+
+pub(crate) fn cleanup_temps(hot_dir: &Path) -> Result<()> {
+    if !hot_dir.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(hot_dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with(HOT_TEMP))
+        {
+            let path = entry.path();
+            if let Ok(meta) = path.symlink_metadata()
+                && is_plain_path(&path, &meta)
+                && meta.is_file()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn size_pair(hot_dir: &Path) -> Result<(u64, u64)> {
+    if !hot_dir.try_exists()? {
+        return Ok((0, 0));
+    }
+    let mut logical = 0u64;
+    let mut disk = 0u64;
+    for entry in fs::read_dir(hot_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(valid_key) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
+            continue;
+        }
+        logical = logical.saturating_add(meta.len());
+        disk = disk.saturating_add(file_disk_bytes(&path, &meta));
+    }
+    Ok((logical, disk))
+}
+
+pub(crate) fn try_restore_from_hot(
+    hot_dir: &Path,
+    objects_dir: &Path,
+    hash: &str,
+    size: u64,
+    mtime: Duration,
+    #[cfg(unix)] mode: u32,
+    dest: &Path,
+) -> Result<bool> {
+    if !valid_key(hash) || size < HOT_MIN_FILE_BYTES {
+        return Ok(false);
+    }
+    let hot_path = hot_dir.join(hash);
+    let meta = match hot_path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if !is_plain_path(&hot_path, &meta) || !meta.is_file() || meta.len() != size {
+        return Ok(false);
+    }
+    if blob::quick_verify(objects_dir, hash).is_err() {
+        return Ok(false);
+    }
+    if try_reflink(&hot_path, dest)? {
+        if let Some(target_mtime) = UNIX_EPOCH.checked_add(mtime)
+            && let Ok(f) = fs::File::options().write(true).open(dest)
+        {
+            let _ = f.set_modified(target_mtime);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(fs::Permissions::from_mode(mode & 0o777));
+            }
+        }
+        return Ok(true);
+    }
+    let Some(expected_mtime) = UNIX_EPOCH.checked_add(mtime) else {
+        return Ok(false);
+    };
+    let Ok(actual_mtime) = meta.modified() else {
+        return Ok(false);
+    };
+    if actual_mtime != expected_mtime {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != mode & 0o777 {
+            return Ok(false);
+        }
+    }
+    match fs::hard_link(&hot_path, dest) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(_) => Ok(false),
+    }
+}
+
+pub(crate) fn promote_to_hot(
+    hot_dir: &Path,
+    hash: &str,
+    src: &Path,
+    backend: os_compress::CompressionBackend,
+) {
+    if !valid_key(hash) {
+        return;
+    }
+    if ensure_dir_create(hot_dir).is_err() {
+        return;
+    }
+    let dest = hot_dir.join(hash);
+    if dest.symlink_metadata().is_ok() {
+        return;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = hot_dir.join(format!("{HOT_TEMP}{}-{seq}", std::process::id()));
+    let cloned = try_reflink(src, &tmp).unwrap_or(false);
+    if !cloned && fs::hard_link(src, &tmp).is_err() {
+        return;
+    }
+    if cloned && backend.is_supported() {
+        let _ = os_compress::compress_file_in_place(&tmp, backend);
+    }
+    let _ = fs::hard_link(&tmp, &dest);
+    let _ = fs::remove_file(&tmp);
+}
+
+pub(crate) fn enforce_budget(
+    hot_dir: &Path,
+    live_refs: &HashSet<String>,
+    max_disk_bytes: u64,
+    apply: bool,
+    plans: &mut Vec<Value>,
+) -> Result<u64> {
+    if !hot_dir.try_exists()? {
+        return Ok(0);
+    }
+    let mut reclaimed = 0u64;
+    let mut retained: Vec<(SystemTime, (std::path::PathBuf, u64))> = Vec::new();
+    let mut total_disk = 0u64;
+    for entry in fs::read_dir(hot_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else {
+            continue;
+        };
+        if !valid_key(key) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
+            continue;
+        }
+        let disk = file_disk_bytes(&path, &meta);
+        if max_disk_bytes == 0 || !live_refs.contains(key) {
+            plans.push(json!({
+                "action": "evict_hot",
+                "path": path,
+                "bytes": disk,
+            }));
+            if apply {
+                let _ = fs::remove_file(&path);
+            }
+            reclaimed = reclaimed.saturating_add(disk);
+        } else {
+            total_disk = total_disk.saturating_add(disk);
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            retained.push((mtime, (path, disk)));
+        }
+    }
+    if max_disk_bytes > 0 && total_disk > max_disk_bytes {
+        retained.sort_by_key(|(t, _)| *t);
+        for (_, (path, disk)) in retained {
+            if total_disk <= max_disk_bytes {
+                break;
+            }
+            plans.push(json!({
+                "action": "evict_hot",
+                "path": path,
+                "bytes": disk,
+            }));
+            if apply {
+                let _ = fs::remove_file(&path);
+            }
+            total_disk = total_disk.saturating_sub(disk);
+            reclaimed = reclaimed.saturating_add(disk);
+        }
+    }
+    Ok(reclaimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immutable_dep_filter_skips_workspace_members_and_non_artifacts() {
+        let members = normalized_members(&["my-app".to_owned()].into_iter().collect());
+        assert!(is_immutable_dep_artifact(
+            "deps/libserde-0123456789abcdef.rlib",
+            &members
+        ));
+        assert!(is_immutable_dep_artifact(
+            "build/serde/0123456789abcdef/out/libserde-0123456789abcdef.rmeta",
+            &members
+        ));
+        assert!(!is_immutable_dep_artifact(
+            "deps/libmy_app-0123456789abcdef.rlib",
+            &members
+        ));
+        assert!(!is_immutable_dep_artifact(
+            "build/my-app/0123456789abcdef/out/libmy_app-0123456789abcdef.rlib",
+            &members
+        ));
+        assert!(!is_immutable_dep_artifact(
+            "deps/serde-0123456789abcdef.d",
+            &members
+        ));
+        assert!(!is_immutable_dep_artifact(
+            "incremental/serde-0123456789abcdef/state.bin",
+            &members
+        ));
+    }
+
+    #[test]
+    fn hot_restore_checks_mtime_and_object_integrity_and_enforces_budget() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let objects = temp.path().join("objects");
+        let hot = temp.path().join("hot");
+        let src = temp.path().join("src.rlib");
+        fs::create_dir(&objects)?;
+        fs::create_dir(&hot)?;
+        let data = vec![0x33u8; 128 * 1024];
+        fs::write(&src, &data)?;
+        let mtime = Duration::from_secs(1_700_000_000);
+        let stamp = UNIX_EPOCH + mtime;
+        fs::File::options()
+            .write(true)
+            .open(&src)?
+            .set_modified(stamp)?;
+        let hash = blob::store(&objects, &src)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&src)?.permissions().mode() & 0o777
+        };
+        promote_to_hot(&hot, &hash, &src, os_compress::CompressionBackend::None);
+
+        let dst_ok = temp.path().join("dst_ok.rlib");
+        assert!(try_restore_from_hot(
+            &hot,
+            &objects,
+            &hash,
+            data.len() as u64,
+            mtime,
+            #[cfg(unix)]
+            mode,
+            &dst_ok,
+        )?);
+        assert_eq!(fs::read(&dst_ok)?, data);
+
+        let dst_mismatch = temp.path().join("dst_mismatch.rlib");
+        let hit = try_restore_from_hot(
+            &hot,
+            &objects,
+            &hash,
+            data.len() as u64,
+            mtime + Duration::from_secs(5),
+            #[cfg(unix)]
+            mode,
+            &dst_mismatch,
+        )?;
+        #[cfg(windows)]
+        assert!(!hit);
+        #[cfg(not(windows))]
+        if hit {
+            assert_eq!(
+                fs::metadata(&dst_mismatch)?.modified()?,
+                stamp + Duration::from_secs(5)
+            );
+        }
+
+        fs::write(objects.join(&hash), b"corrupt!!")?;
+        let dst_corrupt = temp.path().join("dst_corrupt.rlib");
+        assert!(!try_restore_from_hot(
+            &hot,
+            &objects,
+            &hash,
+            data.len() as u64,
+            mtime,
+            #[cfg(unix)]
+            mode,
+            &dst_corrupt,
+        )?);
+
+        let mut plans = Vec::new();
+        let reclaimed = enforce_budget(&hot, &HashSet::new(), 1024 * 1024, true, &mut plans)?;
+        assert!(reclaimed > 0);
+        assert!(!hot.join(&hash).exists());
+        Ok(())
+    }
+}

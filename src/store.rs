@@ -3,15 +3,15 @@ use crate::{
     display::{self, ReportKind},
     fs_util::{
         available_space, ensure_dir, ensure_dir_create, ensure_regular, is_lock_held, is_plain,
-        is_plain_dir, now_secs, open_lock, open_lock_existing, open_lock_shared, project_missing,
-        read_json, remove_dir_all_safe, spawn_detached, try_open_lock_exclusive, valid_key,
-        write_json, write_json_atomic,
+        is_plain_dir, is_plain_path, now_secs, open_lock, open_lock_existing, open_lock_shared,
+        project_missing, read_json, remove_dir_all_safe, spawn_detached, try_open_lock_exclusive,
+        valid_key, write_json, write_json_atomic,
     },
-    lockfile,
+    hot, lockfile, os_compress,
     pack::{self, RestoreFilter, SlotArchive},
     policy::{Policy, apply_policy_limits},
     pool::PoolIndex,
-    settings,
+    scan, settings,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,7 @@ pub(crate) struct CollectOpts<'a> {
     pub apply: bool,
     pub pack_days: Option<u64>,
     pub cold_only: bool,
+    pub in_place: bool,
     pub only_slot: Option<&'a str>,
     pub prune: bool,
     pub clear_pool: bool,
@@ -175,6 +176,7 @@ pub(crate) struct Store {
     pub root: PathBuf,
     pub slots: PathBuf,
     pub objects: PathBuf,
+    pub hot: PathBuf,
     pub gc_lock: PathBuf,
     pub policy: Policy,
     _guard: File,
@@ -232,6 +234,10 @@ pub(crate) fn inspect_readonly(settings: &settings::Settings) -> Result<Value> {
             "free_before_bytes": free_space_for(&root),
             "total_logical_bytes": 0,
             "before_disk_bytes": 0,
+            "hot_bytes": 0,
+            "hot_disk_bytes": 0,
+            "disk_saved_bytes": 0,
+            "in_place_backend": os_compress::detect_backend(&root).as_str(),
             "archive_objects_bytes": 0,
             "pool_objects_bytes": 0,
             "pool_only_objects_bytes": 0,
@@ -323,11 +329,15 @@ impl Store {
     pub(crate) fn temp_at(root: PathBuf) -> Result<Self> {
         let slots = root.join("slots");
         let objects = root.join("objects");
+        let hot = root.join("hot");
         if !slots.exists() {
             fs::create_dir(&slots)?;
         }
         if !objects.exists() {
             fs::create_dir(&objects)?;
+        }
+        if !hot.exists() {
+            fs::create_dir(&hot)?;
         }
         let guard = open_lock(&root.join("lock"))?;
         let gc_lock = root.join("gc.lock");
@@ -336,6 +346,7 @@ impl Store {
             root,
             slots,
             objects,
+            hot,
             gc_lock,
             policy: Policy::built_in_defaults(),
             _guard: guard,
@@ -370,9 +381,12 @@ impl Store {
         );
         let slots = root.join("slots");
         let objects = root.join("objects");
+        let hot = root.join("hot");
         ensure_dir_create(&slots)?;
         cleanup_slot_temps(&slots)?;
         ensure_dir_create(&objects)?;
+        ensure_dir_create(&hot)?;
+        hot::cleanup_temps(&hot)?;
         let config = root.join("policy.json");
         let configured = config.try_exists()?;
         let policy = if configured {
@@ -385,6 +399,7 @@ impl Store {
             root,
             slots,
             objects,
+            hot,
             gc_lock,
             policy,
             _guard: guard,
@@ -546,12 +561,16 @@ impl Store {
         for used in self.external_object_refs(Some(slot))? {
             candidates.remove(&used);
         }
-        for hash in candidates {
-            let path = self.objects.join(hash);
-            if ensure_regular(&path).is_ok() {
+        let mut to_remove: Vec<PathBuf> = candidates
+            .into_iter()
+            .map(|hash| self.objects.join(hash))
+            .collect();
+        let _ = pack::parallel(&mut to_remove, pack::jobs(), |path| {
+            if ensure_regular(path).is_ok() {
                 let _ = fs::remove_file(path);
             }
-        }
+            Ok(())
+        });
         Ok(())
     }
 
@@ -604,10 +623,30 @@ impl Store {
         self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&self, slot: &Path, filter: &RestoreFilter) -> Result<()> {
+        let candidates = self.restore_inner(slot, filter, None)?;
+        self.prune_unreferenced_objects(slot, candidates, &slot.join("archive.json"), false)
+    }
+
+    pub(crate) fn restore_defer_gc(
+        &self,
+        slot: &Path,
+        filter: &RestoreFilter,
+        workspace_members: &[String],
+    ) -> Result<HashSet<String>> {
+        self.restore_inner(slot, filter, Some(workspace_members))
+    }
+
+    fn restore_inner(
+        &self,
+        slot: &Path,
+        filter: &RestoreFilter,
+        workspace_members: Option<&[String]>,
+    ) -> Result<HashSet<String>> {
         let archive_path = slot.join("archive.json");
         if !archive_path.try_exists()? {
-            return Ok(());
+            return Ok(HashSet::new());
         }
         let mut archive = SlotArchive::read(slot)?;
         let mut candidates = HashSet::new();
@@ -634,15 +673,16 @@ impl Store {
                 pack::remove_index_buckets(slot, &expired_inc);
                 if archive.buckets.is_empty() {
                     fs::remove_file(&archive_path)?;
-                    return self.prune_unreferenced_objects(
+                    self.prune_unreferenced_objects(
                         slot,
                         expired_candidates,
                         &archive_path,
                         false,
-                    );
+                    )?;
+                    return Ok(HashSet::new());
                 }
                 write_json_atomic(&archive_path, &archive, true)?;
-                self.prune_unreferenced_objects(slot, expired_candidates, &archive_path, false)?;
+                candidates.extend(expired_candidates);
             }
         }
         let selected: Vec<String> = archive
@@ -652,7 +692,7 @@ impl Store {
             .cloned()
             .collect();
         if selected.is_empty() {
-            return self.prune_unreferenced_objects(slot, candidates, &archive_path, false);
+            return Ok(candidates);
         }
         for bucket in &selected {
             for e in archive.buckets[bucket].entries.values() {
@@ -661,8 +701,18 @@ impl Store {
                 }
             }
         }
+        let norm_members = workspace_members
+            .map(|members| hot::normalized_members(&members.iter().cloned().collect()));
+        let backend = os_compress::detect_backend(&self.hot);
+        let allow_promote = self.policy.effective_hot_max_size() > 0;
+        let hot_ctx = norm_members.as_ref().map(|members| pack::HotRestoreCtx {
+            hot_dir: &self.hot,
+            workspace_members: members,
+            backend,
+            allow_promote,
+        });
 
-        if let Err(err) = pack::thaw_slot(slot, &self.objects, filter) {
+        if let Err(err) = pack::thaw_slot_with_hot(slot, &self.objects, filter, hot_ctx) {
             let mut damaged_buckets = Vec::new();
             let mut corrupt_hashes = Vec::new();
             for bucket in &selected {
@@ -733,11 +783,11 @@ impl Store {
                     .iter()
                     .any(|b| latest_archive.buckets.contains_key(b))
                 {
-                    pack::thaw_slot(slot, &self.objects, filter)?;
+                    pack::thaw_slot_with_hot(slot, &self.objects, filter, hot_ctx)?;
                 }
             }
         }
-        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
+        Ok(candidates)
     }
 
     fn prune_archived_incrementals(
@@ -867,6 +917,7 @@ impl Store {
         }
         let mut idle: Vec<IdleSlot<'_>> = vec![];
         let mut busy = 0usize;
+        let mut live_ids = HashSet::<scan::Id>::new();
         for (path, meta) in &slots {
             let has_archive = path.join("archive.json").try_exists()?;
             let archive = if has_archive {
@@ -889,9 +940,10 @@ impl Store {
             let active = slot_busy || is_protected;
             let (unpacked_bytes, unpacked_disk_bytes) = if slot_busy {
                 busy += 1;
-                pack::size_pair(&path.join("target")).unwrap_or((meta.bytes, meta.bytes))
+                pack::size_pair_into(&path.join("target"), &mut live_ids)
+                    .unwrap_or((meta.bytes, meta.bytes))
             } else {
-                pack::size_pair(&path.join("target"))?
+                pack::size_pair_into(&path.join("target"), &mut live_ids)?
             };
             let packed_logical_bytes = archive.as_ref().map_or(0, SlotArchive::logical_bytes);
             let logical_bytes = unpacked_bytes.saturating_add(packed_logical_bytes);
@@ -937,7 +989,38 @@ impl Store {
                 });
             }
         }
+        let (mut hot_bytes, mut hot_disk_bytes) = (0u64, 0u64);
+        if self.hot.try_exists()? {
+            let mut extra_hot = 0u64;
+            let mut extra_hot_disk = 0u64;
+            for entry in fs::read_dir(&self.hot)? {
+                let entry = entry?;
+                if !entry.file_name().to_str().is_some_and(valid_key) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = path.symlink_metadata() else {
+                    continue;
+                };
+                if !is_plain_path(&path, &meta) || !meta.is_file() {
+                    continue;
+                }
+                let len = meta.len();
+                let disk = crate::fs_util::file_disk_bytes(&path, &meta);
+                hot_bytes = hot_bytes.saturating_add(len);
+                hot_disk_bytes = hot_disk_bytes.saturating_add(disk);
+                let is_unique = scan::identity(&path, &meta).is_ok_and(|id| live_ids.insert(id));
+                if is_unique {
+                    extra_hot = extra_hot.saturating_add(len);
+                    extra_hot_disk = extra_hot_disk.saturating_add(disk);
+                }
+            }
+            usage = usage.saturating_add(extra_hot);
+            usage_disk = usage_disk.saturating_add(extra_hot_disk);
+        }
+        let in_place_backend = os_compress::detect_backend(&self.root);
         let saved_bytes = total_logical.saturating_sub(usage);
+        let disk_saved_bytes = total_logical.saturating_sub(usage_disk);
         let saved_percent = if total_logical == 0 {
             0.0
         } else {
@@ -1064,6 +1147,20 @@ impl Store {
             if opts.apply && opts.clear_pool {
                 crate::metadata::clear_cache(&self.root);
             }
+            let live_refs: HashSet<String> = refs.keys().cloned().collect();
+            let hot_budget = if opts.clear_pool || reclaimed < needed {
+                0
+            } else {
+                self.policy.effective_hot_max_size()
+            };
+            let hot_reclaimed =
+                hot::enforce_budget(&self.hot, &live_refs, hot_budget, opts.apply, &mut plans)?;
+            reclaimed = reclaimed.saturating_add(hot_reclaimed);
+            if opts.apply && hot_reclaimed > 0 {
+                let (hb, hd) = hot::size_pair(&self.hot).unwrap_or((0, 0));
+                hot_bytes = hb;
+                hot_disk_bytes = hd;
+            }
         } else if gc_deferred {
             for slot in &mut idle {
                 if removed.contains(slot.path)
@@ -1110,7 +1207,9 @@ impl Store {
                 if removed.contains(slot.path) || !slot.meta.expired(opts.pack_days) {
                     continue;
                 }
-                let target_bytes = if opts.cold_only {
+                let target_bytes = if opts.in_place {
+                    slot.size
+                } else if opts.cold_only {
                     pack::cold_size(
                         &slot.path.join("target"),
                         slot.archive.as_ref().map(|a| &a.buckets),
@@ -1119,6 +1218,40 @@ impl Store {
                     slot.size
                 };
                 if target_bytes == 0 {
+                    continue;
+                }
+                if opts.in_place {
+                    if !in_place_backend.is_supported() {
+                        plans.push(json!({
+                            "action": "skip_unsupported_in_place",
+                            "path": slot.path,
+                            "bytes": target_bytes,
+                        }));
+                    } else if opts.apply {
+                        let Ok(Some(_slot_lock)) =
+                            try_open_lock_exclusive(&slot.path.join("lease.lock"))
+                        else {
+                            continue;
+                        };
+                        let st = os_compress::compress_tree_in_place(
+                            &slot.path.join("target"),
+                            in_place_backend,
+                        )?;
+                        plans.push(json!({
+                            "action": "compress_in_place",
+                            "path": slot.path,
+                            "bytes": target_bytes,
+                            "disk_before_bytes": st.before_disk_bytes,
+                            "disk_after_bytes": st.after_disk_bytes,
+                            "files_compressed": st.files_compressed,
+                        }));
+                    } else {
+                        plans.push(json!({
+                            "action": "compress_in_place",
+                            "path": slot.path,
+                            "bytes": target_bytes,
+                        }));
+                    }
                     continue;
                 }
                 if !self.can_pack(target_bytes)? {
@@ -1175,6 +1308,9 @@ impl Store {
                 continue;
             }
             let len = meta.len();
+            if !is_plain_path(&self.objects.join(hash), &meta) {
+                continue;
+            }
             let in_archive = archive_hashes.contains(hash);
             let in_pool = pool_hashes.contains(hash);
             if in_archive {
@@ -1195,6 +1331,11 @@ impl Store {
             "quarantine_bytes": quarantined,
             "before_bytes": usage,
             "before_disk_bytes": usage_disk,
+            "hot_bytes": hot_bytes,
+            "hot_disk_bytes": hot_disk_bytes,
+            "disk_saved_bytes": disk_saved_bytes,
+            "in_place_backend": in_place_backend.as_str(),
+            "in_place_supported": in_place_backend.is_supported(),
             "total_logical_bytes": total_logical,
             "saved_bytes": saved_bytes,
             "saved_percent": saved_percent,
@@ -1351,6 +1492,61 @@ fn spawn_self_detached(args: &[&str]) -> Result<u32> {
     spawn_detached(&mut cmd)
 }
 
+pub(crate) fn prune_candidates_detached(
+    root: &Path,
+    objects: &Path,
+    gc_lock: &Path,
+    slot: &Path,
+    mut candidates: HashSet<String>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(Some(_gc)) = try_open_lock_exclusive(gc_lock) else {
+        return;
+    };
+    let archive_path = slot.join("archive.json");
+    if archive_path.try_exists().unwrap_or(false)
+        && let Ok(archive) = SlotArchive::read(slot)
+    {
+        for hash in archive.all_hashes() {
+            candidates.remove(&hash);
+        }
+    }
+    let slots_dir = root.join("slots");
+    if let Ok(entries) = fs::read_dir(&slots_dir) {
+        for entry in entries.flatten() {
+            let other = entry.path();
+            if other == slot {
+                continue;
+            }
+            let other_archive = other.join("archive.json");
+            if other_archive.try_exists().unwrap_or(false)
+                && let Ok(archive) = SlotArchive::read(&other)
+            {
+                for hash in archive.all_hashes() {
+                    candidates.remove(&hash);
+                }
+            }
+        }
+    }
+    if let Ok(pool) = PoolIndex::load(root) {
+        for hash in pool.all_hashes() {
+            candidates.remove(&hash);
+        }
+    }
+    let mut to_remove: Vec<PathBuf> = candidates
+        .into_iter()
+        .map(|hash| objects.join(hash))
+        .collect();
+    let _ = pack::parallel(&mut to_remove, pack::jobs(), |path| {
+        if ensure_regular(path).is_ok() {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    });
+}
+
 pub(crate) fn spawn_background_slot_pack(slot_id: &str) -> Result<u32> {
     spawn_self_detached(&[
         "pack",
@@ -1379,6 +1575,7 @@ struct PackUnlockedOpts<'a> {
     gc_lock_path: &'a Path,
     min_age_days: u64,
     cold_only: bool,
+    in_place: bool,
     only_slot: Option<&'a str>,
     host_volume_override: Option<PathBuf>,
     pool_max_size_override: Option<u64>,
@@ -1424,7 +1621,9 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
         } else {
             None
         };
-        let target_bytes = if opts.cold_only {
+        let target_bytes = if opts.in_place {
+            pack::size(&slot_path.join("target"))?
+        } else if opts.cold_only {
             pack::cold_size(
                 &slot_path.join("target"),
                 archive.as_ref().map(|a| &a.buckets),
@@ -1433,6 +1632,18 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             pack::size(&slot_path.join("target"))?
         };
         if target_bytes == 0 {
+            continue;
+        }
+        if opts.in_place {
+            if !os_compress::detect_backend(&root).is_supported() {
+                plans.push(json!({
+                    "action": "skip_unsupported_in_place",
+                    "path": slot_path,
+                    "bytes": target_bytes,
+                }));
+                continue;
+            }
+            candidates.push(slot_path);
             continue;
         }
         if !can_pack_at(&root, host_volume.as_deref(), target_bytes)? {
@@ -1473,7 +1684,9 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
         } else {
             None
         };
-        let actual_bytes = if opts.cold_only {
+        let actual_bytes = if opts.in_place {
+            pack::size(&slot_path.join("target"))?
+        } else if opts.cold_only {
             pack::cold_size(
                 &slot_path.join("target"),
                 existing_archive.as_ref().map(|a| &a.buckets),
@@ -1484,11 +1697,42 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
         if actual_bytes == 0 {
             continue;
         }
+        if opts.in_place {
+            let backend = os_compress::detect_backend(&root);
+            let st = os_compress::compress_tree_in_place(&slot_path.join("target"), backend)?;
+            drop(lease_lock);
+            plans.push(json!({
+                "action": "compress_in_place",
+                "path": slot_path,
+                "bytes": actual_bytes,
+                "disk_before_bytes": st.before_disk_bytes,
+                "disk_after_bytes": st.after_disk_bytes,
+                "files_compressed": st.files_compressed,
+            }));
+            continue;
+        }
         if !can_pack_at(&root, host_volume.as_deref(), actual_bytes)? {
             plans.push(json!({"action": "skip_low_space", "path": slot_path}));
             continue;
         }
         let stats = pack::freeze_slot_filtered(&slot_path, &objects, opts.cold_only)?;
+        if opts.cold_only {
+            let backend = os_compress::detect_backend(&root);
+            if backend.is_supported()
+                && let Ok(st) =
+                    os_compress::compress_tree_in_place(&slot_path.join("target"), backend)
+                && st.files_compressed > 0
+            {
+                plans.push(json!({
+                    "action": "compress_in_place",
+                    "path": slot_path,
+                    "bytes": actual_bytes,
+                    "disk_before_bytes": st.before_disk_bytes,
+                    "disk_after_bytes": st.after_disk_bytes,
+                    "files_compressed": st.files_compressed,
+                }));
+            }
+        }
         current_meta.bytes = pack::size(&slot_path.join("target")).unwrap_or(0);
         let _ = write_json(&meta_path, &current_meta);
         let archive_for_pool = if !opts.cold_only
@@ -1541,6 +1785,7 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
 fn execute_pack_apply(
     min_age_days: u64,
     cold_only: bool,
+    in_place: bool,
     only_slot: Option<&str>,
     require_enabled: bool,
 ) -> Result<(PathBuf, Value)> {
@@ -1553,6 +1798,7 @@ fn execute_pack_apply(
         gc_lock_path: &gc_lock_path,
         min_age_days,
         cold_only,
+        in_place,
         only_slot,
         host_volume_override: None,
         pool_max_size_override: None,
@@ -1613,6 +1859,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         apply: true,
         min_age_days,
         cold_only,
+        in_place,
         background: true,
         slot_id,
         if_enabled,
@@ -1627,6 +1874,9 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         }
         if *cold_only {
             args.push("--cold-only");
+        }
+        if *in_place {
+            args.push("--in-place");
         }
         if let Some(id) = slot_id {
             args.push("--slot-id");
@@ -1709,6 +1959,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         apply: true,
         min_age_days,
         cold_only,
+        in_place,
         background: false,
         slot_id,
         if_enabled,
@@ -1716,8 +1967,13 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         ..
     } = &command
     {
-        let (root, report) =
-            execute_pack_apply(*min_age_days, *cold_only, slot_id.as_deref(), *if_enabled)?;
+        let (root, report) = execute_pack_apply(
+            *min_age_days,
+            *cold_only,
+            *in_place,
+            slot_id.as_deref(),
+            *if_enabled,
+        )?;
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -1775,6 +2031,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             apply,
             min_age_days,
             cold_only,
+            in_place,
             slot_id,
             if_enabled,
             json,
@@ -1796,6 +2053,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     apply,
                     pack_days: Some(min_age_days),
                     cold_only,
+                    in_place,
                     only_slot: slot_id.as_deref(),
                     ..Default::default()
                 })?,
@@ -1852,6 +2110,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                         gc_lock_path: &gc_path,
                         min_age_days: days,
                         cold_only: false,
+                        in_place: false,
                         only_slot: None,
                         host_volume_override: host_volume,
                         pool_max_size_override: Some(pool_max_size),
@@ -1971,8 +2230,10 @@ mod tests {
         let root = temp.path().to_owned();
         let slots = root.join("slots");
         let objects = root.join("objects");
+        let hot = root.join("hot");
         fs::create_dir(&slots)?;
         fs::create_dir(&objects)?;
+        fs::create_dir(&hot)?;
         let guard = open_lock(&root.join("lock"))?;
         let gc_lock = root.join("gc.lock");
         let store = Store {
@@ -1980,6 +2241,7 @@ mod tests {
             root,
             slots,
             objects,
+            hot,
             gc_lock,
             policy: Policy {
                 enabled: true,
@@ -2064,6 +2326,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         store.restore(&slot, &filter)?;
@@ -2137,6 +2400,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         store.drop_archived_buckets(&slot, &filter)?;

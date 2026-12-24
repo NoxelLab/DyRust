@@ -1,8 +1,8 @@
 use crate::{
     auto, blob,
     fs_util::{
-        available_space, enable_ntfs_compression, ensure_dir, ensure_regular, is_plain_dir,
-        now_secs, read_json, sha256_file, try_open_lock_exclusive, write_json,
+        available_space, ensure_dir, ensure_regular, is_plain_dir, now_secs, read_json,
+        sha256_file, try_open_lock_exclusive, write_json,
     },
     lockfile,
     pack::{self, RestoreFilter, SlotArchive},
@@ -24,6 +24,7 @@ pub(crate) struct Lease {
     pub start: Instant,
     prev_lock_state: Option<(Option<String>, Vec<u64>)>,
     prev_toolchain_key: Option<Option<String>>,
+    gc_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 pub(crate) struct LeaseRequest {
@@ -104,12 +105,19 @@ impl Lease {
         if target.try_exists()? {
             ensure_dir(&target)?;
         }
+        let mut gc_candidates = HashSet::new();
         match clean_action {
             auto::CleanAction::Full => store.clear_archived_buckets(&path)?,
             auto::CleanAction::DropMatching => {
                 store.drop_archived_buckets(&path, &restore_filter)?
             }
-            auto::CleanAction::None => store.restore(&path, &restore_filter)?,
+            auto::CleanAction::None => {
+                let mut members: Vec<String> = workspace_members.iter().cloned().collect();
+                members.sort();
+                meta.workspace_members = members;
+                gc_candidates =
+                    store.restore_defer_gc(&path, &restore_filter, &meta.workspace_members)?;
+            }
         }
         let mut members: Vec<String> = workspace_members.iter().cloned().collect();
         members.sort();
@@ -162,7 +170,6 @@ impl Lease {
         }
         if !target.try_exists()? {
             fs::create_dir(&target)?;
-            enable_ntfs_compression(&target);
         }
         ensure_dir(&target)?;
         let child = path.join("child.json");
@@ -174,6 +181,23 @@ impl Lease {
         meta.running = true;
         meta.recoverable = true;
         write_json(&path.join("meta.json"), &meta)?;
+        let gc_thread = if !gc_candidates.is_empty() {
+            let slot_for_gc = path.clone();
+            let root = store.root.clone();
+            let objects = store.objects.clone();
+            let gc_lock = store.gc_lock.clone();
+            Some(std::thread::spawn(move || {
+                crate::store::prune_candidates_detached(
+                    &root,
+                    &objects,
+                    &gc_lock,
+                    &slot_for_gc,
+                    gc_candidates,
+                );
+            }))
+        } else {
+            None
+        };
         Ok(Self {
             _lock: lease_lock,
             target,
@@ -181,6 +205,7 @@ impl Lease {
             start,
             prev_lock_state,
             prev_toolchain_key,
+            gc_thread,
         })
     }
 
@@ -191,8 +216,12 @@ impl Lease {
             _lock,
             prev_lock_state,
             prev_toolchain_key,
+            gc_thread,
             ..
         } = self;
+        if let Some(handle) = gc_thread {
+            let _ = handle.join();
+        }
         let path = target.parent().context("missing slot")?.to_owned();
         if let Some((prev_hash, prev_pkgs)) = prev_lock_state {
             meta.lock_hash = prev_hash;
@@ -212,8 +241,12 @@ impl Lease {
             mut meta,
             start,
             _lock,
+            gc_thread,
             ..
         } = self;
+        if let Some(handle) = gc_thread {
+            let _ = handle.join();
+        }
         let path = target.parent().context("missing slot")?.to_owned();
         let measured = pack::size(&target).ok();
         ensure_dir(&path)?;

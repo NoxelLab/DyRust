@@ -1,10 +1,10 @@
 use crate::{
     blob,
     fs_util::{
-        available_space, enable_ntfs_compression, ensure_dir, ensure_regular, file_disk_bytes,
-        is_plain, is_plain_dir, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
+        available_space, ensure_dir, ensure_regular, file_disk_bytes, is_plain, is_plain_dir,
+        is_plain_path, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
     },
-    layout, scan,
+    hot, layout, os_compress, scan,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use std::{
 pub(crate) const STAGING: &str = ".dyrust-restore-";
 pub(crate) const ROOT_BUCKET: &str = "_root";
 pub(crate) const INCREMENTAL_SUFFIX: &str = "@incremental";
+pub(crate) const DEBUGINFO_SUFFIX: &str = "@debuginfo";
 const ARCHIVE_VERSION: u32 = 2;
 const RACY_MARGIN: Duration = Duration::from_secs(2);
 
@@ -25,8 +26,28 @@ pub(crate) fn is_incremental_bucket(bucket: &str) -> bool {
     bucket.ends_with(INCREMENTAL_SUFFIX)
 }
 
+pub(crate) fn is_debuginfo_bucket(bucket: &str) -> bool {
+    bucket.ends_with(DEBUGINFO_SUFFIX)
+}
+
 pub(crate) fn is_cold_bucket(bucket: &str) -> bool {
     is_incremental_bucket(bucket) || bucket == "doc" || bucket.ends_with("/doc")
+}
+
+pub(crate) fn is_debuginfo_rel_path(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.iter().any(|p| p.ends_with(".dSYM")) {
+        return true;
+    }
+    let in_artifact_dir = matches!(
+        parts.as_slice(),
+        ["deps", _] | ["examples", _] | ["build", _, _, "out", _]
+    );
+    if !in_artifact_dir {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".pdb") || lower.ends_with(".dwp") || lower.ends_with(".dwo")
 }
 
 pub(crate) fn bucket_target_path(target: &Path, bucket: &str) -> Result<PathBuf> {
@@ -35,6 +56,9 @@ pub(crate) fn bucket_target_path(target: &Path, bucket: &str) -> Result<PathBuf>
     }
     if let Some(base) = bucket.strip_suffix(INCREMENTAL_SUFFIX) {
         return Ok(target.join(relative(base)?).join("incremental"));
+    }
+    if let Some(base) = bucket.strip_suffix(DEBUGINFO_SUFFIX) {
+        return Ok(target.join(relative(base)?));
     }
     Ok(target.join(relative(bucket)?))
 }
@@ -88,7 +112,10 @@ impl SlotArchive {
         );
         for (bucket, manifest) in &archive.buckets {
             if bucket != ROOT_BUCKET {
-                let base = bucket.strip_suffix(INCREMENTAL_SUFFIX).unwrap_or(bucket);
+                let base = bucket
+                    .strip_suffix(INCREMENTAL_SUFFIX)
+                    .or_else(|| bucket.strip_suffix(DEBUGINFO_SUFFIX))
+                    .unwrap_or(bucket);
                 relative(base)?;
             }
             for (name, e) in &manifest.entries {
@@ -127,7 +154,10 @@ impl SlotArchive {
                 if k.as_str() == ROOT_BUCKET {
                     return false;
                 }
-                if let Some(base) = k.strip_suffix(INCREMENTAL_SUFFIX) {
+                if let Some(base) = k
+                    .strip_suffix(INCREMENTAL_SUFFIX)
+                    .or_else(|| k.strip_suffix(DEBUGINFO_SUFFIX))
+                {
                     return !self.buckets.contains_key(base);
                 }
                 true
@@ -207,6 +237,7 @@ pub(crate) enum RestoreFilter {
         target_triples: Vec<String>,
         include_doc: bool,
         include_incremental: bool,
+        include_debuginfo: bool,
         include_host_for_targets: bool,
     },
 }
@@ -242,6 +273,7 @@ impl RestoreFilter {
                 target_triples,
                 include_doc,
                 include_incremental,
+                include_debuginfo,
                 include_host_for_targets,
             } => {
                 if bucket == ROOT_BUCKET {
@@ -249,6 +281,16 @@ impl RestoreFilter {
                 }
                 if let Some(base) = bucket.strip_suffix(INCREMENTAL_SUFFIX) {
                     return *include_incremental
+                        && matches_profile_bucket(
+                            base,
+                            profile.as_ref(),
+                            target_triples,
+                            *include_doc,
+                            *include_host_for_targets,
+                        );
+                }
+                if let Some(base) = bucket.strip_suffix(DEBUGINFO_SUFFIX) {
+                    return *include_debuginfo
                         && matches_profile_bucket(
                             base,
                             profile.as_ref(),
@@ -302,7 +344,7 @@ pub(crate) fn walk(
             let path = entry?.path();
             let meta = path.symlink_metadata()?;
             ensure!(
-                is_plain(&meta),
+                is_plain_path(&path, &meta),
                 "link or special file in managed target: {}",
                 path.display()
             );
@@ -323,10 +365,14 @@ pub(crate) fn size(root: &Path) -> Result<u64> {
 }
 
 pub(crate) fn size_pair(root: &Path) -> Result<(u64, u64)> {
+    let mut seen = HashSet::new();
+    size_pair_into(root, &mut seen)
+}
+
+pub(crate) fn size_pair_into(root: &Path, seen: &mut HashSet<scan::Id>) -> Result<(u64, u64)> {
     if !root.try_exists()? {
         return Ok((0, 0));
     }
-    let mut seen = HashSet::new();
     let mut logical = 0u64;
     let mut disk = 0u64;
     walk(root, |path, meta| {
@@ -371,34 +417,41 @@ pub(crate) fn relative(name: &str) -> Result<&Path> {
     Ok(p)
 }
 
-fn parallel<T: Send>(
+pub(crate) fn parallel_with_init<T: Send, S>(
     items: &mut [T],
     jobs: usize,
-    f: impl Fn(&mut T) -> Result<()> + Sync,
+    init: impl Fn() -> Result<S> + Sync,
+    f: impl Fn(&mut S, &mut T) -> Result<()> + Sync,
 ) -> Result<()> {
     if jobs == 1 || items.len() < 2 {
-        return items.iter_mut().try_for_each(f);
+        let mut state = init()?;
+        return items.iter_mut().try_for_each(|item| f(&mut state, item));
     }
     let count = jobs.min(items.len());
-    let queue = std::sync::Mutex::new(items.iter_mut());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let ptr = items.as_mut_ptr() as usize;
+    let len = items.len();
     std::thread::scope(|scope| {
-        let mut workers = Vec::new();
+        let mut workers = Vec::with_capacity(count);
+        let init = &init;
         let f = &f;
+        let next = &next;
         for _ in 0..count {
-            workers.push(
-                std::thread::Builder::new().spawn_scoped(scope, || -> Result<()> {
+            workers.push(std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<()> {
+                    let mut state = init()?;
                     loop {
-                        let item = queue
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("archive queue poisoned"))?
-                            .next();
-                        let Some(item) = item else {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= len {
                             return Ok(());
-                        };
-                        f(item)?;
+                        }
+                        // SAFETY: each index 0..len is claimed at most once by AtomicUsize::fetch_add.
+                        let item = unsafe { &mut *(ptr as *mut T).add(idx) };
+                        f(&mut state, item)?;
                     }
-                })?,
-            );
+                },
+            )?);
         }
         for worker in workers {
             worker
@@ -409,8 +462,16 @@ fn parallel<T: Send>(
     })
 }
 
-fn jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+pub(crate) fn parallel<T: Send>(
+    items: &mut [T],
+    jobs: usize,
+    f: impl Fn(&mut T) -> Result<()> + Sync,
+) -> Result<()> {
+    parallel_with_init(items, jobs, || Ok(()), |(), item| f(item))
+}
+
+pub(crate) fn jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(16))
 }
 
 fn is_triple_container(
@@ -428,7 +489,7 @@ fn is_triple_container(
         let entry = entry?;
         let meta = entry.path().symlink_metadata()?;
         ensure!(
-            is_plain(&meta),
+            is_plain_path(&entry.path(), &meta),
             "link or special file in managed target: {}",
             entry.path().display()
         );
@@ -467,7 +528,7 @@ fn discover_live_buckets_with_known(
         let path = entry.path();
         let meta = path.symlink_metadata()?;
         ensure!(
-            is_plain(&meta),
+            is_plain_path(&path, &meta),
             "link or special file in managed target: {}",
             path.display()
         );
@@ -526,7 +587,7 @@ fn discover_pack_buckets(
             let inc = root.join("incremental");
             if let Ok(meta) = inc.symlink_metadata() {
                 ensure!(
-                    is_plain(&meta),
+                    is_plain_path(&inc, &meta),
                     "link or special file in managed target: {}",
                     inc.display()
                 );
@@ -626,7 +687,7 @@ fn snapshot_dir(root: &Path, files_only: bool) -> Result<(Archive, u64)> {
             let path = entry?.path();
             let meta = path.symlink_metadata()?;
             ensure!(
-                is_plain(&meta),
+                is_plain_path(&path, &meta),
                 "link or special file in managed target: {}",
                 path.display()
             );
@@ -782,6 +843,79 @@ fn preserve_staging(slot: &Path, dir: tempfile::TempDir) -> PathBuf {
     path
 }
 
+fn bucket_publish_order(bucket: &str) -> u8 {
+    if is_debuginfo_bucket(bucket) {
+        2
+    } else if is_incremental_bucket(bucket) {
+        1
+    } else {
+        0
+    }
+}
+
+fn split_debuginfo_entries(packed: Archive) -> (Archive, Archive, u64, u64) {
+    let mut is_dbg: HashSet<String> = packed
+        .keys()
+        .filter(|name| is_debuginfo_rel_path(name))
+        .cloned()
+        .collect();
+    if is_dbg.is_empty() {
+        let bytes = packed
+            .values()
+            .filter(|e| e.link.is_none())
+            .fold(0u64, |s, e| s.saturating_add(e.size));
+        return (packed, Archive::new(), bytes, 0);
+    }
+    loop {
+        let mut moved = Vec::new();
+        for (name, e) in &packed {
+            if !is_dbg.contains(name)
+                && let Some(alias) = &e.link
+                && is_dbg.contains(alias)
+            {
+                moved.push(alias.clone());
+            }
+        }
+        if moved.is_empty() {
+            break;
+        }
+        for alias in moved {
+            is_dbg.remove(&alias);
+        }
+    }
+    let mut regular = Archive::new();
+    let mut debuginfo = Archive::new();
+    let mut reg_bytes = 0u64;
+    let mut dbg_bytes = 0u64;
+    for (name, mut e) in packed {
+        if is_dbg.contains(&name) {
+            if let Some(alias) = &e.link
+                && !is_dbg.contains(alias)
+            {
+                e.link = None;
+            }
+            if e.link.is_none() {
+                dbg_bytes = dbg_bytes.saturating_add(e.size);
+            }
+            debuginfo.insert(name, e);
+        } else {
+            if e.link.is_none() {
+                reg_bytes = reg_bytes.saturating_add(e.size);
+            }
+            regular.insert(name, e);
+        }
+    }
+    (regular, debuginfo, reg_bytes, dbg_bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HotRestoreCtx<'a> {
+    pub hot_dir: &'a Path,
+    pub workspace_members: &'a HashSet<String>,
+    pub backend: os_compress::CompressionBackend,
+    pub allow_promote: bool,
+}
+
 #[cfg(test)]
 pub(crate) fn freeze_slot(slot: &Path, objects: &Path) -> Result<PackStats> {
     freeze_slot_filtered(slot, objects, false)
@@ -814,7 +948,9 @@ pub(crate) fn freeze_slot_filtered(
             continue;
         }
         ensure!(
-            is_incremental_bucket(&bucket) || !slot_archive.buckets.contains_key(&bucket),
+            is_incremental_bucket(&bucket)
+                || is_debuginfo_bucket(&bucket)
+                || !slot_archive.buckets.contains_key(&bucket),
             "bucket already archived: {bucket}"
         );
         let (entries, logical_bytes) = snapshot_dir(&root, files_only)?;
@@ -826,19 +962,54 @@ pub(crate) fn freeze_slot_filtered(
         let (after, _) = snapshot_dir(&root, files_only)?;
         verify_unchanged(&packed, &after)?;
         let prev_bucket = slot_archive.buckets.get(&bucket).cloned();
-        let old_hashes: HashSet<String> = prev_bucket
+        let mut old_hashes: HashSet<String> = prev_bucket
             .iter()
             .flat_map(|old| old.entries.values())
             .filter(|e| !e.hash.is_empty())
             .map(|e| e.hash.clone())
             .collect();
-        slot_archive.buckets.insert(
-            bucket.clone(),
-            BucketManifest {
-                logical_bytes,
-                entries: packed.clone(),
-            },
-        );
+        let split_debug = !cold_only
+            && !files_only
+            && bucket != ROOT_BUCKET
+            && !is_incremental_bucket(&bucket)
+            && !is_debuginfo_bucket(&bucket);
+        let (regular_entries, debug_entries, regular_bytes, debug_bytes) = if split_debug {
+            split_debuginfo_entries(packed)
+        } else {
+            (packed, Archive::new(), logical_bytes, 0)
+        };
+        let debug_bucket_name =
+            (!debug_entries.is_empty()).then(|| format!("{bucket}{DEBUGINFO_SUFFIX}"));
+        let prev_debug_bucket = debug_bucket_name
+            .as_ref()
+            .and_then(|name| slot_archive.buckets.get(name).cloned());
+        if let Some(old_dbg) = &prev_debug_bucket {
+            old_hashes.extend(
+                old_dbg
+                    .entries
+                    .values()
+                    .filter(|e| !e.hash.is_empty())
+                    .map(|e| e.hash.clone()),
+            );
+        }
+        if !regular_entries.is_empty() {
+            slot_archive.buckets.insert(
+                bucket.clone(),
+                BucketManifest {
+                    logical_bytes: regular_bytes,
+                    entries: regular_entries.clone(),
+                },
+            );
+        }
+        if let Some(dbg_name) = &debug_bucket_name {
+            slot_archive.buckets.insert(
+                dbg_name.clone(),
+                BucketManifest {
+                    logical_bytes: debug_bytes,
+                    entries: debug_entries.clone(),
+                },
+            );
+        }
         write_json_atomic(&archive_path, &slot_archive, true)?;
         if !files_only {
             let moved_res = (|| -> Result<(tempfile::TempDir, PathBuf)> {
@@ -849,7 +1020,12 @@ pub(crate) fn freeze_slot_filtered(
             })();
             match moved_res {
                 Ok((t, moved)) => {
-                    index.record_bucket(&bucket, &packed);
+                    if !regular_entries.is_empty() {
+                        index.record_bucket(&bucket, &regular_entries);
+                    }
+                    if let Some(dbg_name) = &debug_bucket_name {
+                        index.record_bucket(dbg_name, &debug_entries);
+                    }
                     index.saved_at = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default();
@@ -868,9 +1044,23 @@ pub(crate) fn freeze_slot_filtered(
                     }
                 }
                 Err(err) => {
-                    if let Err(rb_err) =
+                    let mut rb_err = None;
+                    if let Some(dbg_name) = &debug_bucket_name
+                        && let Err(e) = rollback_archive(
+                            &archive_path,
+                            &mut slot_archive,
+                            dbg_name,
+                            prev_debug_bucket,
+                        )
+                    {
+                        rb_err = Some(e);
+                    }
+                    if let Err(e) =
                         rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
                     {
+                        rb_err = Some(e);
+                    }
+                    if let Some(rb_err) = rb_err {
                         return Err(err).with_context(|| {
                             format!(
                                 "move packed bucket {bucket} (archive rollback failed: {rb_err:#})"
@@ -898,7 +1088,7 @@ pub(crate) fn freeze_slot_filtered(
             };
             let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
             let move_res = (|| -> Result<()> {
-                for name in packed.keys() {
+                for name in regular_entries.keys() {
                     let src = root.join(relative(name)?);
                     if !src.try_exists()? {
                         continue;
@@ -912,7 +1102,7 @@ pub(crate) fn freeze_slot_filtered(
             })();
             match move_res {
                 Ok(()) => {
-                    index.record_bucket(&bucket, &packed);
+                    index.record_bucket(&bucket, &regular_entries);
                     index.saved_at = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default();
@@ -1097,14 +1287,13 @@ fn ensure_safe_ancestors(target: &Path, dest: &Path) -> Result<()> {
     let mut cur = target.to_owned();
     if !cur.try_exists()? {
         fs::create_dir(&cur)?;
-        enable_ntfs_compression(&cur);
     }
     ensure_dir(&cur)?;
     for comp in rel.components() {
         cur.push(comp);
         if cur.symlink_metadata().is_err() {
             match fs::create_dir(&cur) {
-                Ok(()) => enable_ntfs_compression(&cur),
+                Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err.into()),
             }
@@ -1119,10 +1308,20 @@ pub(crate) fn thaw(slot: &Path, objects: &Path) -> Result<()> {
     thaw_slot(slot, objects, &RestoreFilter::All).map(|_| ())
 }
 
+#[cfg(test)]
 pub(crate) fn thaw_slot(
     slot: &Path,
     objects: &Path,
     filter: &RestoreFilter,
+) -> Result<Vec<String>> {
+    thaw_slot_with_hot(slot, objects, filter, None)
+}
+
+pub(crate) fn thaw_slot_with_hot(
+    slot: &Path,
+    objects: &Path,
+    filter: &RestoreFilter,
+    hot: Option<HotRestoreCtx<'_>>,
 ) -> Result<Vec<String>> {
     let archive_path = slot.join("archive.json");
     if !archive_path.try_exists()? {
@@ -1138,7 +1337,7 @@ pub(crate) fn thaw_slot(
     if selected.is_empty() {
         return Ok(Vec::new());
     }
-    selected.sort_by(|a, b| (is_incremental_bucket(a), a).cmp(&(is_incremental_bucket(b), b)));
+    selected.sort_by(|a, b| (bucket_publish_order(a), a).cmp(&(bucket_publish_order(b), b)));
     cleanup_restore(slot)?;
     let needed = selected
         .iter()
@@ -1158,37 +1357,73 @@ pub(crate) fn thaw_slot(
     let mut staged = Vec::with_capacity(selected.len());
     for bucket in &selected {
         let tmp = staging_dir(slot)?;
-        enable_ntfs_compression(tmp.path());
         staged.push((bucket.clone(), tmp));
     }
     let batch: Vec<(&Path, &Archive)> = staged
         .iter()
         .map(|(bucket, tmp)| (tmp.path(), &slot_archive.buckets[bucket].entries))
         .collect();
-    restore_staged_buckets(&batch, objects)?;
+    restore_staged_buckets_with_hot(&batch, objects, hot, false)?;
     let mut index = HashIndex::load(slot);
     let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut restored_names = Vec::new();
     let publish_res = (|| -> Result<()> {
         for (bucket, tmp) in staged {
             let manifest = slot_archive.buckets.get(&bucket).unwrap();
-            if bucket == ROOT_BUCKET {
-                if !target.try_exists()? {
-                    fs::create_dir(&target)?;
-                    enable_ntfs_compression(&target);
+            if bucket == ROOT_BUCKET || is_debuginfo_bucket(&bucket) {
+                let dest = bucket_target_path(&target, &bucket)?;
+                if bucket == ROOT_BUCKET {
+                    if !target.try_exists()? {
+                        fs::create_dir(&target)?;
+                    }
+                    ensure_dir(&target)?;
+                } else {
+                    ensure_safe_ancestors(&target, &dest)?;
+                    if !dest.try_exists()? {
+                        fs::create_dir(&dest)?;
+                    }
+                    ensure_dir(&dest)?;
                 }
-                ensure_dir(&target)?;
                 let backup = staging_dir(slot)?;
                 let mut backed_up = Vec::new();
                 let mut replaced = Vec::new();
-                let root_res = (|| -> Result<()> {
-                    for (idx, name) in manifest.entries.keys().enumerate() {
+                let merge_res = (|| -> Result<()> {
+                    if is_debuginfo_bucket(&bucket) {
+                        let mut dirs: Vec<PathBuf> = Vec::new();
+                        for (name, e) in &manifest.entries {
+                            let rel = relative(name)?;
+                            if e.hash.is_empty() {
+                                dirs.push(dest.join(rel));
+                            } else if let Some(parent) = dest.join(rel).parent()
+                                && parent != dest
+                            {
+                                dirs.push(parent.to_owned());
+                            }
+                        }
+                        dirs.sort_by(|a, b| {
+                            a.components()
+                                .count()
+                                .cmp(&b.components().count())
+                                .then(a.cmp(b))
+                        });
+                        dirs.dedup();
+                        for dir in dirs {
+                            if !dir.try_exists()? {
+                                fs::create_dir_all(&dir)?;
+                            }
+                            ensure_dir(&dir)?;
+                        }
+                    }
+                    for (idx, (name, e)) in manifest.entries.iter().enumerate() {
+                        if e.hash.is_empty() {
+                            continue;
+                        }
                         let src = tmp.path().join(relative(name)?);
-                        let dst = target.join(relative(name)?);
+                        let dst = dest.join(relative(name)?);
                         match dst.symlink_metadata() {
                             Ok(meta) => {
                                 ensure!(
-                                    is_plain(&meta) && meta.is_file(),
+                                    is_plain_path(&dst, &meta) && meta.is_file(),
                                     "unsafe file in managed target: {}",
                                     dst.display()
                                 );
@@ -1205,7 +1440,7 @@ pub(crate) fn thaw_slot(
                     }
                     Ok(())
                 })();
-                if let Err(err) = root_res {
+                if let Err(err) = merge_res {
                     let mut restore_failed = false;
                     for (dst, src) in replaced.into_iter().rev() {
                         if publish_directory(&dst, &src).is_err() {
@@ -1221,7 +1456,7 @@ pub(crate) fn thaw_slot(
                         let kept = preserve_staging(slot, backup);
                         return Err(err).with_context(|| {
                             format!(
-                                "restore root bucket (rollback incomplete; backups preserved at {})",
+                                "restore {bucket} bucket (rollback incomplete; backups preserved at {})",
                                 kept.display()
                             )
                         });
@@ -1338,7 +1573,12 @@ pub(crate) fn thaw_slot(
     Ok(restored_names)
 }
 
-pub(crate) fn restore_staged_buckets(buckets: &[(&Path, &Archive)], objects: &Path) -> Result<()> {
+pub(crate) fn restore_staged_buckets_with_hot(
+    buckets: &[(&Path, &Archive)],
+    objects: &Path,
+    hot: Option<HotRestoreCtx<'_>>,
+    verify_sha256: bool,
+) -> Result<()> {
     let mut links = Vec::new();
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -1376,7 +1616,7 @@ pub(crate) fn restore_staged_buckets(buckets: &[(&Path, &Archive)], objects: &Pa
             {
                 dirs.push(parent.to_owned());
             }
-            files.push((dest, e));
+            files.push((dest, name.as_str(), e));
         }
     }
     dirs.sort_by(|a, b| {
@@ -1391,25 +1631,62 @@ pub(crate) fn restore_staged_buckets(buckets: &[(&Path, &Archive)], objects: &Pa
             fs::create_dir_all(dir)?;
         }
     }
-    files.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.size));
-    parallel(&mut files, jobs(), |(dest, e)| {
-        let handle = blob::restore(objects, &e.hash, e.size, dest)?;
-        handle.set_modified(UNIX_EPOCH.checked_add(e.mtime).context("invalid time")?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            handle.set_permissions(fs::Permissions::from_mode(e.mode & 0o777))?;
-        }
-        Ok(())
-    })?;
+    files.sort_unstable_by_key(|(_, _, e)| std::cmp::Reverse(e.size));
+    parallel_with_init(
+        &mut files,
+        jobs(),
+        blob::RestoreScratch::new,
+        |scratch, (dest, rel, e)| {
+            let eligible_hot = hot.is_some_and(|ctx| {
+                e.size >= hot::HOT_MIN_FILE_BYTES
+                    && hot::is_immutable_dep_artifact(rel, ctx.workspace_members)
+            });
+            if eligible_hot
+                && let Some(ctx) = hot
+                && hot::try_restore_from_hot(
+                    ctx.hot_dir,
+                    objects,
+                    &e.hash,
+                    e.size,
+                    e.mtime,
+                    #[cfg(unix)]
+                    e.mode,
+                    dest,
+                )?
+            {
+                return Ok(());
+            }
+            let handle =
+                blob::restore_with_scratch(objects, &e.hash, e.size, dest, scratch, verify_sha256)?;
+            handle.set_modified(UNIX_EPOCH.checked_add(e.mtime).context("invalid time")?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                handle.set_permissions(fs::Permissions::from_mode(e.mode & 0o777))?;
+            }
+            drop(handle);
+            if eligible_hot
+                && let Some(ctx) = hot
+                && ctx.allow_promote
+            {
+                hot::promote_to_hot(ctx.hot_dir, &e.hash, dest, ctx.backend);
+            }
+            Ok(())
+        },
+    )?;
     for (original, alias) in links {
         fs::hard_link(original, alias)?;
     }
     Ok(())
 }
 
-pub(crate) fn restore_files(root: &Path, objects: &Path, entries: Archive) -> Result<()> {
-    restore_staged_buckets(&[(root, &entries)], objects)
+pub(crate) fn restore_files_with_hot(
+    root: &Path,
+    objects: &Path,
+    entries: Archive,
+    hot: Option<HotRestoreCtx<'_>>,
+) -> Result<()> {
+    restore_staged_buckets_with_hot(&[(root, &entries)], objects, hot, false)
 }
 
 pub(crate) fn remove_index_buckets(slot: &Path, buckets: &[String]) {
@@ -1483,7 +1760,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn restored_files_inherit_managed_compression() -> Result<()> {
+    fn restored_files_stay_uncompressed_until_in_place_wof() -> Result<()> {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED;
         let temp = tempfile::tempdir()?;
@@ -1492,20 +1769,20 @@ mod tests {
         let target = slot.join("target");
         fs::create_dir(&objects)?;
         fs::create_dir(&target)?;
-        enable_ntfs_compression(&target);
-        let flags = |p: &Path| -> Result<_> {
-            Ok(fs::metadata(p)?.file_attributes() & FILE_ATTRIBUTE_COMPRESSED)
-        };
-        let initial = flags(&target)?;
         fs::create_dir_all(target.join("debug/deps"))?;
         let file = target.join("debug/deps/test.rlib");
         let bytes = vec![11; 256 * 1024];
         fs::write(&file, &bytes)?;
         freeze(slot, &objects)?;
         thaw(slot, &objects)?;
-        assert_eq!(flags(&target.join("debug"))?, initial);
-        assert_eq!(flags(&file)?, initial);
-        assert_eq!(fs::read(file)?, bytes);
+        let flags = fs::metadata(&file)?.file_attributes() & FILE_ATTRIBUTE_COMPRESSED;
+        assert_eq!(flags, 0);
+        assert_eq!(fs::read(&file)?, bytes);
+        let backend = os_compress::detect_backend(&target);
+        assert!(os_compress::compress_file_in_place(&file, backend)?);
+        let (logical, disk) = size_pair(&target)?;
+        assert_eq!(logical, bytes.len() as u64);
+        assert!(disk < logical, "logical={logical} disk={disk}");
         Ok(())
     }
 
@@ -1621,6 +1898,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         let restored = thaw_slot(&slot, &objects, &filter)?;
@@ -1744,6 +2022,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         let restored = thaw_slot(&slot, &objects, &filter)?;
@@ -1847,6 +2126,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         thaw_slot(&slot, &objects, &filter)?;
@@ -1888,6 +2168,7 @@ mod tests {
             target_triples: vec!["x86_64-unknown-linux-gnu".to_owned()],
             include_doc: false,
             include_incremental: false,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         thaw_slot(&slot, &objects, &release_filter)?;
@@ -1899,6 +2180,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: false,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         thaw_slot(&slot, &objects, &debug_filter)?;
@@ -1930,6 +2212,7 @@ mod tests {
             target_triples: Vec::new(),
             include_doc: false,
             include_incremental: true,
+            include_debuginfo: true,
             include_host_for_targets: true,
         };
         let restored = thaw_slot(&slot, &objects, &filter)?;
@@ -1940,6 +2223,79 @@ mod tests {
         let (logical, disk) = size_pair(&slot.join("target"))?;
         assert_eq!(logical, (dep_bytes.len() + inc_bytes.len()) as u64);
         assert!(disk <= logical);
+        Ok(())
+    }
+
+    #[test]
+    fn debuginfo_bucket_splits_skips_on_check_and_merges_on_build() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let dep_file = slot.join("target/debug/deps/libdemo.rlib");
+        let pdb_file = slot.join("target/debug/deps/demo.pdb");
+        let dsym_file = slot.join("target/debug/deps/demo.dSYM/Contents/Info.plist");
+        fs::create_dir_all(dep_file.parent().unwrap())?;
+        fs::create_dir_all(dsym_file.parent().unwrap())?;
+        let dep_bytes = vec![1u8; 4096];
+        let pdb_bytes = vec![2u8; 4096];
+        let dsym_bytes = b"plist".to_vec();
+        fs::write(&dep_file, &dep_bytes)?;
+        fs::write(&pdb_file, &pdb_bytes)?;
+        fs::write(&dsym_file, &dsym_bytes)?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let archive = SlotArchive::read(&slot)?;
+        assert!(archive.buckets.contains_key("debug"));
+        assert!(archive.buckets.contains_key("debug@debuginfo"));
+        assert_eq!(archive.profile_names(), vec!["debug"]);
+        assert!(!dep_file.exists());
+        assert!(!pdb_file.exists());
+        assert!(!dsym_file.exists());
+
+        let check_filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_debuginfo: false,
+            include_host_for_targets: true,
+        };
+        let restored_check = thaw_slot(&slot, &objects, &check_filter)?;
+        assert_eq!(restored_check, vec!["debug"]);
+        assert_eq!(fs::read(&dep_file)?, dep_bytes);
+        assert!(!pdb_file.exists());
+        assert!(!dsym_file.exists());
+        assert_eq!(
+            SlotArchive::read(&slot)?.profile_names(),
+            vec!["debug@debuginfo"]
+        );
+
+        let build_filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_debuginfo: true,
+            include_host_for_targets: true,
+        };
+        let restored_build = thaw_slot(&slot, &objects, &build_filter)?;
+        assert_eq!(restored_build, vec!["debug@debuginfo"]);
+        assert_eq!(fs::read(&dep_file)?, dep_bytes);
+        assert_eq!(fs::read(&pdb_file)?, pdb_bytes);
+        assert_eq!(fs::read(&dsym_file)?, dsym_bytes);
+        assert!(!slot.join("archive.json").exists());
+
+        let old_pdb_hash = archive.buckets["debug@debuginfo"].entries["deps/demo.pdb"]
+            .hash
+            .clone();
+        fs::write(&pdb_file, vec![9u8; 4096])?;
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let repacked = SlotArchive::read(&slot)?;
+        assert_ne!(
+            repacked.buckets["debug@debuginfo"].entries["deps/demo.pdb"].hash,
+            old_pdb_hash
+        );
         Ok(())
     }
 }

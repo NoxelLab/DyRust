@@ -41,6 +41,15 @@ impl Policy {
         })
     }
 
+    pub(crate) fn effective_hot_max_size(&self) -> u64 {
+        let pool_max = self.effective_pool_max_size();
+        if pool_max == 0 {
+            0
+        } else {
+            (pool_max / 2).min(1 << 30)
+        }
+    }
+
     pub(crate) fn has_retention_limit(&self) -> bool {
         self.max_size.is_some()
             || self.min_free_space.is_some()

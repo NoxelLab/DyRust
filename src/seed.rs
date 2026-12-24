@@ -1,9 +1,9 @@
 use crate::{
     fs_util::{
-        available_space, clone_or_copy, enable_ntfs_compression, ensure_dir, ensure_regular,
-        is_lock_held, is_plain_dir, try_open_lock_exclusive,
+        available_space, clone_or_copy, ensure_dir, ensure_regular, is_lock_held, is_plain_dir,
+        try_open_lock_exclusive, try_reflink,
     },
-    layout,
+    hot, layout,
     lockfile::{lock_all_fingerprints, lock_overlap, verified_lock_package_map},
     pack::{self, SlotArchive},
     pool::PoolIndex,
@@ -490,19 +490,76 @@ fn collect_live_files(
     Ok((files, needed))
 }
 
-fn project_live_files(staging: &Path, files: &[SeedFile]) -> Result<(usize, u64)> {
-    let mut count = 0usize;
-    let mut total = 0u64;
+fn project_live_files(
+    staging: &Path,
+    files: &[SeedFile],
+    workspace_members: &HashSet<String>,
+) -> Result<(usize, u64)> {
+    let mut dirs = Vec::new();
     for file in files {
         let dest = staging.join(pack::relative(&file.rel)?);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = dest.parent()
+            && parent != staging
+        {
+            dirs.push(parent.to_owned());
         }
-        clone_or_copy(&file.src, &dest)?;
-        count += 1;
-        total = total.saturating_add(file.len);
     }
-    Ok((count, total))
+    dirs.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then(a.cmp(b))
+    });
+    dirs.dedup();
+    for dir in dirs {
+        if !dir.try_exists()? {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let norm_members = hot::normalized_members(workspace_members);
+    let mut items: Vec<&SeedFile> = files.iter().collect();
+    let total = std::sync::atomic::AtomicU64::new(0);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    pack::parallel(&mut items, pack::jobs(), |file| {
+        let dest = staging.join(pack::relative(&file.rel)?);
+        let placed = if file.len >= hot::HOT_MIN_FILE_BYTES
+            && hot::is_immutable_dep_artifact(&file.rel, &norm_members)
+        {
+            if try_reflink(&file.src, &dest)? {
+                #[cfg(not(unix))]
+                if let Ok(meta) = fs::symlink_metadata(&file.src)
+                    && let Ok(f) = fs::File::options().write(true).open(&dest)
+                    && let Ok(mtime) = meta.modified()
+                {
+                    let _ = f.set_modified(mtime);
+                }
+                #[cfg(unix)]
+                if let Ok(meta) = fs::symlink_metadata(&file.src)
+                    && let Ok(f) = fs::File::options().write(true).open(&dest)
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(mtime) = meta.modified() {
+                        let _ = f.set_modified(mtime);
+                    }
+                    let _ = f.set_permissions(fs::Permissions::from_mode(
+                        meta.permissions().mode() & 0o777,
+                    ));
+                }
+                true
+            } else {
+                fs::hard_link(&file.src, &dest).is_ok()
+            }
+        } else {
+            false
+        };
+        if !placed {
+            clone_or_copy(&file.src, &dest)?;
+        }
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        total.fetch_add(file.len, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    })?;
+    Ok((count.into_inner(), total.into_inner()))
 }
 
 fn entry_size(path: &Path) -> u64 {
@@ -595,12 +652,12 @@ fn restore_subset_atomically(
     objects: &Path,
     staging: &Path,
     selected: pack::Archive,
+    hot_ctx: Option<pack::HotRestoreCtx<'_>>,
 ) -> bool {
     let Ok(sub_staging) = pack::staging_dir(slot_dir) else {
         return false;
     };
-    enable_ntfs_compression(sub_staging.path());
-    pack::restore_files(sub_staging.path(), objects, selected).is_ok()
+    pack::restore_files_with_hot(sub_staging.path(), objects, selected, hot_ctx).is_ok()
         && publish_delta_files(sub_staging.path(), staging).is_ok()
 }
 
@@ -707,8 +764,7 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: Vec<CandidateSlo
         let Ok(sub_staging) = pack::staging_dir(ctx.slot_dir) else {
             continue;
         };
-        enable_ntfs_compression(sub_staging.path());
-        if let Ok((count, bytes)) = project_live_files(sub_staging.path(), &files)
+        if let Ok((count, bytes)) = project_live_files(sub_staging.path(), &files, &members)
             && count > 0
             && publish_delta_files(sub_staging.path(), ctx.staging).is_ok()
         {
@@ -756,9 +812,24 @@ fn seed_from_pool(ctx: &mut SeedCtx<'_>) -> u64 {
     let Ok(free) = available_space(ctx.slot_dir) else {
         return 0;
     };
+    let norm_members = hot::normalized_members(ctx.workspace_members);
+    let backend = crate::os_compress::detect_backend(&ctx.store.hot);
+    let allow_promote = ctx.store.policy.effective_hot_max_size() > 0;
+    let hot_ctx = pack::HotRestoreCtx {
+        hot_dir: &ctx.store.hot,
+        workspace_members: &norm_members,
+        backend,
+        allow_promote,
+    };
     if needed > 0
         && free >= ctx.min_free.saturating_add(needed).saturating_add(1 << 20)
-        && restore_subset_atomically(ctx.slot_dir, &ctx.store.objects, ctx.staging, selected)
+        && restore_subset_atomically(
+            ctx.slot_dir,
+            &ctx.store.objects,
+            ctx.staging,
+            selected,
+            Some(hot_ctx),
+        )
     {
         pool.touch(ctx.profile, &used_dirs);
         let _ = pool.save(&ctx.store.root);
@@ -836,7 +907,22 @@ fn seed_from_packed_siblings(ctx: &mut SeedCtx<'_>, packed_candidates: Vec<Candi
         if needed == 0 || free < ctx.min_free.saturating_add(needed).saturating_add(1 << 20) {
             continue;
         }
-        if restore_subset_atomically(ctx.slot_dir, &ctx.store.objects, ctx.staging, selected) {
+        let norm_members = hot::normalized_members(&members);
+        let backend = crate::os_compress::detect_backend(&ctx.store.hot);
+        let allow_promote = ctx.store.policy.effective_hot_max_size() > 0;
+        let hot_ctx = pack::HotRestoreCtx {
+            hot_dir: &ctx.store.hot,
+            workspace_members: &norm_members,
+            backend,
+            allow_promote,
+        };
+        if restore_subset_atomically(
+            ctx.slot_dir,
+            &ctx.store.objects,
+            ctx.staging,
+            selected,
+            Some(hot_ctx),
+        ) {
             ctx.seeded_hashes.extend(hashes);
             total_bytes = total_bytes.saturating_add(needed);
         }
@@ -866,7 +952,6 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
     let wanted_fps = lock_all_fingerprints(req.lock_path)?;
     let min_free = req.store.policy.min_free_space.unwrap_or_default();
     let staging = pack::staging_dir(slot_dir)?;
-    enable_ntfs_compression(staging.path());
 
     let mut live_candidates = Vec::new();
     let mut packed_candidates = Vec::new();
@@ -929,7 +1014,6 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
     let published_bytes = if !dest_exists {
         if !req.dest_target.try_exists()? {
             fs::create_dir(req.dest_target)?;
-            enable_ntfs_compression(req.dest_target);
         }
         pack::publish_directory(staging.path(), &dest_profile)?;
         seeded_bytes

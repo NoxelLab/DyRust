@@ -129,6 +129,26 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
             format_bytes(report["free_before_bytes"].as_u64().unwrap_or(0)),
             report["active_excluded"]
         );
+        let hot_bytes = report["hot_bytes"].as_u64().unwrap_or(0);
+        if hot_bytes > 0 {
+            let hot_disk = report["hot_disk_bytes"].as_u64().unwrap_or(hot_bytes);
+            let hot_desc = if hot_disk < hot_bytes {
+                format!(
+                    "{} ({} on disk)",
+                    format_bytes(hot_bytes),
+                    format_bytes(hot_disk)
+                )
+            } else {
+                format_bytes(hot_bytes)
+            };
+            let _ = writeln!(out, "Hot shared layer: {hot_desc}");
+        }
+        if let Some(backend) = report["in_place_backend"]
+            .as_str()
+            .filter(|b| !b.is_empty() && *b != "none")
+        {
+            let _ = writeln!(out, "In-place compression backend: {backend}");
+        }
         let pool_crates = report["pool_crates"].as_u64().unwrap_or(0);
         if pool_crates > 0 {
             let pool_obj = report["pool_objects_bytes"].as_u64().unwrap_or(0);
@@ -195,12 +215,31 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                     .filter(|a| a["action"] == "pack")
                     .map(|a| a["bytes"].as_u64().unwrap_or(0))
                     .sum();
+                let in_place_bytes: u64 = actions
+                    .iter()
+                    .filter(|a| a["action"] == "compress_in_place")
+                    .map(|a| {
+                        a["disk_before_bytes"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_sub(a["disk_after_bytes"].as_u64().unwrap_or(0))
+                    })
+                    .sum();
                 let verb = if applied {
                     "Packed"
                 } else {
                     "Preview: selected for packing"
                 };
-                let _ = writeln!(out, "{verb}: {}", format_bytes(pack_bytes));
+                if pack_bytes > 0 || in_place_bytes == 0 {
+                    let _ = writeln!(out, "{verb}: {}", format_bytes(pack_bytes));
+                }
+                if in_place_bytes > 0 {
+                    let _ = writeln!(
+                        out,
+                        "In-place compressed: {} saved on disk",
+                        format_bytes(in_place_bytes)
+                    );
+                }
             }
             ReportKind::Prune => {
                 let verb = if applied {

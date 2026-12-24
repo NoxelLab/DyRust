@@ -1760,3 +1760,161 @@ fn unmanaged_clean_does_not_initialize_store() {
     assert!(!store.join("managed-v1").exists());
     assert!(!store.join("managed-v1/meta-cache").exists());
 }
+
+#[test]
+fn pack_in_place_reduces_disk_usage_without_archiving() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub static PAYLOAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn check() -> u8 { PAYLOAD[0] }\n",
+    )
+    .unwrap();
+    ok(root, &["build", "--offline"]);
+
+    let packed = report(root, &["pack", "--in-place", "--apply", "--json"]);
+    assert_eq!(packed["applied"], true, "{packed}");
+    assert_eq!(packed["slots"][0]["archived"], false, "{packed}");
+    assert_eq!(packed["objects_bytes"], 0, "{packed}");
+    if packed["in_place_supported"] == true {
+        let action = packed["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["action"] == "compress_in_place")
+            .unwrap();
+        let before = action["disk_before_bytes"].as_u64().unwrap();
+        let after = action["disk_after_bytes"].as_u64().unwrap();
+        assert!(after <= before, "{action}");
+        #[cfg(windows)]
+        assert!(after < before, "{action}");
+    }
+    ok(root, &["check", "--offline"]);
+}
+
+#[test]
+fn debuginfo_bucket_is_skipped_on_check_and_merged_on_build() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+    let slots = root.join("store/managed-v1/slots");
+    let slot_path = fs::read_dir(&slots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive: Value =
+        serde_json::from_slice(&fs::read(slot_path.join("archive.json")).unwrap()).unwrap();
+    let has_dbg = archive["buckets"]
+        .as_object()
+        .is_some_and(|b| b.contains_key("debug@debuginfo"));
+    if !has_dbg {
+        return;
+    }
+    ok(root, &["check", "--offline"]);
+    let after_check = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(
+        after_check["slots"][0]["packed_profiles"],
+        serde_json::json!(["debug@debuginfo"]),
+        "{after_check}"
+    );
+    ok(root, &["build", "--offline"]);
+    let after_build = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(
+        after_build["slots"][0]["packed_profiles"],
+        serde_json::json!([]),
+        "{after_build}"
+    );
+    assert_eq!(after_build["objects_bytes"], 0, "{after_build}");
+}
+
+#[test]
+fn hot_layer_accelerates_pool_seed_and_clears_on_prune_all() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let shared = holder.path().join("shared_dep");
+    fs::create_dir_all(shared.join("src")).unwrap();
+    fs::write(
+        shared.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        shared.join("src/lib.rs"),
+        "pub static TABLE: [u8; 131_072] = [0x33u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 7 }\n",
+    )
+    .unwrap();
+    let shared_path = shared.to_string_lossy().replace('\\', "/");
+
+    let make_app = |dir_name: &str, pkg: &str| {
+        let dir = holder.path().join(dir_name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn run() -> u32 { shared_dep::answer() }\n",
+        )
+        .unwrap();
+        dir
+    };
+
+    let app_a = make_app("app_a", "app_a");
+    if !cargo_supports_build_dir(&app_a) {
+        return;
+    }
+    let app_b = make_app("app_b", "app_b");
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&app_a, &["build", "--offline"]).status.success());
+    assert!(run_dy(&app_a, &["pack", "--apply"]).status.success());
+    let lockgen = Command::new("cargo")
+        .current_dir(&app_b)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    assert!(run_dy(&app_b, &["build", "--offline"]).status.success());
+    let after_b: Value =
+        serde_json::from_slice(&run_dy(&app_b, &["status", "--json"]).stdout).unwrap();
+    assert!(
+        after_b["managed"]["hot_bytes"].as_u64().unwrap() > 0,
+        "{after_b}"
+    );
+    assert!(run_dy(&app_a, &["build", "--offline"]).status.success());
+
+    let pruned: Value = serde_json::from_slice(
+        &run_dy(holder.path(), &["prune", "--all", "--apply", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(pruned["hot_bytes"], 0, "{pruned}");
+    assert_eq!(pruned["pool_crates"], 0, "{pruned}");
+    let after_all: Value =
+        serde_json::from_slice(&run_dy(holder.path(), &["status", "--json"]).stdout).unwrap();
+    assert_eq!(after_all["managed"]["hot_bytes"], 0, "{after_all}");
+    assert_eq!(after_all["managed"]["objects_bytes"], 0, "{after_all}");
+}

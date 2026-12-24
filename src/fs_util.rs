@@ -35,6 +35,88 @@ pub(crate) fn format_bytes(n: u64) -> String {
     format!("{:.2} {unit}", n as f64 / factor as f64)
 }
 
+#[cfg(windows)]
+fn is_wof_file_handle(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
+            GetFileInformationByHandleEx,
+        },
+        System::SystemServices::IO_REPARSE_TAG_WOF,
+    };
+    let mut info = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::uninit();
+    // SAFETY: file owns a live handle and info is writable for the entire call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return false;
+    }
+    // SAFETY: the call succeeded and initialized info.
+    let info = unsafe { info.assume_init() };
+    info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.ReparseTag == IO_REPARSE_TAG_WOF
+}
+
+#[cfg(windows)]
+fn is_wof_file_path(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let Ok(file) = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    is_wof_file_handle(&file)
+}
+
+#[cfg(windows)]
+fn handle_file_id(file: &File) -> io::Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let mut fid = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: file owns a live handle and fid is writable for the entire call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            fid.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        // SAFETY: the successful call initialized fid.
+        let fid = unsafe { fid.assume_init() };
+        return Ok((
+            fid.VolumeSerialNumber,
+            u128::from_le_bytes(fid.FileId.Identifier),
+        ));
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(1 | 50 | 87 | 120)) {
+        return Err(err);
+    }
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file owns a live handle and info is writable for the entire call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call initialized info.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), u128::from(index)))
+}
+
 pub(crate) fn is_plain(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -44,6 +126,20 @@ pub(crate) fn is_plain(meta: &Metadata) -> bool {
             return false;
         }
     }
+    meta.is_dir() || meta.is_file()
+}
+
+pub(crate) fn is_plain_path(path: &Path, meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return meta.is_file() && is_wof_file_path(path);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
     meta.is_dir() || meta.is_file()
 }
 
@@ -61,16 +157,13 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
 pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
     #[cfg(windows)]
     {
-        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::{
             Foundation::{GetLastError, NO_ERROR},
-            Storage::FileSystem::{
-                FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
-                INVALID_FILE_SIZE,
-            },
+            Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE},
         };
-        if meta.file_attributes() & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) == 0 {
-            return meta.len();
+        if meta.len() == 0 {
+            return 0;
         }
         let wide: Vec<u16> = path
             .as_os_str()
@@ -86,11 +179,66 @@ pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
         }
         (u64::from(high) << 32) | u64::from(low)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        let _ = path;
+        const UF_COMPRESSED: u32 = 0x20;
+        let allocated = meta.blocks().saturating_mul(512);
+        if meta.st_flags() & UF_COMPRESSED != 0 {
+            allocated.min(meta.len())
+        } else if allocated > 0 && allocated < meta.len() {
+            allocated
+        } else {
+            meta.len()
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        let allocated = meta.blocks().saturating_mul(512);
+        if allocated > 0 && allocated < meta.len() {
+            allocated
+        } else {
+            meta.len()
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         meta.len()
     }
+}
+
+pub(crate) fn preallocate_file(file: &File, size: u64) {
+    #[cfg(windows)]
+    {
+        if size < 64 * 1024 {
+            return;
+        }
+        let Ok(alloc) = i64::try_from(size) else {
+            return;
+        };
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_ALLOCATION_INFO {
+            AllocationSize: alloc,
+        };
+        // SAFETY: file owns a live handle and info lives for the duration of the synchronous call.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileAllocationInfo,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (file, size);
 }
 
 pub(crate) fn ensure_dir(path: &Path) -> Result<()> {
@@ -127,7 +275,7 @@ pub(crate) fn ensure_dir_create(path: &Path) -> Result<()> {
 pub(crate) fn ensure_regular(path: &Path) -> Result<Metadata> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        is_plain(&meta) && meta.is_file(),
+        is_plain_path(path, &meta) && meta.is_file(),
         "unsafe file: {}",
         path.display()
     );
@@ -145,17 +293,88 @@ pub(crate) fn open_regular_read(path: &Path) -> Result<File> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected regular file {path:?}");
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            ensure!(is_wof_file_handle(&file), "expected regular file {path:?}");
+            let expected_id = handle_file_id(&file)?;
+            drop(file);
+            let reopened = OpenOptions::new()
+                .read(true)
+                .open(path)
+                .with_context(|| format!("open {path:?}"))?;
+            let reopened_meta = reopened.metadata()?;
+            ensure!(reopened_meta.is_file(), "expected regular file {path:?}");
+            let actual_id = handle_file_id(&reopened)?;
+            ensure!(
+                actual_id == expected_id && is_wof_file_handle(&reopened),
+                "file changed while opening {path:?}"
+            );
+            return Ok(reopened);
+        }
+        Ok(file)
     }
-    let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
-    let meta = file.metadata()?;
-    ensure!(
-        is_plain(&meta) && meta.is_file(),
-        "expected regular file {path:?}"
-    );
-    Ok(file)
+    #[cfg(not(windows))]
+    {
+        let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
+        let meta = file.metadata()?;
+        ensure!(
+            is_plain(&meta) && meta.is_file(),
+            "expected regular file {path:?}"
+        );
+        Ok(file)
+    }
+}
+
+pub(crate) fn open_blob_read(path: &Path) -> Result<(File, u64)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected regular file {path:?}");
+        ensure!(meta.nlink() == 1, "hard-linked blob {path:?}");
+        Ok((file, meta.len()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, GetFileInformationByHandle,
+        };
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN);
+        let file = opts.open(path).with_context(|| format!("open {path:?}"))?;
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file owns a live handle and info is writable for the entire call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error()).with_context(|| format!("inspect {path:?}"));
+        }
+        // SAFETY: the call succeeded and initialized info.
+        let info = unsafe { info.assume_init() };
+        ensure!(
+            info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "expected regular file {path:?}"
+        );
+        ensure!(info.nNumberOfLinks == 1, "hard-linked blob {path:?}");
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok((file, size))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = open_regular_read(path)?;
+        ensure!(single_link(&file)?, "hard-linked blob {path:?}");
+        Ok((file, file.metadata()?.len()))
+    }
 }
 
 fn open_lock_file(path: &Path, create: bool) -> Result<File> {
@@ -234,52 +453,8 @@ pub(crate) fn open_lock_existing(path: &Path) -> Result<File> {
     open_lock_file(path, false)
 }
 
-pub(crate) fn enable_ntfs_compression(path: &Path) {
-    #[cfg(not(windows))]
-    let _ = path;
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::{
-            Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
-            System::IO::DeviceIoControl,
-        };
-        let Ok(directory) = File::options()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        else {
-            return;
-        };
-        if !directory
-            .metadata()
-            .is_ok_and(|m| is_plain(&m) && m.is_dir())
-        {
-            return;
-        }
-        const FSCTL_SET_COMPRESSION: u32 = 0x0009_c040;
-        let default_format: u16 = 1;
-        let mut returned = 0;
-        // SAFETY: synchronous request with a live directory handle and USHORT input.
-        unsafe {
-            DeviceIoControl(
-                directory.as_raw_handle(),
-                FSCTL_SET_COMPRESSION,
-                std::ptr::from_ref(&default_format).cast(),
-                2,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            );
-        }
-    }
-}
-
-pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
-    let mut input = open_regular_read(src)?;
-    let meta = input.metadata()?;
+pub(crate) fn try_reflink(src: &Path, dst: &Path) -> Result<bool> {
+    let input = open_regular_read(src)?;
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -303,6 +478,54 @@ pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 return Err(err.into());
             }
+        }
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let out = File::create_new(dst)?;
+        #[cfg(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))]
+        const FICLONE: libc::Ioctl = 0x8004_9409 as libc::Ioctl;
+        #[cfg(not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )))]
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+        // SAFETY: both file descriptors are open regular files for the duration of the ioctl.
+        let cloned = unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, input.as_raw_fd()) } == 0;
+        if cloned {
+            return Ok(true);
+        }
+        drop(out);
+        let _ = fs::remove_file(dst);
+        Ok(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (input, dst);
+        Ok(false)
+    }
+}
+
+pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
+    let mut input = open_regular_read(src)?;
+    let meta = input.metadata()?;
+    #[cfg(target_os = "macos")]
+    {
+        if try_reflink(src, dst)? {
+            return Ok(true);
         }
     }
     #[cfg(target_os = "linux")]
@@ -346,6 +569,7 @@ pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
     #[cfg(not(target_os = "linux"))]
     {
         let mut out = File::create_new(dst)?;
+        preallocate_file(&out, meta.len());
         if let Err(err) = io::copy(&mut input, &mut out) {
             drop(out);
             let _ = fs::remove_file(dst);
@@ -541,7 +765,7 @@ fn clear_readonly_tree(root: &Path) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !is_plain(&meta) {
+        if !is_plain_path(&path, &meta) {
             continue;
         }
         let attrs = meta.file_attributes();
@@ -756,7 +980,7 @@ pub(crate) fn canonical_path_string(path: &Path) -> Result<String> {
 pub(crate) fn sha256_file(path: &Path, max_bytes: u64) -> Result<Option<String>> {
     match path.symlink_metadata() {
         Ok(m) => ensure!(
-            is_plain(&m) && m.is_file(),
+            is_plain_path(path, &m) && m.is_file(),
             "unsafe file: {}",
             path.display()
         ),
@@ -896,6 +1120,25 @@ mod tests {
         assert!(try_open_lock_exclusive(&lock)?.is_none());
         drop(ex);
         assert!(!is_lock_held(&lock));
+        Ok(())
+    }
+
+    #[test]
+    fn open_blob_read_validates_single_link_and_size() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("blob");
+        let payload = vec![0x42u8; 4096];
+        fs::write(&file, &payload)?;
+        let (mut handle, size) = open_blob_read(&file)?;
+        assert_eq!(size, payload.len() as u64);
+        let mut out = Vec::new();
+        handle.read_to_end(&mut out)?;
+        assert_eq!(out, payload);
+        drop(handle);
+
+        let alias = temp.path().join("alias");
+        fs::hard_link(&file, &alias)?;
+        assert!(open_blob_read(&file).is_err());
         Ok(())
     }
 }

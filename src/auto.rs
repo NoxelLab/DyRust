@@ -319,6 +319,10 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
     }
     let include_incremental = (is_clean || (op != "doc" && !incremental_disabled(cmd)))
         && !(is_clean && include_doc && profile.is_none());
+    let include_debuginfo = !matches!(
+        op.as_str(),
+        "check" | "clippy" | "doc" | "metadata" | "tree"
+    );
     let action = if is_clean && !has_package {
         CleanAction::DropMatching
     } else {
@@ -330,6 +334,7 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             target_triples,
             include_doc,
             include_incremental,
+            include_debuginfo,
             include_host_for_targets: !is_clean,
         },
         action,
@@ -589,7 +594,15 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
         );
     }
     let lean_active = lean_enabled && lean_candidate(cmd);
-    let (restore_filter, clean_action) = requested_restore(cmd);
+    let (mut restore_filter, clean_action) = requested_restore(cmd);
+    if lean_active
+        && let RestoreFilter::Profiles {
+            ref mut include_debuginfo,
+            ..
+        } = restore_filter
+    {
+        *include_debuginfo = false;
+    }
     let lease = Lease::begin(crate::lease::LeaseRequest {
         store,
         project: resolved.workspace_root,

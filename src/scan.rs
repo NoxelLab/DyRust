@@ -1,4 +1,4 @@
-use crate::fs_util::{format_bytes, is_plain, open_regular_read};
+use crate::fs_util::{format_bytes, is_plain_path, open_regular_read};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,7 +32,7 @@ fn checked_metadata(path: &Path) -> io::Result<Metadata> {
             part != clean.as_path() && matches!(part.to_str(), Some("/tmp" | "/var" | "/etc"));
         #[cfg(not(target_os = "macos"))]
         let system_link = false;
-        if !system_link && !is_plain(&meta) {
+        if !system_link && !is_plain_path(part, &meta) {
             return Err(io::Error::other("linked path"));
         }
         last = Some(meta);
@@ -114,7 +114,7 @@ fn digest(path: &Path, expected: &Id, size: u64) -> io::Result<[u8; 32]> {
     let actual = handle_id(&file)?;
     #[cfg(not(windows))]
     let actual = identity(path, &meta)?;
-    if !is_plain(&meta) || !meta.is_file() || &actual != expected || meta.len() != size {
+    if !is_plain_path(path, &meta) || !meta.is_file() || &actual != expected || meta.len() != size {
         return Err(io::Error::other("candidate changed"));
     }
     let mut hash = Sha256::new();
@@ -170,7 +170,7 @@ impl Scan {
                 self.skipped += 1;
                 continue;
             };
-            if !is_plain(&meta) || (path == root && !meta.is_dir()) {
+            if !is_plain_path(&path, &meta) || (path == root && !meta.is_dir()) {
                 self.skipped += 1;
                 continue;
             }

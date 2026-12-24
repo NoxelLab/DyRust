@@ -4,10 +4,12 @@ mod blob;
 mod cargo_home;
 mod display;
 mod fs_util;
+mod hot;
 mod layout;
 mod lease;
 mod lockfile;
 mod metadata;
+mod os_compress;
 mod pack;
 mod policy;
 mod pool;
@@ -78,8 +80,11 @@ enum CommandKind {
         #[arg(long, default_value_t = 0)]
         min_age_days: u64,
         /// Pack only cold buckets (incremental caches and doc outputs)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "in_place")]
         cold_only: bool,
+        /// Compress idle managed targets in place using OS transparent compression (zero-copy restore)
+        #[arg(long, conflicts_with = "cold_only")]
+        in_place: bool,
         /// Spawn a detached low-priority worker instead of waiting for packing to finish
         #[arg(long, requires = "apply")]
         background: bool,
