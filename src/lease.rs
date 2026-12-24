@@ -23,6 +23,7 @@ pub(crate) struct Lease {
     pub meta: Meta,
     pub start: Instant,
     prev_lock_state: Option<(Option<String>, Vec<u64>)>,
+    prev_toolchain_key: Option<Option<String>>,
 }
 
 pub(crate) struct LeaseRequest {
@@ -114,6 +115,7 @@ impl Lease {
         members.sort();
         meta.workspace_members = members;
         let mut prev_lock_state = None;
+        let mut prev_toolchain_key = Some(meta.toolchain_key.clone());
         if clean_action == auto::CleanAction::None
             && let RestoreFilter::Profiles {
                 profile: Some(ref profile),
@@ -131,9 +133,9 @@ impl Lease {
             meta.lock_packages = lock_packages.clone();
             let wanted_toolchain =
                 crate::metadata::toolchain_key_from_cmd(toolchain_arg.as_deref(), lean_test);
-            if meta.toolchain_key.is_some()
-                && meta.toolchain_key.as_deref() != wanted_toolchain.as_deref()
-            {
+            let toolchain_switched = meta.toolchain_key.is_some()
+                && meta.toolchain_key.as_deref() != wanted_toolchain.as_deref();
+            if toolchain_switched {
                 let meta_path = path.join("meta.json");
                 if let Ok(mut persisted) = read_json::<Meta>(&meta_path) {
                     persisted.toolchain_key = None;
@@ -153,6 +155,9 @@ impl Lease {
                 toolchain_key: wanted_toolchain.as_deref(),
             }) {
                 meta.seeded_bytes = meta.seeded_bytes.saturating_add(report.bytes);
+                if toolchain_switched {
+                    prev_toolchain_key = None;
+                }
             }
         }
         if !target.try_exists()? {
@@ -175,6 +180,7 @@ impl Lease {
             meta,
             start,
             prev_lock_state,
+            prev_toolchain_key,
         })
     }
 
@@ -184,12 +190,16 @@ impl Lease {
             mut meta,
             _lock,
             prev_lock_state,
+            prev_toolchain_key,
             ..
         } = self;
         let path = target.parent().context("missing slot")?.to_owned();
         if let Some((prev_hash, prev_pkgs)) = prev_lock_state {
             meta.lock_hash = prev_hash;
             meta.lock_packages = prev_pkgs;
+        }
+        if let Some(prev_tc) = prev_toolchain_key {
+            meta.toolchain_key = prev_tc;
         }
         meta.running = false;
         write_json(&path.join("meta.json"), &meta)?;

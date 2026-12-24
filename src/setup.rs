@@ -367,7 +367,9 @@ fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result
         let dir = match path {
             Some(p) => p,
             None => {
-                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                if let Some(xdg) =
+                    std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
+                {
                     PathBuf::from(xdg).join("systemd/user")
                 } else {
                     std::env::home_dir()
@@ -543,7 +545,9 @@ fn default_shell_path(target: &str) -> Result<PathBuf> {
             }
         }
         "fish" => {
-            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            if let Some(xdg) =
+                std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
+            {
                 Ok(PathBuf::from(xdg).join("fish/config.fish"))
             } else {
                 Ok(home.join(".config/fish/config.fish"))
@@ -561,7 +565,9 @@ fn default_shell_path(target: &str) -> Result<PathBuf> {
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
-                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                if let Some(xdg) =
+                    std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
+                {
                     Ok(PathBuf::from(xdg).join("nushell/config.nu"))
                 } else {
                     Ok(home.join(".config/nushell/config.nu"))

@@ -1175,15 +1175,19 @@ pub(crate) fn thaw_slot(
                     for (idx, name) in manifest.entries.keys().enumerate() {
                         let src = tmp.path().join(relative(name)?);
                         let dst = target.join(relative(name)?);
-                        if let Ok(meta) = dst.symlink_metadata() {
-                            ensure!(
-                                is_plain(&meta) && meta.is_file(),
-                                "unsafe file in managed target: {}",
-                                dst.display()
-                            );
-                            let saved = backup.path().join(format!("orig-{idx}"));
-                            publish_directory(&dst, &saved)?;
-                            backed_up.push((saved, dst.clone()));
+                        match dst.symlink_metadata() {
+                            Ok(meta) => {
+                                ensure!(
+                                    is_plain(&meta) && meta.is_file(),
+                                    "unsafe file in managed target: {}",
+                                    dst.display()
+                                );
+                                let saved = backup.path().join(format!("orig-{idx}"));
+                                publish_directory(&dst, &saved)?;
+                                backed_up.push((saved, dst.clone()));
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(err.into()),
                         }
                         publish_directory(&src, &dst)
                             .with_context(|| format!("publish restored file {}", dst.display()))?;
@@ -1192,10 +1196,12 @@ pub(crate) fn thaw_slot(
                     Ok(())
                 })();
                 if let Err(err) = root_res {
-                    for (dst, src) in replaced.into_iter().rev() {
-                        let _ = publish_directory(&dst, &src);
-                    }
                     let mut restore_failed = false;
+                    for (dst, src) in replaced.into_iter().rev() {
+                        if publish_directory(&dst, &src).is_err() {
+                            restore_failed = true;
+                        }
+                    }
                     for (saved, dst) in backed_up.into_iter().rev() {
                         if publish_directory(&saved, &dst).is_err() {
                             restore_failed = true;

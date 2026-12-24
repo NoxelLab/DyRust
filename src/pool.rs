@@ -147,7 +147,7 @@ impl PoolIndex {
         for (bucket, manifest) in &archive.buckets {
             if bucket == pack::ROOT_BUCKET
                 || bucket == "doc"
-                || bucket.ends_with("/doc")
+                || bucket.contains('/')
                 || pack::is_incremental_bucket(bucket)
             {
                 continue;

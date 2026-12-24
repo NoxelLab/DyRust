@@ -81,14 +81,19 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
         } else {
             layout::v2_packable_units(root)
         };
-        let has_packable = is_doc
-            || !bucket_subdirs(bucket, root).is_empty()
-            || is_plain_dir(&root.join("incremental"));
+        let subdirs_non_empty = is_doc || !bucket_subdirs(bucket, root).is_empty();
+        let has_packable = subdirs_non_empty || is_plain_dir(&root.join("incremental"));
         pack::walk(root, |path, meta| {
             if !meta.is_file() {
                 return Ok(());
             }
-            if let Ok(mtime) = meta.modified()
+            let is_lock_file = path.parent() == Some(root.as_path())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| layout::CARGO_LOCK_FILES.contains(&n));
+            if !is_lock_file
+                && let Ok(mtime) = meta.modified()
                 && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
             {
                 latest = latest.max(dur.as_secs());
@@ -103,7 +108,12 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
                 .and_then(|rel| rel.components().next())
                 .and_then(|c| c.as_os_str().to_str());
             let adopt = has_packable
-                && (is_doc || top.is_some_and(|t| layout::ADOPTABLE_SUBDIRS.contains(&t)));
+                && (is_doc
+                    || if subdirs_non_empty {
+                        top.is_some_and(|t| layout::ADOPTABLE_SUBDIRS.contains(&t))
+                    } else {
+                        top == Some("incremental")
+                    });
             if adopt && seen_adopt.insert(id) {
                 adoptable = adoptable.saturating_add(meta.len());
             }

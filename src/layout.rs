@@ -97,8 +97,10 @@ pub(crate) fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
         Err(_) => {}
     }
     let fp_dir = unit_dir.join("fingerprint");
-    if !is_plain_dir(&fp_dir) {
-        return false;
+    match fp_dir.symlink_metadata() {
+        Ok(m) if is_plain(&m) && m.is_dir() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        _ => return true,
     }
     let Ok(entries) = fs::read_dir(&fp_dir) else {
         return true;

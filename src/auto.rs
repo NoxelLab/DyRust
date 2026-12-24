@@ -223,11 +223,9 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             break;
         }
         let s = arg.to_string_lossy();
-        if s == "--release" || short_release_flag(&s, is_nextest) {
+        if s == "--release" {
             profile = Some("release".to_owned());
             clean_scoped = true;
-        } else if is_nextest && matches!(s.as_ref(), "-P" | "-E") {
-            let _ = args.next();
         } else if is_nextest && let Some(val) = s.strip_prefix("--cargo-profile=") {
             profile = Some(normalize_profile(val));
         } else if is_nextest && s == "--cargo-profile" {
@@ -263,16 +261,43 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         } else if s == "--doc" && is_clean {
             include_doc = true;
             clean_scoped = true;
-        } else if s == "-p"
-            || s == "--package"
-            || s.starts_with("--package=")
-            || (s.starts_with("-p") && s.len() > 2)
-        {
-            if s == "-p" || s == "--package" {
+        } else if s == "--package" || s.starts_with("--package=") {
+            if s == "--package" {
                 let _ = args.next();
             }
             clean_scoped = true;
             has_package = true;
+        } else if let Some(cluster) = s.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+            let mut chars = cluster.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    'r' => {
+                        profile = Some("release".to_owned());
+                        clean_scoped = true;
+                    }
+                    'p' => {
+                        clean_scoped = true;
+                        has_package = true;
+                        if chars.as_str().is_empty() {
+                            let _ = args.next();
+                        }
+                        break;
+                    }
+                    'P' | 'E' if is_nextest => {
+                        if chars.as_str().is_empty() {
+                            let _ = args.next();
+                        }
+                        break;
+                    }
+                    'F' | 'j' | 'C' | 'Z' => {
+                        if chars.as_str().is_empty() {
+                            let _ = args.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -937,6 +962,18 @@ mod tests {
                 .get_envs()
                 .any(|(k, v)| k == "CARGO_PROFILE_TEST_DEBUG" && v.is_some())
         );
+
+        for args in [
+            vec!["clean", "-qp", "demo"],
+            vec!["clean", "-vp", "demo"],
+            vec!["clean", "-qpdemo"],
+            vec!["clean", "-rp", "demo"],
+            vec!["clean", "-qrp", "demo"],
+            vec!["clean", "-rpdemo"],
+        ] {
+            let (_, action) = requested_restore(Command::new("cargo").args(args));
+            assert_eq!(action, CleanAction::None);
+        }
     }
 
     #[test]

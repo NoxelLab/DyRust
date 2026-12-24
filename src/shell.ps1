@@ -39,11 +39,17 @@ function global:Invoke-DyRustCargo {
         ''
     }
     if ($__dy_source -match '(?:^|\s)--(?:\s|$|[;|&})])') {
+        $__dy_callStack = Get-PSCallStack
+        $__dy_callerMod = if ($__dy_callStack.Count -ge 2) { $__dy_callStack[1].InvocationInfo.MyCommand.Module } else { $null }
+        $__dy_crossMod = $null -ne $__dy_callerMod -and $__dy_callerMod -ne $ExecutionContext.SessionState.Module
         $__dy_resolve = {
             param($vp)
             $bare = if ($vp.UserPath.Contains(':')) { $vp.UserPath.Split(':', 2)[1] } else { $vp.UserPath }
             if ($vp.IsGlobal) {
                 return Get-Variable -Name $bare -Scope Global -ErrorAction SilentlyContinue
+            }
+            if ($__dy_crossMod -and ($vp.IsScript -or $vp.IsLocal -or $vp.IsPrivate)) {
+                return $null
             }
             if ($vp.IsScript) {
                 return Get-Variable -Name $bare -Scope Script -ErrorAction SilentlyContinue

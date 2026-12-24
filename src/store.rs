@@ -286,8 +286,10 @@ pub(crate) fn has_slot_readonly(project: &Path, target_dir: &str, slot: &str) ->
 
 fn refresh_slot_bytes(slot_path: &Path) {
     let meta_path = slot_path.join("meta.json");
-    if let Ok(mut updated) = read_json::<Meta>(&meta_path) {
-        updated.bytes = pack::size(&slot_path.join("target")).unwrap_or(0);
+    if let Ok(mut updated) = read_json::<Meta>(&meta_path)
+        && let Ok(bytes) = pack::size(&slot_path.join("target"))
+    {
+        updated.bytes = bytes;
         let _ = write_json(&meta_path, &updated);
     }
 }
@@ -489,10 +491,14 @@ impl Store {
             meta.toolchain_key.as_deref(),
             &self.objects,
         )?;
-        if changed {
-            let mut refs = BTreeMap::new();
-            let mut plans = Vec::new();
+        let before_crates = pool.crate_count();
+        let mut refs = BTreeMap::new();
+        let mut plans = Vec::new();
+        if max_bytes > 0 {
             let _ = pool.evict_to_budget(max_bytes, &self.objects, &mut refs, &mut plans)?;
+        }
+        let evicted = pool.crate_count() < before_crates;
+        if changed || evicted {
             pool.save(&self.root)?;
         }
         Ok(changed)
@@ -841,7 +847,11 @@ impl Store {
         let mut usage = stored.saturating_add(quarantined);
         let mut total_logical = 0u64;
         let mut refs = BTreeMap::<String, usize>::new();
-        let mut pool = PoolIndex::load(&self.root)?;
+        let mut pool = if opts.prune || opts.apply {
+            PoolIndex::load(&self.root)?
+        } else {
+            PoolIndex::load(&self.root).unwrap_or_default()
+        };
         for item in pool.profiles.values().flat_map(BTreeMap::values) {
             for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
                 *refs.entry(e.hash.clone()).or_default() += 1;

@@ -262,19 +262,6 @@ fn extract_safe_live_crates(
                     let out_dir = unit_path.join("out");
                     let run_dir = unit_path.join("run");
                     let art_dir = unit_path.join("artifact");
-                    if !is_plain_dir(&fp_dir)
-                        && !is_plain_dir(&out_dir)
-                        && !is_plain_dir(&run_dir)
-                        && !is_plain_dir(&art_dir)
-                    {
-                        continue;
-                    }
-                    saw_v2 = true;
-                    if members.contains(name.as_str()) || members.contains(&name.replace('-', "_"))
-                    {
-                        blocked_hashes.insert(hash);
-                        continue;
-                    }
                     let run_blocked = match run_dir.symlink_metadata() {
                         Ok(_) => true,
                         Err(err) if err.kind() != std::io::ErrorKind::NotFound => true,
@@ -286,8 +273,18 @@ fn extract_safe_live_crates(
                         Err(_) => false,
                     };
                     if run_blocked || art_blocked {
+                        saw_v2 = true;
                         blocked_hashes.insert(hash);
                         insert_pkg_names(&mut blocked_pkgs, &name);
+                        continue;
+                    }
+                    if !is_plain_dir(&fp_dir) && !is_plain_dir(&out_dir) {
+                        continue;
+                    }
+                    saw_v2 = true;
+                    if members.contains(name.as_str()) || members.contains(&name.replace('-', "_"))
+                    {
+                        blocked_hashes.insert(hash);
                         continue;
                     }
                     let mut has_build_script = false;
@@ -508,6 +505,19 @@ fn project_live_files(staging: &Path, files: &[SeedFile]) -> Result<(usize, u64)
     Ok((count, total))
 }
 
+fn entry_size(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if meta.is_file() {
+        meta.len()
+    } else if meta.is_dir() {
+        pack::size(path).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
     let mut moved = Vec::new();
     let mut moved_bytes = 0u64;
@@ -524,7 +534,7 @@ fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
                     let src = entry.path();
                     let dst = dst_dir.join(entry.file_name());
                     if !dst.try_exists()? {
-                        let bytes = pack::size(&src).unwrap_or(0);
+                        let bytes = entry_size(&src);
                         pack::publish_directory(&src, &dst)?;
                         moved.push((src, dst));
                         moved_bytes = moved_bytes.saturating_add(bytes);
@@ -550,7 +560,7 @@ fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
                     let src = unit_entry.path();
                     let dst = pkg_dst.join(unit_entry.file_name());
                     if !dst.try_exists()? {
-                        let bytes = pack::size(&src).unwrap_or(0);
+                        let bytes = entry_size(&src);
                         pack::publish_directory(&src, &dst)?;
                         moved.push((src, dst));
                         moved_bytes = moved_bytes.saturating_add(bytes);
@@ -617,6 +627,19 @@ fn compare_candidates(a: &CandidateSlot, b: &CandidateSlot) -> std::cmp::Orderin
         ))
 }
 
+fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta) -> bool {
+    let Ok(current) = crate::fs_util::read_json::<crate::store::Meta>(&sibling.join("meta.json"))
+    else {
+        return false;
+    };
+    !current.running
+        && current.builds == expected.builds
+        && current.last_used == expected.last_used
+        && current.lock_hash == expected.lock_hash
+        && current.toolchain_key == expected.toolchain_key
+        && current.workspace_members == expected.workspace_members
+}
+
 fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: Vec<CandidateSlot>) -> u64 {
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in live_candidates {
@@ -629,6 +652,9 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: Vec<CandidateSlo
         let Ok(Some(_sib_lock)) = try_open_lock_exclusive(&sibling.join("lease.lock")) else {
             continue;
         };
+        if !sibling_meta_matches(&sibling, &meta) {
+            continue;
+        }
         let src_lock_map = if exact_match {
             None
         } else {
@@ -755,6 +781,9 @@ fn seed_from_packed_siblings(ctx: &mut SeedCtx<'_>, packed_candidates: Vec<Candi
         let Ok(Some(_sib_lock)) = try_open_lock_exclusive(&sibling.join("lease.lock")) else {
             continue;
         };
+        if !sibling_meta_matches(&sibling, &meta) {
+            continue;
+        }
         let src_lock_map = if exact_match {
             None
         } else {
@@ -821,7 +850,14 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing slot dir"))?;
     let dest_profile = req.dest_target.join(req.profile);
-    let dest_exists = dest_profile.try_exists()?;
+    let dest_exists = match dest_profile.symlink_metadata() {
+        Ok(_) => {
+            ensure_dir(&dest_profile)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     let (existing_dirs, existing_hashes) = if dest_exists {
         existing_fingerprint_dirs(&dest_profile)
     } else {
@@ -1146,6 +1182,7 @@ mod tests {
                 );
                 meta.lock_hash = crate::fs_util::sha256_file(&proj.join("Cargo.lock"), 1 << 20)?;
                 meta.toolchain_key = Some("tc-1".into());
+                crate::fs_util::write_json(&slot_dir.join("meta.json"), &meta)?;
                 Ok((false, 1, false, 0, slot_dir, meta))
             };
 
@@ -1445,6 +1482,16 @@ mod tests {
                 .is_file()
         );
         assert!(!dest.join("build/b/1111111111111111/fingerprint").exists());
+
+        let deps_staging = root.path().join("deps-staging");
+        fs::create_dir_all(deps_staging.join("deps"))?;
+        fs::write(
+            deps_staging.join("deps/libnew-3333333333333333.rlib"),
+            b"0123456789",
+        )?;
+        let moved_deps = publish_delta_files(&deps_staging, &dest)?;
+        assert_eq!(moved_deps, 10);
+        assert!(dest.join("deps/libnew-3333333333333333.rlib").is_file());
         Ok(())
     }
 }
