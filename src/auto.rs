@@ -149,14 +149,16 @@ fn short_release_flag(arg: &str, is_nextest: bool) -> bool {
     false
 }
 
-fn short_dry_run_flag(arg: &str) -> bool {
+fn short_cluster_bypass(arg: &str, is_clean: bool, is_nextest: bool) -> bool {
     let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
         return false;
     };
     for ch in cluster.chars() {
         match ch {
-            'n' => return true,
-            'p' | 'F' | 'j' | 'C' | 'Z' => return false,
+            'h' | 'V' | 'C' | 'Z' => return true,
+            'n' if is_clean => return true,
+            'P' | 'E' if is_nextest => return false,
+            'p' | 'F' | 'j' => return false,
             _ => {}
         }
     }
@@ -261,7 +263,7 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         } else if s == "--doc" && is_clean {
             include_doc = true;
             clean_scoped = true;
-        } else if s == "--package" || s.starts_with("--package=") {
+        } else if s == "--package" || s.starts_with("--package=") || s == "--workspace" {
             if s == "--package" {
                 let _ = args.next();
             }
@@ -304,6 +306,9 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
     if is_clean {
         if !clean_scoped {
             return (RestoreFilter::All, CleanAction::Full);
+        }
+        if include_doc {
+            profile = None;
         }
         if has_package && profile.is_none() && !include_doc && target_triples.is_empty() {
             return (RestoreFilter::All, CleanAction::None);
@@ -413,7 +418,7 @@ fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
             break;
         }
         let s = arg.to_string_lossy();
-        if should_bypass_arg(&s) || (op == "clean" && short_dry_run_flag(&s)) {
+        if should_bypass_arg(&s) || short_cluster_bypass(&s, op == "clean", op == "nextest") {
             return true;
         }
         if matches!(s.as_ref(), "--manifest-path" | "--color")
@@ -970,10 +975,30 @@ mod tests {
             vec!["clean", "-rp", "demo"],
             vec!["clean", "-qrp", "demo"],
             vec!["clean", "-rpdemo"],
+            vec!["clean", "--workspace"],
         ] {
             let (_, action) = requested_restore(Command::new("cargo").args(args));
             assert_eq!(action, CleanAction::None);
         }
+
+        for args in [
+            vec!["-qh"],
+            vec!["-rh"],
+            vec!["-qV"],
+            vec!["-qZhelp"],
+            vec!["-qCopt=1"],
+        ] {
+            assert!(should_bypass_invocation("clean", &os(&args)), "{args:?}");
+        }
+        assert!(!should_bypass_invocation("clean", &os(&["-ph"])));
+        assert!(!should_bypass_invocation("build", &os(&["-p", "h"])));
+
+        let (f, action) =
+            requested_restore(Command::new("cargo").args(["clean", "--doc", "--release"]));
+        assert_eq!(action, CleanAction::DropMatching);
+        assert!(f.matches("doc"));
+        assert!(!f.matches("release"));
+        assert!(!f.matches("release@incremental"));
     }
 
     #[test]

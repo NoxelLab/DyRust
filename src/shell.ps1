@@ -40,15 +40,28 @@ function global:Invoke-DyRustCargo {
     }
     if ($__dy_source -match '(?:^|\s)--(?:\s|$|[;|&})])') {
         $__dy_callStack = Get-PSCallStack
-        $__dy_callerMod = if ($__dy_callStack.Count -ge 2) { $__dy_callStack[1].InvocationInfo.MyCommand.Module } else { $null }
-        $__dy_crossMod = $null -ne $__dy_callerMod -and $__dy_callerMod -ne $ExecutionContext.SessionState.Module
+        $__dy_crossMod = $false
+        $__dy_defMod = $ExecutionContext.SessionState.Module
+        for ($__dy_fi = 1; $__dy_fi -lt $__dy_callStack.Count; $__dy_fi++) {
+            $__dy_frame = $__dy_callStack[$__dy_fi]
+            $__dy_invProp = if ($null -ne $__dy_frame) { $__dy_frame.PSObject.Properties['InvocationInfo'] } else { $null }
+            $__dy_inv = if ($null -ne $__dy_invProp) { $__dy_invProp.Value } else { $null }
+            $__dy_cmdProp = if ($null -ne $__dy_inv) { $__dy_inv.PSObject.Properties['MyCommand'] } else { $null }
+            $__dy_cmd = if ($null -ne $__dy_cmdProp) { $__dy_cmdProp.Value } else { $null }
+            $__dy_modProp = if ($null -ne $__dy_cmd) { $__dy_cmd.PSObject.Properties['Module'] } else { $null }
+            $__dy_mod = if ($null -ne $__dy_modProp) { $__dy_modProp.Value } else { $null }
+            if ($null -ne $__dy_mod -and $__dy_mod -ne $__dy_defMod) {
+                $__dy_crossMod = $true
+                break
+            }
+        }
         $__dy_resolve = {
             param($vp)
             $bare = if ($vp.UserPath.Contains(':')) { $vp.UserPath.Split(':', 2)[1] } else { $vp.UserPath }
             if ($vp.IsGlobal) {
                 return Get-Variable -Name $bare -Scope Global -ErrorAction SilentlyContinue
             }
-            if ($__dy_crossMod -and ($vp.IsScript -or $vp.IsLocal -or $vp.IsPrivate)) {
+            if ($__dy_crossMod) {
                 return $null
             }
             if ($vp.IsScript) {
