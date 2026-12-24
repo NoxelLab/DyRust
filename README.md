@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Cut idle Cargo `target/` disk usage by 62–90%.
+Cut the disk usage that builds up during Rust development by 62–90%.
 
 DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 

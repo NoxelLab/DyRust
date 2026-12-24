@@ -9,9 +9,11 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 import bench_storage_auto as bench
 import bench_storage_loop as loop
+import report_storage
 
 
 OUTPUT = """running 2 tests
@@ -211,6 +213,36 @@ class StorageAutoTests(unittest.TestCase):
         self.assertTrue(all(len(p["sha256"]) == 64 for p in pins))
         with self.assertRaisesRegex(ValueError, "unknown pinned archive"):
             bench.resolve_pins(["missing-crate-0.0.0"])
+
+    def test_report_chart_shows_relative_remaining_and_saved_bars(self):
+        rows = [
+            {
+                "name": "httpdate-1.0.4",
+                "system": "WSL2",
+                "consumer": False,
+                "dyrust-cargo": {"end_bytes": 6813 * 1024 * 102, "packed_bytes": 658 * 1024 * 102},
+            },
+            {
+                "name": "same-size",
+                "system": "Windows",
+                "consumer": True,
+                "dyrust-cargo": {"end_bytes": 1024 * 1024, "packed_bytes": 1024 * 1024},
+            },
+            {
+                "name": "zero-active",
+                "system": "Linux",
+                "consumer": False,
+                "dyrust-cargo": {"end_bytes": 0, "packed_bytes": 0},
+            },
+        ]
+        svg = report_storage.chart(rows)
+        root = ET.fromstring(svg)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("100%", svg)
+        self.assertIn("9.7%", svg)
+        self.assertIn("-90.3%", svg)
+        self.assertIn("0.0%", svg)
+        self.assertIn("text-anchor=\"end\"", svg)
 
 
 if __name__ == "__main__":

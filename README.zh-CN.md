@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README.ja.md) | 简体中文 | [한국어](README.ko.md)
 
-将闲置 Cargo `target/` 的磁盘占用减少 62–90%。
+将 Rust 开发过程中容易膨胀的磁盘占用减少 62–90%。
 
 DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压缩保存，并在下次构建时仅自动恢复所需的 profile。最终可执行文件和库仍输出到 Cargo 默认的 `target/`，仅通过 `CARGO_BUILD_BUILD_DIR` 重定向中间产物目录。
 

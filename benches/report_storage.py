@@ -35,30 +35,73 @@ def combine(files):
 
 
 def chart(rows):
-    height = 99 + 36 * len(rows)
+    height = 148 + 44 * len(rows)
+    bar_x = 265
+    bar_w = 300.0
+    grid_y1 = 108
+    grid_y2 = 108 + 44 * len(rows) - 6
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" role="img">',
-        '<title>Idle storage reduction after packing managed Cargo intermediates</title>',
-        f'<rect width="760" height="{height}" rx="12" fill="#101c2b"/>',
-        '<g font-family="system-ui,sans-serif" fill="#eef5ff" font-size="13">',
-        '<text x="18" y="28" font-size="17" font-weight="600">Idle storage reduction after compression</text>',
-        '<text x="18" y="52" fill="#b6c8df">Project · OS</text>',
-        '<text x="726" y="52" text-anchor="end" fill="#b6c8df">Active → packed (MiB)</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 {height}" role="img">',
+        '<title>Disk usage: Before vs. After DyRust (Active = 100%)</title>',
+        f'<rect width="820" height="{height}" rx="12" fill="#0f1b29" stroke="#22354a" stroke-width="1"/>',
+        '<g font-family="system-ui,sans-serif" fill="#eef5ff">',
+        '<text x="20" y="32" font-size="17" font-weight="600" fill="#f1f6ff">Disk usage: Before vs. After DyRust (Active = 100%)</text>',
+        '<text x="20" y="52" font-size="12" fill="#9fb4ce">Relative logical size per case (shorter teal bar = less disk used after packing idle slots)</text>',
+        '<rect x="20" y="65" width="12" height="8" rx="2" fill="#58718e"/>',
+        '<text x="38" y="74" font-size="11.5" fill="#d4e2f2">Before (100% active)</text>',
+        '<rect x="172" y="64" width="12" height="10" rx="2.5" fill="#58d6bf"/>',
+        '<text x="190" y="74" font-size="11.5" fill="#d4e2f2">After (% remaining)</text>',
+        '<rect x="322" y="64" width="12" height="10" rx="2.5" fill="#132638" stroke="#3c5e7a" stroke-dasharray="3 2"/>',
+        '<text x="340" y="74" font-size="11.5" fill="#d4e2f2">Saved space</text>',
+        '<text x="20" y="102" font-size="11.5" fill="#9fb4ce">Project · OS</text>',
+        '<text x="623" y="102" text-anchor="middle" font-size="11.5" fill="#9fb4ce">Saved</text>',
+        '<text x="800" y="102" text-anchor="end" font-size="11.5" fill="#9fb4ce">Before → After (MiB)</text>',
     ]
+    for pct in (0, 25, 50, 75, 100):
+        tx = bar_x + int(pct * 3)
+        stroke = "#2d4663" if pct == 100 else "#1d3046"
+        parts.extend([
+            f'<text x="{tx}" y="102" text-anchor="middle" font-size="11.5" fill="#9fb4ce">{pct}%</text>',
+            f'<line x1="{tx}" y1="{grid_y1}" x2="{tx}" y2="{grid_y2}" stroke="{stroke}" stroke-width="1"/>',
+        ])
     for i, row in enumerate(rows):
         arm = row["dyrust-cargo"]
         active, packed = arm["end_bytes"], arm["packed_bytes"]
-        percent = 100 * (1 - packed / active)
-        y = 79 + 36 * i
+        rem_pct = max(0.0, min(100.0, 100.0 * packed / active)) if active > 0 else 0.0
+        saved_pct = 100.0 - rem_pct
+        rem_w = rem_pct * 3.0
+        row_y = 114 + 44 * i
+        if i > 0:
+            parts.append(
+                f'<line x1="20" y1="{row_y - 7}" x2="800" y2="{row_y - 7}" stroke="#18283b" stroke-width="1"/>'
+            )
         name = escape(row["name"]) + (" *" if row["consumer"] else "")
         parts.extend([
-            f'<text x="18" y="{y}">{name} · {escape(row["system"])}</text>',
-            f'<rect x="275" y="{y-10}" width="228" height="11" rx="4" fill="#30425a"/>',
-            f'<rect x="275" y="{y-10}" width="{max(0, percent)*2.28:.2f}" height="11" rx="4" fill="#58d6bf"/>',
-            f'<text x="558" y="{y}" text-anchor="end">{percent:.1f}%</text>',
-            f'<text x="726" y="{y}" text-anchor="end">{active/2**20:,.1f} → {packed/2**20:,.1f}</text>',
+            f'<text x="20" y="{row_y + 16}" font-size="12.5" fill="#eef5ff">{name} · {escape(row["system"])}</text>',
+            f'<rect x="{bar_x}" y="{row_y + 1}" width="{bar_w:.0f}" height="7" rx="3" fill="#58718e"/>',
+            f'<rect x="{bar_x}" y="{row_y + 12}" width="{bar_w:.0f}" height="13" rx="3.5" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>',
         ])
-    parts.append(f'<text x="18" y="{height-14}" fill="#b6c8df">* Consumer test. Logical file sizes, including final outputs. No live disk savings implied.</text></g></svg>')
+        if rem_w > 0:
+            parts.append(
+                f'<rect x="{bar_x}" y="{row_y + 12}" width="{rem_w:.2f}" height="13" rx="3.5" fill="#58d6bf"/>'
+            )
+        if rem_pct <= 80.0:
+            parts.append(
+                f'<text x="{bar_x + rem_w + 7:.1f}" y="{row_y + 22.5:.1f}" font-size="11" font-weight="600" fill="#7fe5d3">{rem_pct:.1f}%</text>'
+            )
+        else:
+            parts.append(
+                f'<text x="{bar_x + rem_w - 6:.1f}" y="{row_y + 22.5:.1f}" text-anchor="end" font-size="11" font-weight="600" fill="#0f1b29">{rem_pct:.1f}%</text>'
+            )
+        saved_label = "0.0%" if saved_pct <= 0 else f"-{saved_pct:.1f}%"
+        parts.extend([
+            f'<rect x="590" y="{row_y + 4}" width="66" height="20" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>',
+            f'<text x="623" y="{row_y + 18}" text-anchor="middle" font-size="12" font-weight="600" fill="#6ee7d2">{saved_label}</text>',
+            f'<text x="800" y="{row_y + 17}" text-anchor="end" font-size="12" fill="#d4e2f2">{active/2**20:,.1f} → {packed/2**20:,.1f}</text>',
+        ])
+    parts.append(
+        f'<text x="20" y="{height - 14}" font-size="11.5" fill="#9fb4ce">* Minimal consumer test. Logical sizes across 2–3 copies (including final outputs), normalized to active = 100%.</text></g></svg>'
+    )
     return "\n".join(parts) + "\n"
 
 
