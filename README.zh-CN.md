@@ -8,6 +8,9 @@
 
 DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压缩保存，并在下次构建时仅自动恢复所需的 profile。最终可执行文件和库仍输出到 Cargo 默认的 `target/`，仅通过 `CARGO_BUILD_BUILD_DIR` 重定向中间产物目录。
 
+- **不删除即可大幅瘦身，非 CoW 文件系统同样有效**：对休眠的中间构建产物进行内容去重与 zstd 压缩，下次构建时仅自动恢复所需 profile；既避免全量重编，又能在不支持 CoW / Reflink 的常规 Windows（NTFS）和 Linux（ext4）上稳定减少 62–90% 磁盘占用。
+- **无侵入且原生支持三大平台**：无需强制启用 `RUSTC_WRAPPER`、修改 Cargo 或替换构建系统，直接配合原生 `cargo`（1.91+）运行并保留 `target/` 中的最终产物，完整支持 Windows / Linux / macOS。
+
 ## 基准测试
 
 ![闲置存储占用缩减图表](docs/assets/storage-auto.svg)
@@ -105,14 +108,14 @@ dyrust policy
 
 `pack`、`prune` 与 `scan --pack` 默认仅预览变更，传入 `--apply` 才会实际执行。`prune --apply` 可能删除已归档文件，之后需要重新编译。
 
-## 与其他方案对比
+## 与其他工具对比与并用
 
-| 方案 | 优势 | 与 DyRust 的区别 |
-| --- | --- | --- |
-| 共享 `CARGO_TARGET_DIR` | 无压缩/恢复开销 | 多工作区并发会锁竞争且体积不断膨胀；DyRust 隔离槽位并去重休眠产物。 |
-| `sccache` | 本地/分布式编译缓存 | 不压缩或回收闲置 `target/`；可与 DyRust 并用。 |
-| `cargo-sweep` / `kondo` | 删除旧 `target/` | 清理后需要全量重编；DyRust 压缩保存休眠中间产物并自动恢复。 |
-| Btrfs / ZFS CoW | 文件系统透明去重与压缩 | 依赖特定文件系统；DyRust 可直接运行在常见 NTFS / ext4 / APFS 上。 |
+| 工具 / 方案 | 优势 | 与 DyRust 的区别 | 能否并用 |
+| --- | --- | --- | --- |
+| `sccache` / `kache`（编译缓存） | 通过 `RUSTC_WRAPPER` 跨工作区复用编译结果、加快重编 | 侧重编译期缓存，不对休眠 `target/` 做按 profile 压缩与恢复（`kache` 的零拷贝省空间也依赖 CoW Reflink）。 | **可（互补）** — 用 `sccache` / `kache` 加速编译，用 DyRust 压缩保管休眠产物。 |
+| `mr-boxington` (`mbx`) / 共享 `CARGO_TARGET_DIR` / 外部 `build-dir` 槽位池 | 活跃构建或 worktree 间快速复用与磁盘预算控制 | 以活跃期共享复用为主，不做休眠期 zstd + CAS 归档；共享 `CARGO_TARGET_DIR` 在并发构建时会发生锁竞争。 | **不建议同时启用** — 会与 `cargo` 封装层或 `CARGO_BUILD_BUILD_DIR` 重定向冲突。 |
+| `cargo-sweep` / `kondo` / `cargo-clean-all`（清理 / GC 工具） | 快速删除陈旧 `target/` 释放空间 | 删除后需要全量重编；DyRust 会压缩保存休眠中间产物并按需自动恢复。 | **可（需注意）** — 可用于清理未托管项目；清理 `~/.dyrust` 托管目录请使用 `dyrust prune`。 |
+| `worktrunk`（CoW 预热）/ Btrfs、ZFS、APFS CoW | 在支持 CoW 的文件系统上实现零拷贝 worktree 复制或透明压缩 | 依赖特定 CoW 文件系统；DyRust 可运行在常规 NTFS / ext4 / APFS 上，并在支持的文件系统中自动利用 Reflink。 | **可** — 可与 worktree 管理工具配合使用（无需再整目录复制 `target/`）。 |
 
 ## 模式
 

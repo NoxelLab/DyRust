@@ -8,6 +8,9 @@ Rust 개발 중에 쉽게 불어나는 디스크 용량을 62–90% 줄입니다
 
 여러 작업 공간의 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고, 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 최종 바이너리와 라이브러리는 기존 `target/`에 그대로 두고, `CARGO_BUILD_BUILD_DIR`로 중간 산출물만 관리 디렉터리로 분리합니다.
 
+- **삭제하지 않고 줄였다가 자동 복원(비 CoW 환경에서도 유효)**: 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 전체 재빌드를 피하면서도 CoW / Reflink가 없는 일반 Windows(NTFS)나 Linux(ext4)에서도 62–90%를 절감할 수 있습니다.
+- **비침습적이며 3개 OS 완벽 지원**: `RUSTC_WRAPPER`나 Cargo 포크, 별도 빌드 시스템 교체를 강제하지 않고 기본 `cargo`(1.91+)와 `target/`의 최종 바이너리를 그대로 유지한 채 Windows / Linux / macOS에서 동작합니다.
+
 ## 벤치마크
 
 ![유휴 스토리지 절감 그래프](docs/assets/storage-auto.svg)
@@ -105,14 +108,14 @@ dyrust policy
 
 `pack`, `prune`, `scan --pack`은 `--apply`를 지정해야 실제 반영됩니다. `prune --apply`는 압축 보관 파일까지 삭제할 수 있으며 이후 재빌드가 필요할 수 있습니다.
 
-## 다른 방식과 비교
+## 다른 도구와 비교 및 병용
 
-| 방식 | 장점 | DyRust와의 차이 |
-| --- | --- | --- |
-| 공유 `CARGO_TARGET_DIR` | 압축·복원 오버헤드 없음 | 여러 작업 공간에서 잠금 경합이 생기고 용량이 계속 커집니다. DyRust는 슬롯을 분리하면서 유휴 산출물을 중복 제거합니다. |
-| `sccache` | 로컬/분산 컴파일 캐시 | 유휴 `target/`을 압축·회수하지 않습니다. DyRust와 함께 사용할 수 있습니다. |
-| `cargo-sweep` / `kondo` | 오래된 `target/` 삭제 | 삭제 후 전체 재빌드가 필요합니다. DyRust는 유휴 중간 산출물을 압축 보관하고 자동 복원합니다. |
-| Btrfs / ZFS CoW | 파일시스템 투명 중복 제거·압축 | 특정 파일시스템이 필요합니다. DyRust는 일반 NTFS / ext4 / APFS에서 동작합니다. |
+| 도구 / 방식 | 장점 | DyRust와의 차이 | 병용 여부 |
+| --- | --- | --- | --- |
+| `sccache` / `kache` (컴파일 캐시) | `RUSTC_WRAPPER`로 작업 공간 간 재컴파일 단축 | 유휴 `target/`의 프로파일별 압축 보관·복원은 다루지 않습니다(`kache`는 제로 카피 공간 절감에 CoW Reflink가 필요). | **가능(상호 보완)** — 빌드 가속은 `sccache` / `kache`, 유휴 슬롯 압축 보관은 DyRust로 역할을 나눌 수 있습니다. |
+| `mr-boxington` (`mbx`) / 공유 `CARGO_TARGET_DIR` / 외부 `build-dir` 풀 | 활성 빌드·worktree 간 빠른 재사용 및 디스크 예산 제어 | 활성 시점의 공유·재사용이 중심이며 유휴 zstd + CAS 압축 보관은 수행하지 않습니다. 공유 `CARGO_TARGET_DIR`는 동시 빌드 시 잠금 경합이 발생합니다. | **동시 사용 비권장** — `cargo` 래퍼나 `CARGO_BUILD_BUILD_DIR` 제어가 충돌합니다. |
+| `cargo-sweep` / `kondo` / `cargo-clean-all` (정리 / GC 도구) | 오래된 `target/`를 즉시 삭제해 공간 확보 | 삭제 후 전체 재빌드가 필요합니다. DyRust는 유휴 중간 산출물을 압축 보관하고 자동 복원합니다. | **가능(주의 필요)** — 비관리 프로젝트 정리에 병용할 수 있습니다. `~/.dyrust` 관리 영역 정리는 `dyrust prune`을 사용하세요. |
+| `worktrunk` (CoW 시딩) / Btrfs·ZFS·APFS CoW | 지원 파일시스템에서 제로 카피 worktree 복제 및 투명 압축 | CoW 지원 파일시스템이 필요합니다. DyRust는 일반 NTFS / ext4 / APFS에서 동작하며 지원 FS에서는 Reflink도 자동 활용합니다. | **가능** — worktree 관리 도구와 함께 사용할 수 있습니다(`target/` 전체 복제는 불필요). |
 
 ## 모드
 

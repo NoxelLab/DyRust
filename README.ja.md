@@ -8,6 +8,9 @@ Rust での開発時に増えがちなディスク使用量を 62〜90% 削減�
 
 複数ワークスペースに残る中間生成物を重複排除と zstd 圧縮でまとめて保管し、次のビルド前に必要なプロファイルだけを自動で復元します。最終バイナリは通常の `target/` に残し、`CARGO_BUILD_BUILD_DIR` を使って中間生成物だけを管理領域へ分離します。
 
+- **消さずに縮めて自動で戻す（非 CoW 環境でも有効）**: 休眠中の中間生成物を重複排除と zstd 圧縮で保管し、次回ビルド時に必要なプロファイルだけを自動で復元します。フルリビルドを避けつつ、CoW / Reflink が使えない通常の Windows（NTFS）や Linux（ext4）でも 62〜90% 削減できます。
+- **非侵襲＆3 OS 完結**: `RUSTC_WRAPPER` や Cargo の改造・独自ビルドシステムへの置き換えを強制せず、通常の `cargo`（1.91+）と `target/` の最終バイナリをそのまま保ったまま Windows / Linux / macOS で動作します。
+
 ## ベンチマーク
 
 ![休眠時のディスク容量削減グラフ](docs/assets/storage-auto.svg)
@@ -105,14 +108,14 @@ dyrust policy
 
 `pack`、`prune`、`scan --pack` は `--apply` を付けるまでプレビューのみ行います。`prune --apply` は圧縮済みの保管ファイルも削除する場合があり、その場合は次回再ビルドになります。
 
-## 他手法との比較
+## 他ツールとの比較と併用
 
-| 手法 | 強み | DyRust との違い |
-| --- | --- | --- |
-| 共有 `CARGO_TARGET_DIR` | 圧縮・復元のオーバーヘッドなし | 複数作業コピーでロック競合し容量も増え続ける。DyRust はスロットを分けつつ休眠領域を重複排除する。 |
-| `sccache` | ローカル／分散コンパイルキャッシュ | 既存 `target/` の圧縮・回収は行わない。再ビルド短縮として併用可能。 |
-| `cargo-sweep` / `kondo` | 古い `target/` の削除 | 削除後はフルリビルドが必要。DyRust は休眠中の中間生成物を圧縮保管し自動復元する。 |
-| Btrfs / ZFS CoW | ファイルシステム透過の重複排除・圧縮 | 専用 FS が必要。DyRust は通常の NTFS / ext4 / APFS 上で動作する。 |
+| ツール / 手法 | 強み | DyRust との違い | 併用 |
+| --- | --- | --- | --- |
+| `sccache` / `kache`（コンパイラキャッシュ） | `RUSTC_WRAPPER` でワークスペース横断の再コンパイルを短縮 | 休眠中 `target/` の圧縮保管・プロファイル別復元は対象外（`kache` はゼロコピー省容量に CoW Reflink を前提とする）。 | **可（補完関係）** — ビルド高速化は `sccache` / `kache`、休眠領域の圧縮保管は DyRust と使い分け可能。 |
+| `mr-boxington` (`mbx`) / 共有 `CARGO_TARGET_DIR` / 外部 `build-dir` プール系 | アクティブビルドや worktree 間の高速再利用・ディスク予算制御 | アクティブ時の共有・再利用が中心で休眠時の zstd＋CAS 圧縮保管は行わない。共有 `CARGO_TARGET_DIR` は並列ビルドでロック競合する。 | **非推奨（競合）** — `cargo` ラッパーや `CARGO_BUILD_BUILD_DIR` の制御が重複するため同時有効化は避ける。 |
+| `cargo-sweep` / `kondo` / `cargo-clean-all`（削除・GC 系） | 古い `target/` を即座に削除して空き容量を確保 | 削除後はフルリビルドが必要。DyRust は休眠中の中間生成物を圧縮保管して自動復元する。 | **可（注意あり）** — 管理外プロジェクトの掃除には併用可。`~/.dyrust` 管理領域の削除は `dyrust prune` を使う。 |
+| `worktrunk`（CoW シード） / Btrfs・ZFS・APFS CoW | 対応 FS でのゼロコピー worktree 複製や透過圧縮 | CoW 対応 FS が前提。DyRust は通常の NTFS / ext4 / APFS 上で動作し、対応 FS では共有プール展開に Reflink も自動活用する。 | **可** — worktree 管理と併用可能（`target/` 丸ごと複製は DyRust の外部管理と重複するため不要）。 |
 
 ## モード
 

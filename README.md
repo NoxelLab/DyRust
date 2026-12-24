@@ -8,6 +8,9 @@ Cut the disk usage that builds up during Rust development by 62–90%.
 
 DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 
+- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 62–90% even on standard NTFS and ext4 volumes.
+- **Non-invasive across Windows, Linux, and macOS**: Works with stock `cargo` (1.91+) without requiring a `RUSTC_WRAPPER`, a custom Cargo fork, or a replacement build system, while keeping final binaries in `target/`.
+
 ## Benchmark
 
 ![Idle storage reduction chart](docs/assets/storage-auto.svg)
@@ -105,14 +108,14 @@ dyrust policy
 
 `pack`, `prune`, and `scan --pack` preview changes unless you pass `--apply`. `prune --apply` can delete archived blobs and force a rebuild later.
 
-## Comparison
+## Comparison & interoperability
 
-| Approach | Strength | Difference from DyRust |
-| --- | --- | --- |
-| Shared `CARGO_TARGET_DIR` | Zero compression overhead | Serializes builds across checkouts and grows unbounded; DyRust isolates slots while deduplicating idle artifacts. |
-| `sccache` | Distributed/local compilation cache | Does not compress or reclaim idle `target/` directories; can be used alongside DyRust for rebuilds. |
-| `cargo-sweep` / `kondo` | Deletes old `target/` directories | Evicted projects require a full rebuild; DyRust compresses idle intermediates and restores them automatically. |
-| Btrfs / ZFS CoW | Transparent filesystem deduplication and compression | Requires a CoW filesystem; DyRust works on standard NTFS, ext4, and APFS volumes. |
+| Tool / approach | Strength | Difference from DyRust | Can combine? |
+| --- | --- | --- | --- |
+| `sccache` / `kache` (compiler caches) | Speeds up recompilation across workspaces via `RUSTC_WRAPPER` | Focuses on compile-time caching rather than compressing and restoring idle `target/` profiles (`kache` also relies on CoW reflinks for zero-copy space savings). | **Yes (complementary)** — cache builds with `sccache`/`kache` and compress idle slots with DyRust. |
+| `mr-boxington` (`mbx`) / shared `CARGO_TARGET_DIR` / external `build-dir` pools | Fast active-build reuse, slot pooling, or disk-budget control across worktrees | Targets active/shared build reuse rather than zstd + CAS archival of idle workspaces; shared `CARGO_TARGET_DIR` also serializes concurrent builds. | **Avoid together** — overlapping `cargo` wrappers or `CARGO_BUILD_BUILD_DIR` redirection conflict. |
+| `cargo-sweep` / `kondo` / `cargo-clean-all` (cleaners & GC) | Quickly deletes old `target/` directories | Deleted projects require a full rebuild; DyRust compresses idle intermediates and restores them automatically. | **Yes (with care)** — fine for unmanaged projects; use `dyrust prune` instead of deleting `~/.dyrust` directly. |
+| `worktrunk` (CoW worktree seeding) / Btrfs, ZFS, APFS CoW | Instant zero-copy worktree cloning or filesystem-transparent compression | Requires CoW-capable filesystems; DyRust works on standard NTFS, ext4, and APFS (and uses CoW reflinks automatically where supported). | **Yes** — pair worktree management with DyRust, without duplicating full `target/` copies. |
 
 ## Modes
 
