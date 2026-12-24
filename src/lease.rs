@@ -22,6 +22,7 @@ pub(crate) struct Lease {
     pub target: PathBuf,
     pub meta: Meta,
     pub start: Instant,
+    prev_lock_state: Option<(Option<String>, Vec<u64>)>,
 }
 
 pub(crate) struct LeaseRequest {
@@ -112,6 +113,7 @@ impl Lease {
         let mut members: Vec<String> = workspace_members.iter().cloned().collect();
         members.sort();
         meta.workspace_members = members;
+        let mut prev_lock_state = None;
         if clean_action == auto::CleanAction::None
             && let RestoreFilter::Profiles {
                 profile: Some(ref profile),
@@ -123,6 +125,7 @@ impl Lease {
             && let Ok(Some(lock_hash)) = sha256_file(&lock_path, 16 << 20)
             && (meta.builds == 0 || meta.lock_hash.as_deref() != Some(lock_hash.as_str()))
         {
+            prev_lock_state = Some((meta.lock_hash.clone(), meta.lock_packages.clone()));
             let lock_packages = lockfile::lock_package_fingerprints(&lock_path).unwrap_or_default();
             meta.lock_hash = Some(lock_hash.clone());
             meta.lock_packages = lock_packages.clone();
@@ -171,6 +174,7 @@ impl Lease {
             target,
             meta,
             start,
+            prev_lock_state,
         })
     }
 
@@ -179,9 +183,14 @@ impl Lease {
             target,
             mut meta,
             _lock,
+            prev_lock_state,
             ..
         } = self;
         let path = target.parent().context("missing slot")?.to_owned();
+        if let Some((prev_hash, prev_pkgs)) = prev_lock_state {
+            meta.lock_hash = prev_hash;
+            meta.lock_packages = prev_pkgs;
+        }
         meta.running = false;
         write_json(&path.join("meta.json"), &meta)?;
         Ok(())
@@ -193,6 +202,7 @@ impl Lease {
             mut meta,
             start,
             _lock,
+            ..
         } = self;
         let path = target.parent().context("missing slot")?.to_owned();
         let measured = pack::size(&target).ok();

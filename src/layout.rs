@@ -91,8 +91,10 @@ pub(crate) fn is_v2_packable_unit_subdir(name: &str) -> bool {
 }
 
 pub(crate) fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
-    if unit_dir.join("run").symlink_metadata().is_ok() {
-        return true;
+    match unit_dir.join("run").symlink_metadata() {
+        Ok(_) => return true,
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return true,
+        Err(_) => {}
     }
     let fp_dir = unit_dir.join("fingerprint");
     if !is_plain_dir(&fp_dir) {
@@ -101,11 +103,12 @@ pub(crate) fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(&fp_dir) else {
         return true;
     };
-    entries.flatten().any(|entry| {
-        entry
+    entries.into_iter().any(|entry| match entry {
+        Ok(entry) => entry
             .file_name()
             .to_str()
-            .is_some_and(is_run_build_script_fingerprint)
+            .is_some_and(is_run_build_script_fingerprint),
+        Err(_) => true,
     })
 }
 

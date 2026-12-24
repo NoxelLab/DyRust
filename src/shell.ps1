@@ -45,6 +45,9 @@ function global:Invoke-DyRustCargo {
             if ($vp.IsGlobal) {
                 return Get-Variable -Name $bare -Scope Global -ErrorAction SilentlyContinue
             }
+            if ($vp.IsScript) {
+                return Get-Variable -Name $bare -Scope Script -ErrorAction SilentlyContinue
+            }
             if ($vp.IsLocal -or $vp.IsPrivate) {
                 return Get-Variable -Name $bare -Scope 2 -ErrorAction SilentlyContinue
             }
@@ -99,6 +102,8 @@ function global:Invoke-DyRustCargo {
                             } else {
                                 $__dy_headCount += 1
                             }
+                        } elseif ($__dy_elem -is [System.Management.Automation.Language.CommandParameterAst] -and $null -ne $__dy_elem.Argument) {
+                            $__dy_headCount += 2
                         } else {
                             $__dy_headCount += 1
                         }
@@ -132,6 +137,8 @@ function global:Invoke-DyRustCargo {
                             } else {
                                 $__dy_tailCount += 1
                             }
+                        } elseif ($__dy_elem -is [System.Management.Automation.Language.CommandParameterAst] -and $null -ne $__dy_elem.Argument) {
+                            $__dy_tailCount += 2
                         } else {
                             $__dy_tailCount += 1
                         }
@@ -142,7 +149,7 @@ function global:Invoke-DyRustCargo {
                     $__dy_insertAt = if ($__dy_headResolved -and $__dy_tailResolved -and ($__dy_headCount + $__dy_tailCount) -eq $__dy_forward.Count) {
                         $__dy_headCount
                     } elseif (-not $__dy_tailHasSplat) {
-                        [Math]::Max(0, $__dy_forward.Count - $__dy_tailElems.Count)
+                        [Math]::Max(0, $__dy_forward.Count - $__dy_tailCount)
                     } elseif ($__dy_tailResolved) {
                         [Math]::Max(0, $__dy_forward.Count - $__dy_tailCount)
                     } elseif ($__dy_headResolved) {

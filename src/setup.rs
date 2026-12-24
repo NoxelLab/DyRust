@@ -366,9 +366,15 @@ fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result
         let custom = path.is_some();
         let dir = match path {
             Some(p) => p,
-            None => std::env::home_dir()
-                .context("missing home directory")?
-                .join(".config/systemd/user"),
+            None => {
+                if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                    PathBuf::from(xdg).join("systemd/user")
+                } else {
+                    std::env::home_dir()
+                        .context("missing home directory")?
+                        .join(".config/systemd/user")
+                }
+            }
         };
         let service = dir.join("dyrust-maintenance.service");
         let timer = dir.join("dyrust-maintenance.timer");

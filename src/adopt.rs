@@ -81,7 +81,9 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
         } else {
             layout::v2_packable_units(root)
         };
-        let has_packable = is_doc || !bucket_subdirs(bucket, root).is_empty();
+        let has_packable = is_doc
+            || !bucket_subdirs(bucket, root).is_empty()
+            || is_plain_dir(&root.join("incremental"));
         pack::walk(root, |path, meta| {
             if !meta.is_file() {
                 return Ok(());
@@ -204,7 +206,7 @@ fn bucket_subdirs(bucket: &str, root: &Path) -> Vec<String> {
     }
     let mut subdirs: Vec<String> = layout::PACKABLE_SUBDIRS
         .iter()
-        .filter(|s| is_plain_dir(&root.join(s)))
+        .filter(|s| **s != "incremental" && is_plain_dir(&root.join(s)))
         .map(|s| (*s).to_owned())
         .collect();
     if !layout::v2_packable_units(root).is_empty() {
@@ -280,16 +282,6 @@ fn acquire_cargo_locks(
         _guards: Vec::new(),
     };
     let mut locked_cargo_lock = HashSet::new();
-    for root in roots {
-        let lock_path = root.join(".cargo-lock");
-        if !locked_cargo_lock.insert(lock_path.clone()) {
-            continue;
-        }
-        let Some(file) = try_open_lock_exclusive(&lock_path)? else {
-            return Ok(None);
-        };
-        locks._guards.push(file);
-    }
     let mut checked = HashSet::new();
     let dirs = include_target
         .then_some(target)
@@ -301,9 +293,6 @@ fn acquire_cargo_locks(
         }
         for name in layout::CARGO_LOCK_FILES {
             let lock_path = dir.join(name);
-            if name == ".cargo-lock" && locked_cargo_lock.contains(&lock_path) {
-                continue;
-            }
             let Some(maybe_file) = try_lock_existing(&lock_path)? else {
                 return Ok(None);
             };
@@ -314,6 +303,16 @@ fn acquire_cargo_locks(
                 }
             }
         }
+    }
+    for root in roots {
+        let lock_path = root.join(".cargo-lock");
+        if !locked_cargo_lock.insert(lock_path.clone()) {
+            continue;
+        }
+        let Some(file) = try_open_lock_exclusive(&lock_path)? else {
+            return Ok(None);
+        };
+        locks._guards.push(file);
     }
     Ok(Some(locks))
 }
@@ -359,12 +358,26 @@ fn collect_pack_buckets(target_dir: &Path) -> Result<(Vec<PackBucket>, Vec<PathB
         if files_only || bucket == pack::ROOT_BUCKET {
             continue;
         }
+        let is_doc = bucket == "doc" || bucket.ends_with("/doc");
+        let mut added = false;
+        if !is_doc {
+            let inc = root.join("incremental");
+            if is_plain_dir(&inc) {
+                pack_buckets.push((
+                    format!("{bucket}{}", pack::INCREMENTAL_SUFFIX),
+                    inc,
+                    vec![String::new()],
+                ));
+                added = true;
+            }
+        }
         let subdirs = bucket_subdirs(&bucket, &root);
         if !subdirs.is_empty() {
-            if bucket != "doc" && !bucket.ends_with("/doc") {
-                lock_roots.push(root.clone());
-            }
-            pack_buckets.push((bucket, root, subdirs));
+            pack_buckets.push((bucket, root.clone(), subdirs));
+            added = true;
+        }
+        if added && !is_doc {
+            lock_roots.push(root);
         }
     }
     Ok((pack_buckets, lock_roots))
@@ -498,7 +511,7 @@ fn adopt_project(
     let move_res = (|| -> Result<()> {
         let trash_dir = trash.as_ref().unwrap().path();
         for (bucket, root) in &cleanup_list {
-            if bucket == "doc" || bucket.ends_with("/doc") {
+            if bucket == "doc" || bucket.ends_with("/doc") || pack::is_incremental_bucket(bucket) {
                 if root.try_exists()? {
                     pack::walk(root, |_, _| Ok(()))?;
                     let dest = trash_dir.join(format!("item-{}", moved.len()));
@@ -814,6 +827,39 @@ mod tests {
             !entries
                 .keys()
                 .any(|k| k.starts_with("build/ext_run/1111111111111111"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_project_splits_incremental_bucket() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir)?;
+        let store = Store::temp_at(store_dir)?;
+        let proj = temp.path().join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(target.join("debug/deps"))?;
+        fs::create_dir_all(target.join("debug/incremental"))?;
+        fs::write(proj.join("Cargo.toml"), "[package]\nname='app'\n")?;
+        fs::write(target.join("debug/deps/liba.rlib"), vec![1u8; 512])?;
+        fs::write(target.join("debug/incremental/state"), vec![2u8; 256])?;
+
+        let found = discover(std::slice::from_ref(&proj), 4)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].packable_bytes, 768);
+        let (action, _) = adopt_project(&store, &found[0], 0)?;
+        assert_eq!(action["action"], "adopt");
+        assert!(!target.join("debug/incremental").exists());
+        let inv = store.inventories()?;
+        let archive = pack::SlotArchive::read(&inv[0].0)?;
+        assert!(archive.buckets.contains_key("debug"));
+        assert!(archive.buckets.contains_key("debug@incremental"));
+        assert!(
+            !archive.buckets["debug"]
+                .entries
+                .keys()
+                .any(|k| k.starts_with("incremental"))
         );
         Ok(())
     }

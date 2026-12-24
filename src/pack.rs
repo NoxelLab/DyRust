@@ -1168,19 +1168,49 @@ pub(crate) fn thaw_slot(
                     enable_ntfs_compression(&target);
                 }
                 ensure_dir(&target)?;
-                for name in manifest.entries.keys() {
-                    let src = tmp.path().join(relative(name)?);
-                    let dst = target.join(relative(name)?);
-                    if let Ok(meta) = dst.symlink_metadata() {
-                        ensure!(
-                            is_plain(&meta) && meta.is_file(),
-                            "unsafe file in managed target: {}",
-                            dst.display()
-                        );
-                        fs::remove_file(&dst)?;
+                let backup = staging_dir(slot)?;
+                let mut backed_up = Vec::new();
+                let mut replaced = Vec::new();
+                let root_res = (|| -> Result<()> {
+                    for (idx, name) in manifest.entries.keys().enumerate() {
+                        let src = tmp.path().join(relative(name)?);
+                        let dst = target.join(relative(name)?);
+                        if let Ok(meta) = dst.symlink_metadata() {
+                            ensure!(
+                                is_plain(&meta) && meta.is_file(),
+                                "unsafe file in managed target: {}",
+                                dst.display()
+                            );
+                            let saved = backup.path().join(format!("orig-{idx}"));
+                            publish_directory(&dst, &saved)?;
+                            backed_up.push((saved, dst.clone()));
+                        }
+                        publish_directory(&src, &dst)
+                            .with_context(|| format!("publish restored file {}", dst.display()))?;
+                        replaced.push((dst, src));
                     }
-                    publish_directory(&src, &dst)
-                        .with_context(|| format!("publish restored file {}", dst.display()))?;
+                    Ok(())
+                })();
+                if let Err(err) = root_res {
+                    for (dst, src) in replaced.into_iter().rev() {
+                        let _ = publish_directory(&dst, &src);
+                    }
+                    let mut restore_failed = false;
+                    for (saved, dst) in backed_up.into_iter().rev() {
+                        if publish_directory(&saved, &dst).is_err() {
+                            restore_failed = true;
+                        }
+                    }
+                    if restore_failed {
+                        let kept = preserve_staging(slot, backup);
+                        return Err(err).with_context(|| {
+                            format!(
+                                "restore root bucket (rollback incomplete; backups preserved at {})",
+                                kept.display()
+                            )
+                        });
+                    }
+                    return Err(err);
                 }
             } else {
                 let dest = bucket_target_path(&target, &bucket)?;

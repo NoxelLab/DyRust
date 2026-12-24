@@ -57,12 +57,14 @@ const MAX_WATCHED_FILES: usize = 512;
 const MAX_MEMBER_ANCESTOR_DEPTH: usize = 8;
 const RACY_MARGIN_NANOS: u128 = 2_000_000_000;
 
+pub(crate) fn is_target_rustflags_key(key: &std::ffi::OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|s| s.starts_with("CARGO_TARGET_") && s.ends_with("_RUSTFLAGS"))
+}
+
 fn target_rustflags_vars() -> Vec<(OsString, OsString)> {
     let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(k, _)| {
-            k.to_str()
-                .is_some_and(|s| s.starts_with("CARGO_TARGET_") && s.ends_with("_RUSTFLAGS"))
-        })
+        .filter(|(k, _)| is_target_rustflags_key(k))
         .collect();
     vars.sort_by(|a, b| a.0.cmp(&b.0));
     vars
@@ -355,7 +357,7 @@ fn collect_watched_files(
                             if child_dirs > 32 {
                                 return None;
                             }
-                            if !add(path.join("Cargo.toml")) {
+                            if !add(path.join("Cargo.toml")) || !add(path) {
                                 return None;
                             }
                         }
@@ -765,6 +767,14 @@ mod tests {
         save_cached(&cache, &key, &ws, None, &star_resolved);
         assert!(load_cached(&cache, &key).is_some());
         fs::write(ws_empty_dir.join("Cargo.toml"), "[package]\nname='pkg2'\n")?;
+        assert!(load_cached(&cache, &key).is_none());
+
+        set_test_mtime(&ws_empty_dir, old)?;
+        set_test_mtime(&ws_empty_dir.join("Cargo.toml"), old)?;
+        set_test_mtime(&ws, old)?;
+        save_cached(&cache, &key, &ws, None, &star_resolved);
+        assert!(load_cached(&cache, &key).is_some());
+        fs::create_dir(ws_empty_dir.join("sub_member"))?;
         assert!(load_cached(&cache, &key).is_none());
 
         let deep_dir = ws.join("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10");

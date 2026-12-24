@@ -284,6 +284,14 @@ pub(crate) fn has_slot_readonly(project: &Path, target_dir: &str, slot: &str) ->
     Ok(slots.join(meta.id()?).try_exists()?)
 }
 
+fn refresh_slot_bytes(slot_path: &Path) {
+    let meta_path = slot_path.join("meta.json");
+    if let Ok(mut updated) = read_json::<Meta>(&meta_path) {
+        updated.bytes = pack::size(&slot_path.join("target")).unwrap_or(0);
+        let _ = write_json(&meta_path, &updated);
+    }
+}
+
 fn cleanup_slot_temps(slots: &Path) -> Result<()> {
     ensure_dir(slots)?;
     for item in fs::read_dir(slots)? {
@@ -457,7 +465,8 @@ impl Store {
         archive: &SlotArchive,
         meta: &Meta,
     ) -> Result<bool> {
-        if self.policy.effective_pool_max_size() == 0 || meta.workspace_members.is_empty() {
+        let max_bytes = self.policy.effective_pool_max_size();
+        if max_bytes == 0 || meta.workspace_members.is_empty() {
             return Ok(false);
         }
         let Some(expected_hash) = meta.lock_hash.as_deref() else {
@@ -481,6 +490,9 @@ impl Store {
             &self.objects,
         )?;
         if changed {
+            let mut refs = BTreeMap::new();
+            let mut plans = Vec::new();
+            let _ = pool.evict_to_budget(max_bytes, &self.objects, &mut refs, &mut plans)?;
             pool.save(&self.root)?;
         }
         Ok(changed)
@@ -642,6 +654,7 @@ impl Store {
 
         if let Err(err) = pack::thaw_slot(slot, &self.objects, filter) {
             let mut damaged_buckets = Vec::new();
+            let mut corrupt_hashes = Vec::new();
             for bucket in &selected {
                 let manifest = &archive.buckets[bucket];
                 let mut bucket_damaged = false;
@@ -653,20 +666,7 @@ impl Store {
                         }
                         blob::BlobCheck::Corrupt => {
                             bucket_damaged = true;
-                            if let Ok(Some(_gc)) = try_open_lock_exclusive(&self.gc_lock) {
-                                let file = self.objects.join(&entry.hash);
-                                if ensure_regular(&file).is_ok() {
-                                    let quarantine = self.root.join("quarantine");
-                                    ensure_dir_create(&quarantine)?;
-                                    let dest = quarantine.join(format!(
-                                        "{}-{}",
-                                        entry.hash,
-                                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-                                    ));
-                                    ensure!(!dest.try_exists()?, "quarantine collision");
-                                    fs::rename(file, dest)?;
-                                }
-                            }
+                            corrupt_hashes.push(entry.hash.clone());
                         }
                         blob::BlobCheck::TransientIo(io_err) => {
                             return Err(err.context(format!(
@@ -678,6 +678,23 @@ impl Store {
                 }
                 if bucket_damaged {
                     damaged_buckets.push(bucket.clone());
+                }
+            }
+            if !corrupt_hashes.is_empty()
+                && let Ok(Some(_gc)) = try_open_lock_exclusive(&self.gc_lock)
+            {
+                let quarantine = self.root.join("quarantine");
+                ensure_dir_create(&quarantine)?;
+                for hash in corrupt_hashes {
+                    let file = self.objects.join(&hash);
+                    if ensure_regular(&file).is_ok() {
+                        let dest = quarantine.join(format!(
+                            "{hash}-{}",
+                            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                        ));
+                        ensure!(!dest.try_exists()?, "quarantine collision");
+                        fs::rename(file, dest)?;
+                    }
                 }
             }
             if damaged_buckets.is_empty() {
@@ -824,11 +841,7 @@ impl Store {
         let mut usage = stored.saturating_add(quarantined);
         let mut total_logical = 0u64;
         let mut refs = BTreeMap::<String, usize>::new();
-        let mut pool = if opts.prune && opts.apply {
-            PoolIndex::load(&self.root)?
-        } else {
-            PoolIndex::load(&self.root).unwrap_or_default()
-        };
+        let mut pool = PoolIndex::load(&self.root)?;
         for item in pool.profiles.values().flat_map(BTreeMap::values) {
             for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
                 *refs.entry(e.hash.clone()).or_default() += 1;
@@ -951,6 +964,7 @@ impl Store {
                 }
                 if !slot.archived {
                     let target = slot.path.join("target");
+                    let mut removed_inc = false;
                     for path in incremental(&target)? {
                         let bytes = pack::size(&path)?;
                         if bytes == 0 {
@@ -959,9 +973,13 @@ impl Store {
                         plans.push(json!({"action": "incremental", "path": path, "bytes": bytes}));
                         if opts.apply {
                             remove_dir_all_safe(&path)?;
+                            removed_inc = true;
                         }
                         slot.size = slot.size.saturating_sub(bytes);
                         reclaimed = reclaimed.saturating_add(bytes);
+                    }
+                    if removed_inc {
+                        refresh_slot_bytes(slot.path);
                     }
                 }
                 reclaimed = reclaimed.saturating_add(self.prune_archived_incrementals(
@@ -1038,6 +1056,7 @@ impl Store {
                     continue;
                 };
                 let target = slot.path.join("target");
+                let mut removed_inc = false;
                 for path in incremental(&target)? {
                     let bytes = pack::size(&path)?;
                     if bytes == 0 {
@@ -1045,8 +1064,12 @@ impl Store {
                     }
                     plans.push(json!({"action": "incremental", "path": path, "bytes": bytes}));
                     remove_dir_all_safe(&path)?;
+                    removed_inc = true;
                     slot.size = slot.size.saturating_sub(bytes);
                     reclaimed = reclaimed.saturating_add(bytes);
+                }
+                if removed_inc {
+                    refresh_slot_bytes(slot.path);
                 }
             }
         }
@@ -1202,13 +1225,18 @@ impl Store {
             && let Ok(Some(_slot_lock)) = try_open_lock_exclusive(&path.join("lease.lock"))
             && read_json::<Meta>(&path.join("meta.json")).is_ok_and(|m| !m.running)
         {
+            let mut removed_inc = false;
             for inc in incremental(&path.join("target"))? {
                 let bytes = pack::size(&inc)?;
                 remove_dir_all_safe(&inc)?;
+                removed_inc = true;
                 remaining = remaining.saturating_sub(bytes);
                 if remaining == 0 {
                     break;
                 }
+            }
+            if removed_inc {
+                refresh_slot_bytes(path);
             }
         }
         if remaining > 0 {
@@ -2220,6 +2248,110 @@ mod tests {
         assert_eq!(report["gc_deferred"], true);
         assert_eq!(report["planned_removal_bytes"], 0);
         assert!(slot.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn harvest_archive_to_pool_enforces_pool_max_size_budget() -> Result<()> {
+        let (_temp, mut store) = temp_store()?;
+        store.policy.pool_max_size = Some(100);
+        let proj = store.root.join("proj");
+        fs::create_dir_all(&proj)?;
+        let lock_text = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep_a\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111\"\n\n[[package]]\nname = \"dep_b\"\nversion = \"1.0.0\"\nchecksum = \"2222222222222222\"\n";
+        let lock_path = proj.join("Cargo.lock");
+        fs::write(&lock_path, lock_text)?;
+        let lock_hash = crate::fs_util::sha256_file(&lock_path, 1 << 20)?.unwrap();
+
+        let src_a = store.root.join("a.rlib");
+        let src_b = store.root.join("b.rlib");
+        let data_a: Vec<u8> = (0..180).map(|i| ((i * 37) % 251) as u8).collect();
+        let data_b: Vec<u8> = (0..180).map(|i| ((i * 53 + 7) % 251) as u8).collect();
+        fs::write(&src_a, &data_a)?;
+        fs::write(&src_b, &data_b)?;
+        let ha = blob::publish_file(&store.objects, &src_a, data_a.len() as u64)?;
+        let hb = blob::publish_file(&store.objects, &src_b, data_b.len() as u64)?;
+        let size_a = fs::metadata(store.objects.join(&ha))?.len();
+        let size_b = fs::metadata(store.objects.join(&hb))?.len();
+        assert!(size_a > 100 && size_b > 100);
+
+        let mut archive = SlotArchive::empty();
+        let mut entries = std::collections::BTreeMap::new();
+        for (pkg, h, key, len) in [
+            ("dep_a", "0123456789abcdef", ha, data_a.len() as u64),
+            ("dep_b", "fedcba9876543210", hb, data_b.len() as u64),
+        ] {
+            entries.insert(
+                format!(".fingerprint/{pkg}-{h}/lib-{pkg}"),
+                pack::Entry {
+                    link: None,
+                    hash: key.clone(),
+                    size: len,
+                    mtime: std::time::Duration::from_secs(1),
+                    #[cfg(unix)]
+                    mode: 0o644,
+                },
+            );
+            entries.insert(
+                format!("deps/lib{pkg}-{h}.rlib"),
+                pack::Entry {
+                    link: None,
+                    hash: key,
+                    size: len,
+                    mtime: std::time::Duration::from_secs(1),
+                    #[cfg(unix)]
+                    mode: 0o644,
+                },
+            );
+        }
+        archive.buckets.insert(
+            "debug".into(),
+            pack::BucketManifest {
+                logical_bytes: 360,
+                entries,
+            },
+        );
+        let mut meta = Meta::new(
+            proj.clone(),
+            proj.join("target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.workspace_members = vec!["app".into()];
+        meta.lock_hash = Some(lock_hash);
+        meta.toolchain_key = Some("0123456789abcdef".into());
+
+        let _ = store.harvest_archive_to_pool(&archive, &meta)?;
+        let pool = PoolIndex::load(&store.root)?;
+        assert_eq!(pool.crate_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn collect_refreshes_meta_bytes_after_removing_live_incremental() -> Result<()> {
+        let (_temp, mut store) = temp_store()?;
+        store.policy.incremental_days = Some(0);
+        let proj = store.root.join("app");
+        fs::create_dir_all(&proj)?;
+        let mut meta = Meta::new(
+            proj.clone(),
+            proj.join("target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.last_used = now_secs().saturating_sub(5 * 86_400);
+        meta.bytes = 2048;
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir_all(slot.join("target/debug/deps"))?;
+        fs::create_dir_all(slot.join("target/debug/incremental"))?;
+        fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 512])?;
+        fs::write(slot.join("target/debug/incremental/state"), vec![2u8; 1536])?;
+        write_json(&slot.join("meta.json"), &meta)?;
+
+        let _ = store.collect(CollectOpts {
+            apply: true,
+            prune: true,
+            ..Default::default()
+        })?;
+        let updated: Meta = read_json(&slot.join("meta.json"))?;
+        assert_eq!(updated.bytes, 512);
         Ok(())
     }
 }

@@ -134,14 +134,28 @@ fn test_intermediates(cmd: &Command) -> bool {
         })
 }
 
-fn short_release_flag(arg: &str) -> bool {
+fn short_release_flag(arg: &str, is_nextest: bool) -> bool {
     let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
         return false;
     };
     for ch in cluster.chars() {
         match ch {
             'r' => return true,
-            // Cargo short flags that consume the remainder of the token as their value.
+            'P' | 'E' if is_nextest => return false,
+            'p' | 'F' | 'j' | 'C' | 'Z' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn short_dry_run_flag(arg: &str) -> bool {
+    let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+        return false;
+    };
+    for ch in cluster.chars() {
+        match ch {
+            'n' => return true,
             'p' | 'F' | 'j' | 'C' | 'Z' => return false,
             _ => {}
         }
@@ -161,7 +175,7 @@ fn lean_candidate(cmd: &Command) -> bool {
         && !parsed.rest.iter().take_while(|a| *a != "--").any(|arg| {
             let arg = arg.to_string_lossy();
             matches!(arg.split('=').next(), Some("--release" | "--profile"))
-                || short_release_flag(&arg)
+                || short_release_flag(&arg, false)
         })
 }
 
@@ -209,9 +223,11 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             break;
         }
         let s = arg.to_string_lossy();
-        if s == "--release" || short_release_flag(&s) {
+        if s == "--release" || short_release_flag(&s, is_nextest) {
             profile = Some("release".to_owned());
             clean_scoped = true;
+        } else if is_nextest && matches!(s.as_ref(), "-P" | "-E") {
+            let _ = args.next();
         } else if is_nextest && let Some(val) = s.strip_prefix("--cargo-profile=") {
             profile = Some(normalize_profile(val));
         } else if is_nextest && s == "--cargo-profile" {
@@ -323,6 +339,10 @@ fn configure_lean_test(cmd: &mut Command) {
         ]
         .iter()
         .any(|key| std::env::var_os(key).is_some() || cmd.get_envs().any(|(k, _)| k == *key))
+        || std::env::vars_os().any(|(k, _)| crate::metadata::is_target_rustflags_key(&k))
+        || cmd
+            .get_envs()
+            .any(|(k, v)| v.is_some() && crate::metadata::is_target_rustflags_key(k))
     {
         return;
     }
@@ -368,7 +388,7 @@ fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
             break;
         }
         let s = arg.to_string_lossy();
-        if should_bypass_arg(&s) {
+        if should_bypass_arg(&s) || (op == "clean" && short_dry_run_flag(&s)) {
             return true;
         }
         if matches!(s.as_ref(), "--manifest-path" | "--color")
@@ -874,6 +894,49 @@ mod tests {
         build_unset.env_remove("CARGO_INCREMENTAL").args(["build"]);
         let (f, _) = requested_restore(&build_unset);
         assert!(f.matches("debug@incremental"));
+    }
+
+    #[test]
+    fn clean_short_dry_run_and_nextest_short_value_flags_are_handled() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        for args in [
+            vec!["-n"],
+            vec!["-nr"],
+            vec!["-rn"],
+            vec!["-qn"],
+            vec!["-p", "demo", "-n"],
+        ] {
+            assert!(should_bypass_invocation("clean", &os(&args)), "{args:?}");
+        }
+        assert!(!should_bypass_invocation("clean", &os(&["-p", "n"])));
+        assert!(!should_bypass_invocation("clean", &os(&["-r"])));
+
+        let (f, clean) =
+            requested_restore(Command::new("cargo").args(["nextest", "run", "-Pcoverage"]));
+        assert_eq!(clean, CleanAction::None);
+        assert!(f.matches("debug"));
+        assert!(!f.matches("release"));
+
+        let (f, _) =
+            requested_restore(Command::new("cargo").args(["nextest", "run", "-Etest(bar)"]));
+        assert!(f.matches("debug"));
+        assert!(!f.matches("release"));
+
+        let (f, _) =
+            requested_restore(Command::new("cargo").args(["nextest", "run", "-P", "release"]));
+        assert!(f.matches("debug"));
+        assert!(!f.matches("release"));
+
+        let mut lean_cmd = Command::new("cargo");
+        lean_cmd
+            .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-Copt=1")
+            .args(["test", "--lib"]);
+        configure_lean_test(&mut lean_cmd);
+        assert!(
+            !lean_cmd
+                .get_envs()
+                .any(|(k, v)| k == "CARGO_PROFILE_TEST_DEBUG" && v.is_some())
+        );
     }
 
     #[test]

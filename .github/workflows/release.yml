@@ -109,7 +109,7 @@ jobs:
         run: |
           info="$(file "target/${{ matrix.target }}/release/dyrust")"
           echo "$info"
-          echo "$info" | grep -q "${{ matrix.verify_arch }}"
+          echo "$info" | cut -d: -f2- | grep -q "${{ matrix.verify_arch }}"
 
       - name: Package Unix archive
         if: matrix.archive_ext == 'tar.gz'

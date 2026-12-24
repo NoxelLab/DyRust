@@ -215,7 +215,8 @@ def consumer_project(source, dest):
 def check_lean_env(env):
     if any(key in env for key in (
             "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_DEV_STRIP",
-            "CARGO_PROFILE_TEST_STRIP", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")):
+            "CARGO_PROFILE_TEST_STRIP", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")) or any(
+            key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS") for key in env):
         raise ValueError("lean measurement requires an unmodified Cargo debug profile environment")
 
 

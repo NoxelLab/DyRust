@@ -275,7 +275,17 @@ fn extract_safe_live_crates(
                         blocked_hashes.insert(hash);
                         continue;
                     }
-                    if run_dir.symlink_metadata().is_ok() || art_dir.symlink_metadata().is_ok() {
+                    let run_blocked = match run_dir.symlink_metadata() {
+                        Ok(_) => true,
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    let art_blocked = match art_dir.symlink_metadata() {
+                        Ok(_) => true,
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if run_blocked || art_blocked {
                         blocked_hashes.insert(hash);
                         insert_pkg_names(&mut blocked_pkgs, &name);
                         continue;
@@ -395,6 +405,16 @@ fn existing_fingerprint_dirs(dest_profile: &Path) -> (HashSet<String>, HashSet<S
             }
         }
     }
+    let deps_dir = dest_profile.join("deps");
+    if let Ok(entries) = fs::read_dir(deps_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(hash) = layout::file_hash(name)
+            {
+                hashes.insert(hash.to_owned());
+            }
+        }
+    }
     let build_dir = dest_profile.join("build");
     if let Ok(pkgs) = fs::read_dir(build_dir) {
         for pkg in pkgs.flatten() {
@@ -415,7 +435,7 @@ fn existing_fingerprint_dirs(dest_profile: &Path) -> (HashSet<String>, HashSet<S
                     else {
                         continue;
                     };
-                    if is_plain_dir(&unit.path().join("fingerprint")) {
+                    if is_plain_dir(&unit.path()) {
                         dirs.insert(format!("{pkg_name}/{hash}"));
                         hashes.insert(hash);
                     }
@@ -488,8 +508,9 @@ fn project_live_files(staging: &Path, files: &[SeedFile]) -> Result<(usize, u64)
     Ok((count, total))
 }
 
-fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<()> {
+fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
     let mut moved = Vec::new();
+    let mut moved_bytes = 0u64;
     let dst_build = dest_profile.join("build");
     let res = (|| -> Result<()> {
         for sub in ["deps", ".fingerprint"] {
@@ -503,8 +524,10 @@ fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<()> {
                     let src = entry.path();
                     let dst = dst_dir.join(entry.file_name());
                     if !dst.try_exists()? {
+                        let bytes = pack::size(&src).unwrap_or(0);
                         pack::publish_directory(&src, &dst)?;
                         moved.push((src, dst));
+                        moved_bytes = moved_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -527,8 +550,10 @@ fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<()> {
                     let src = unit_entry.path();
                     let dst = pkg_dst.join(unit_entry.file_name());
                     if !dst.try_exists()? {
+                        let bytes = pack::size(&src).unwrap_or(0);
                         pack::publish_directory(&src, &dst)?;
                         moved.push((src, dst));
+                        moved_bytes = moved_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -552,7 +577,7 @@ fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<()> {
             }
         }
     }
-    res
+    res.map(|()| moved_bytes)
 }
 
 fn restore_subset_atomically(
@@ -865,17 +890,21 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
         return Ok(None);
     }
 
-    if !dest_exists {
+    let published_bytes = if !dest_exists {
         if !req.dest_target.try_exists()? {
             fs::create_dir(req.dest_target)?;
             enable_ntfs_compression(req.dest_target);
         }
         pack::publish_directory(staging.path(), &dest_profile)?;
+        seeded_bytes
     } else {
-        publish_delta_files(staging.path(), &dest_profile)?;
+        publish_delta_files(staging.path(), &dest_profile)?
+    };
+    if published_bytes == 0 {
+        return Ok(None);
     }
     Ok(Some(SeedReport {
-        bytes: seeded_bytes,
+        bytes: published_bytes,
     }))
 }
 
@@ -1384,6 +1413,38 @@ mod tests {
         );
         assert!(extract_safe_hash_packages(&entries, &members).is_empty());
         assert!(extract_safe_crates_from_entries(&entries, &members).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_partial_units_are_excluded_and_delta_counts_only_moved_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("dest/debug");
+        fs::create_dir_all(dest.join("deps"))?;
+        fs::write(dest.join("deps/liba-0123456789abcdef.rlib"), b"partial")?;
+        fs::create_dir_all(dest.join("build/b/1111111111111111/out"))?;
+        let (_, hashes) = existing_fingerprint_dirs(&dest);
+        assert!(hashes.contains("0123456789abcdef"));
+        assert!(hashes.contains("1111111111111111"));
+
+        let staging = root.path().join("staging");
+        fs::create_dir_all(staging.join("build/b/1111111111111111/fingerprint"))?;
+        fs::write(
+            staging.join("build/b/1111111111111111/fingerprint/lib-b"),
+            b"skip",
+        )?;
+        fs::create_dir_all(staging.join("build/c/2222222222222222/out"))?;
+        fs::write(
+            staging.join("build/c/2222222222222222/out/libc.rlib"),
+            b"12345",
+        )?;
+        let moved = publish_delta_files(&staging, &dest)?;
+        assert_eq!(moved, 5);
+        assert!(
+            dest.join("build/c/2222222222222222/out/libc.rlib")
+                .is_file()
+        );
+        assert!(!dest.join("build/b/1111111111111111/fingerprint").exists());
         Ok(())
     }
 }
