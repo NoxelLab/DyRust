@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
-    fs::{self, File, Metadata},
+    fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
 };
@@ -47,7 +47,7 @@ pub(crate) fn identity(_: &Path, meta: &Metadata) -> io::Result<Id> {
 }
 
 #[cfg(windows)]
-fn handle_id(file: &File) -> io::Result<Id> {
+fn handle_id(file: &fs::File) -> io::Result<Id> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
@@ -92,7 +92,7 @@ pub(crate) fn identity(path: &Path, _: &Metadata) -> io::Result<Id> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    let file = File::options()
+    let file = fs::File::options()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;

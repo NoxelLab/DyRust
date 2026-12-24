@@ -457,9 +457,10 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
-fn persist_with_retry(mut tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+fn persist_with_retry(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
+        let mut tmp = tmp;
         for attempt in 0..10u64 {
             match tmp.persist(path) {
                 Ok(_) => return Ok(()),
@@ -484,11 +485,12 @@ fn persist_with_retry(mut tmp: tempfile::NamedTempFile, path: &Path) -> Result<(
 }
 
 pub(crate) fn persist_noclobber_with_retry(
-    mut tmp: tempfile::NamedTempFile,
+    tmp: tempfile::NamedTempFile,
     path: &Path,
 ) -> Result<bool> {
     #[cfg(windows)]
     {
+        let mut tmp = tmp;
         for attempt in 0..10u64 {
             match tmp.persist_noclobber(path) {
                 Ok(_) => return Ok(true),

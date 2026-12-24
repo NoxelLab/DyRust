@@ -683,15 +683,9 @@ fn read_existing_text(path: &Path) -> Result<Option<(String, TextEncoding)>> {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-                ensure!(
-                    rest.len() % 2 == 0,
-                    "invalid UTF-16LE file: {}",
-                    path.display()
-                );
-                let units: Vec<u16> = rest
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
+                let (chunks, rem) = rest.as_chunks::<2>();
+                ensure!(rem.is_empty(), "invalid UTF-16LE file: {}", path.display());
+                let units: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
                 let buf = String::from_utf16(&units)
                     .with_context(|| format!("invalid UTF-16LE file: {}", path.display()))?;
                 Ok(Some((buf, TextEncoding::Utf16LeBom)))
@@ -1042,10 +1036,13 @@ mod tests {
         assert!(root_xml.contains("prune --apply --if-enabled --storage-dir &quot;D:\\\\&quot;"));
         let utf16 = encode_windows_task_xml_utf16le(&root_xml);
         assert!(utf16.starts_with(&[0xFF, 0xFE]));
+        let (chunks, rem) = utf16[2..].as_chunks::<2>();
+        assert!(rem.is_empty());
         let decoded = String::from_utf16(
-            &utf16[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            &chunks
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>(),
         )?;
         assert!(decoded.contains("encoding=\"UTF-16\""));
