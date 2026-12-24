@@ -36,17 +36,18 @@ pub(crate) fn is_cold_bucket(bucket: &str) -> bool {
 
 pub(crate) fn is_debuginfo_rel_path(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
-    if parts.iter().any(|p| p.ends_with(".dSYM")) {
-        return true;
+    if let Some(dsym) = parts.iter().find(|p| p.ends_with(".dSYM")) {
+        return !layout::is_build_script_output(dsym);
     }
-    let in_artifact_dir = matches!(
-        parts.as_slice(),
-        ["deps", _] | ["examples", _] | ["build", _, _, "out", _]
-    );
-    if !in_artifact_dir {
+    let file = match parts.as_slice() {
+        ["deps", file] | ["examples", file] => *file,
+        ["build", _, hash, "out", file] if layout::is_unit_hash(hash) => *file,
+        _ => return false,
+    };
+    if layout::is_build_script_output(file) {
         return false;
     }
-    let lower = rel.to_ascii_lowercase();
+    let lower = file.to_ascii_lowercase();
     lower.ends_with(".pdb") || lower.ends_with(".dwp") || lower.ends_with(".dwo")
 }
 
@@ -2296,6 +2297,15 @@ mod tests {
             repacked.buckets["debug@debuginfo"].entries["deps/demo.pdb"].hash,
             old_pdb_hash
         );
+        assert!(!is_debuginfo_rel_path(
+            "build/demo/0123456789abcdef/out/build_script_build-0123456789abcdef.pdb"
+        ));
+        assert!(!is_debuginfo_rel_path(
+            "build/demo/0123456789abcdef/out/build-script-build.dSYM/Contents/Info.plist"
+        ));
+        assert!(is_debuginfo_rel_path(
+            "build/demo/0123456789abcdef/out/demo.pdb"
+        ));
         Ok(())
     }
 }

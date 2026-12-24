@@ -184,7 +184,7 @@ pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
         use std::os::macos::fs::MetadataExt as _;
         let _ = path;
         const UF_COMPRESSED: u32 = 0x20;
-        let allocated = meta.blocks().saturating_mul(512);
+        let allocated = meta.st_blocks().saturating_mul(512);
         if meta.st_flags() & UF_COMPRESSED != 0 {
             allocated.min(meta.len())
         } else if allocated > 0 && allocated < meta.len() {
