@@ -31,12 +31,18 @@ Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ### `cargo-binstall`
 
 ```sh
-cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+cargo binstall dyrust
 ```
 
 ### 소스에서 빌드
 
 빌드에는 Rust 1.88 이상과 MSVC / gcc / clang이 필요합니다:
+
+```sh
+cargo install --locked dyrust
+```
+
+Git의 최신 버전을 설치하는 경우:
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust
@@ -145,7 +151,7 @@ dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
 dyrust prune --all --dry-run
 dyrust prune --all --apply
-cargo uninstall dyrust-cli
+cargo uninstall dyrust
 ```
 
 ## 문서

@@ -167,7 +167,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dyrust-cli"
+name = "dyrust"
 version = "0.1.0"
 dependencies = [
  "anyhow",

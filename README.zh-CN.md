@@ -31,12 +31,18 @@ Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ### `cargo-binstall`
 
 ```sh
-cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+cargo binstall dyrust
 ```
 
 ### 从源码构建
 
 构建需要 Rust 1.88+ 和 MSVC / gcc / clang:
+
+```sh
+cargo install --locked dyrust
+```
+
+或者从 Git 安装最新版本：
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust
@@ -145,7 +151,7 @@ dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
 dyrust prune --all --dry-run
 dyrust prune --all --apply
-cargo uninstall dyrust-cli
+cargo uninstall dyrust
 ```
 
 ## 文档

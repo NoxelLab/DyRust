@@ -31,12 +31,18 @@ Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ### `cargo-binstall`
 
 ```sh
-cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+cargo binstall dyrust
 ```
 
 ### ソースからビルド
 
 ビルドには Rust 1.88 以降と MSVC / gcc / clang が必要です:
+
+```sh
+cargo install --locked dyrust
+```
+
+Git の最新版を入れる場合:
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust
@@ -145,7 +151,7 @@ dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
 dyrust prune --all --dry-run
 dyrust prune --all --apply
-cargo uninstall dyrust-cli
+cargo uninstall dyrust
 ```
 
 ## ドキュメント
