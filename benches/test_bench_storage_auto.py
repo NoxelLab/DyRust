@@ -244,6 +244,31 @@ class StorageAutoTests(unittest.TestCase):
         self.assertIn("0.0%", svg)
         self.assertIn("text-anchor=\"end\"", svg)
 
+    def test_copies_one_allowed_and_zero_rejected(self):
+        fake_bin = self.base / "dyrust"
+        fake_bin.write_text("", encoding="utf-8")
+        with patch.object(sys, "argv", ["bench_storage_auto.py", "--binary", str(fake_bin), "--archives", str(self.base), "--copies", "0"]):
+            with self.assertRaises(SystemExit) as cm:
+                bench.main()
+            self.assertEqual(cm.exception.code, 2)
+        with patch.object(bench, "measure", return_value={"source": {"archive": "percent-encoding-2.3.2"}}) as mocked:
+            with patch.object(sys, "argv", [
+                "bench_storage_auto.py",
+                "--binary", str(fake_bin),
+                "--archives", str(self.base),
+                "--packages", "percent-encoding-2.3.2",
+                "--copies", "1",
+                "--output", str(self.base / "out.json"),
+            ]):
+                bench.main()
+            self.assertEqual(mocked.call_args[0][0].copies, 1)
+        data = json.loads((self.base / "out.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["options"]["copies"], 1)
+
+    def test_check_lean_env_rejects_target_rustflags(self):
+        with self.assertRaisesRegex(ValueError, "unmodified Cargo debug profile"):
+            bench.check_lean_env({"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-Copt-level=1"})
+
 
 if __name__ == "__main__":
     unittest.main()

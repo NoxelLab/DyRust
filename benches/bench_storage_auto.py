@@ -345,8 +345,8 @@ def main():
     args = parser.parse_args()
     if args.consumer and (not args.workspace or not args.allow_unlocked):
         parser.error("--consumer requires --workspace and --allow-unlocked")
-    if args.copies < 2 or not 0 < args.interval <= 3600:
-        parser.error("need at least two copies and 0 < interval <= 3600")
+    if args.copies < 1 or not 0 < args.interval <= 3600:
+        parser.error("need at least one copy and 0 < interval <= 3600")
     args.binary = args.binary.resolve(strict=True)
     if args.workspace:
         if args.packages:

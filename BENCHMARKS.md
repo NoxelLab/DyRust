@@ -23,6 +23,17 @@ Generated from [`docs/storage-auto.json`](docs/storage-auto.json). Two or three 
 
 \* Minimal consumer test (upstream crate archives omit full test fixtures). Windows additional crates used Rust 1.97.1 with `CARGO_PROFILE_TEST_DEBUG=0`; `percent-encoding` and `httpdate` used default profiles.
 
+## Single workspace (`--copies 1`)
+
+Generated from [`docs/storage-single.json`](docs/storage-single.json) (Windows, Rust 1.93.0, default profiles, single workspace copy). Unlike the 2–3 copy runs above, savings come strictly from zstd compression rather than cross-copy deduplication.
+
+| Project · OS | Active (MiB) | Packed idle (MiB) | Saved | Peak vs Cargo | Restore (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `percent-encoding-2.3.2` · Windows | 10.17 | 3.86 | 62.1% | 1.01x | 223.6 |
+| `httpdate-1.0.4` · Windows | 214.50 | 58.40 | 72.8% | 1.23x | 839.3 |
+
+Compared with 3 copies of `httpdate-1.0.4` (78.0% saved), cross-copy deduplication adds the remaining ~5.2 percentage points on top of zstd compression.
+
 ## Active `disk_bytes` (historical snapshot)
 
 From [`docs/storage-active.json`](docs/storage-active.json) (sum of 3 workspaces; `GetCompressedFileSizeW` on Windows NTFS, `st_blocks * 512` on WSL2 ext4). Post-test packing was disabled. The WSL2 rows are historical measurements from an earlier revision that included Linux ext4 incremental packing.
@@ -66,6 +77,7 @@ Build the binary with `cargo build --release --locked --bin dyrust`. The scripts
 
 ```sh
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --copies 3 --output samples.json
+python benches/bench_storage_auto.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --copies 1 --output single.json
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --workspace <tokio-1.54.2> -p tokio --edit-file tokio/src/lib.rs --features full,test-util --output tokio.json
 python benches/bench_storage_loop.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --rounds 10 --output loop.json
 python benches/report_storage.py

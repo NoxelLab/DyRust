@@ -102,7 +102,7 @@ Under `compact`, a passing `cargo test` packs its live profile buckets (synchron
 
 Under `lean`, `dyrust` passes `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_PROFILE_TEST_STRIP=debuginfo` only to the child `cargo test` process. Debug assertions, overflow checks, and incremental compilation are unchanged.
 
-It is skipped when `--release`, `--profile`, or `-r` is passed, when any of `--no-run`/`--message-format`/`--unit-graph`/`--build-plan`/`--timings` is present, or when `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`, `CARGO_PROFILE_DEV_STRIP`, `CARGO_PROFILE_TEST_STRIP`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, or `CARGO_BUILD_RUSTFLAGS` is already set.
+It is skipped when `--release`, `--profile`, or `-r` is passed, when any of `--no-run`/`--message-format`/`--unit-graph`/`--build-plan`/`--timings` is present, or when `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`, `CARGO_PROFILE_DEV_STRIP`, `CARGO_PROFILE_TEST_STRIP`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, or any `CARGO_TARGET_*_RUSTFLAGS` variable is already set.
 
 ## Read-only inspection and `CARGO_HOME` caches
 
@@ -160,3 +160,25 @@ Files are keyed by uncompressed SHA-256 and shared across slots inside `objects/
 ## Windows NTFS compression
 
 On Windows, newly created managed target and restore staging directories request transparent NTFS compression (`FSCTL_SET_COMPRESSION`). Filesystems that do not support it ignore the request. Existing files and unmanaged targets are untouched.
+
+## Build-dir layouts and incremental handling
+
+- Cargo 1.100 build-dir layout v2 (`build/<pkg>/<hash>/{out,fingerprint,run,artifact}`) is supported alongside layout v1 (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`). Layout detection is centralized in `src/layout.rs`.
+- If a future Cargo release introduces an unrecognized directory layout under a standard profile (`debug`, `release`, `doc`), DyRust safely skips warm crate seeding and falls back to opaque profile-level pack/restore.
+- When `CARGO_INCREMENTAL=0` is set for a non-`clean` command, DyRust skips restoring `<profile>@incremental` buckets to avoid unnecessary decompression I/O while keeping them archived until `clean` or expiration.
+
+## Recommended presets by workload
+
+| Workload | Suggested setup |
+| --- | --- |
+| Single active repository | `auto` (default) + occasional `dyrust pack --cold-only --apply` to compress incremental/doc caches without delaying builds, or `lean` if full test debuginfo is not needed. |
+| Multiple worktrees / repositories | `auto` + `dyrust policy --background-pack` + `dyrust setup schedule --install` so idle slots deduplicate and compress in the background while active slots share crates via seeding/pool. |
+| Very tight disk (latency acceptable) | `compact` (optionally with `--background-pack`) to pack each passing `cargo test` run immediately. |
+| CI / custom `build-dir` | `off` (default automatically when `CI` is truthy and `DYRUST_STORAGE_MODE` is unset). |
+
+## Troubleshooting
+
+- **Bypassed automatically without creating a slot**: Check Cargo version (`cargo --version`, 1.91+ required for `CARGO_BUILD_BUILD_DIR`), whether `CARGO_BUILD_BUILD_DIR` is already set, whether `dyrust policy --disable` was run, or whether bypass flags (`--config`, `--target-dir`, `--build-dir`, `-Z`, `-C`, `-h`, `-V`, `clean -n`) were passed.
+- **Slot contention (`busy`)**: Another `dyrust` invocation holds the slot's `lease.lock`. Use `DYRUST_STORAGE_SLOT=<name>` to isolate concurrent tools (for example, editor check vs terminal tests).
+- **Low disk space (`Reserve`)**: Run `dyrust prune --apply` (or `dyrust prune --cargo-cache --apply`), or pack idle targets with `dyrust pack --apply`. On WSL, configure `--host-volume` so free space checks cover the VHDX host drive.
+- **Corrupted archive blob**: Restore verifies SHA-256 and exact byte lengths before publishing; corrupted blobs are moved to `quarantine/`, and only the affected bucket is dropped from `archive.json` so Cargo rebuilds it cleanly.
