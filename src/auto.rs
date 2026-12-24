@@ -172,6 +172,19 @@ pub(crate) enum CleanAction {
     DropMatching,
 }
 
+fn incremental_disabled(cmd: &Command) -> bool {
+    let mut override_val = None;
+    for (k, v) in cmd.get_envs() {
+        if k == "CARGO_INCREMENTAL" {
+            override_val = Some(v);
+        }
+    }
+    if let Some(val) = override_val {
+        return val.is_some_and(|v| v == "0");
+    }
+    std::env::var_os("CARGO_INCREMENTAL").is_some_and(|v| v == "0")
+}
+
 pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
     let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
     let (op, rest) = match parse_cargo_invocation(&raw) {
@@ -258,8 +271,8 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
     if op == "doc" && profile.is_none() {
         profile = Some("debug".to_owned());
     }
-    let include_incremental =
-        (is_clean || op != "doc") && !(is_clean && include_doc && profile.is_none());
+    let include_incremental = (is_clean || (op != "doc" && !incremental_disabled(cmd)))
+        && !(is_clean && include_doc && profile.is_none());
     let action = if is_clean && !has_package {
         CleanAction::DropMatching
     } else {
@@ -658,64 +671,62 @@ mod tests {
 
     #[test]
     fn requested_restore_parses_profiles_targets_doc_and_clean() {
-        let (f, clean) = requested_restore(Command::new("cargo").args(["test", "--lib"]));
+        let cargo = |args: &[&str]| {
+            let mut cmd = Command::new("cargo");
+            cmd.env_remove("CARGO_INCREMENTAL").args(args);
+            cmd
+        };
+        let (f, clean) = requested_restore(&cargo(&["test", "--lib"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
         assert!(!f.matches("release"));
         assert!(!f.matches("doc"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["build", "--release"]));
+        let (f, clean) = requested_restore(&cargo(&["build", "--release"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("release"));
         assert!(!f.matches("debug"));
 
-        let (f, clean) =
-            requested_restore(Command::new("cargo").args(["build", "--profile", "dev"]));
+        let (f, clean) = requested_restore(&cargo(&["build", "--profile", "dev"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
-            "build",
-            "--target",
-            "x86_64-unknown-linux-musl",
-        ]));
+        let (f, clean) =
+            requested_restore(&cargo(&["build", "--target", "x86_64-unknown-linux-musl"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("x86_64-unknown-linux-musl/debug"));
         assert!(!f.matches("x86_64-unknown-linux-musl/release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["doc", "--no-deps"]));
+        let (f, clean) = requested_restore(&cargo(&["doc", "--no-deps"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("doc"));
 
-        let (_, clean) = requested_restore(Command::new("cargo").args(["clean"]));
+        let (_, clean) = requested_restore(&cargo(&["clean"]));
         assert_eq!(clean, CleanAction::Full);
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["clean", "--release"]));
+        let (f, clean) = requested_restore(&cargo(&["clean", "--release"]));
         assert_eq!(clean, CleanAction::DropMatching);
         assert!(f.matches("release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["clean", "--doc"]));
+        let (f, clean) = requested_restore(&cargo(&["clean", "--doc"]));
         assert_eq!(clean, CleanAction::DropMatching);
         assert!(f.matches("doc"));
         assert!(!f.matches("debug"));
         assert!(!f.matches("release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
-            "clean",
-            "--target",
-            "x86_64-unknown-linux-musl",
-        ]));
+        let (f, clean) =
+            requested_restore(&cargo(&["clean", "--target", "x86_64-unknown-linux-musl"]));
         assert_eq!(clean, CleanAction::DropMatching);
         assert!(f.matches("x86_64-unknown-linux-musl/debug"));
         assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
         assert!(f.matches("x86_64-unknown-linux-musl/release"));
         assert!(!f.matches("debug"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["clean", "-p", "demo"]));
+        let (f, clean) = requested_restore(&cargo(&["clean", "-p", "demo"]));
         assert_eq!(clean, CleanAction::None);
         assert_eq!(f, RestoreFilter::All);
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "clean",
             "-p",
             "demo",
@@ -726,33 +737,24 @@ mod tests {
         assert!(f.matches("x86_64-unknown-linux-musl/debug"));
         assert!(!f.matches("debug"));
 
-        let (f, clean) =
-            requested_restore(Command::new("cargo").args(["nextest", "run", "--profile", "ci"]));
+        let (f, clean) = requested_restore(&cargo(&["nextest", "run", "--profile", "ci"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
         assert!(!f.matches("ci"));
         assert!(!f.matches("release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
-            "nextest",
-            "run",
-            "--cargo-profile",
-            "release",
-        ]));
+        let (f, clean) =
+            requested_restore(&cargo(&["nextest", "run", "--cargo-profile", "release"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("release"));
         assert!(!f.matches("debug"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
-            "nextest",
-            "run",
-            "--cargo-profile=dev",
-        ]));
+        let (f, clean) = requested_restore(&cargo(&["nextest", "run", "--cargo-profile=dev"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
         assert!(!f.matches("release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "build",
             "--target",
             "a-unknown-linux-gnu",
@@ -764,7 +766,7 @@ mod tests {
         assert!(f.matches("b-unknown-linux-gnu/debug"));
         assert!(!f.matches("c-unknown-linux-gnu/debug"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "doc",
             "--target",
             "a-unknown-linux-gnu",
@@ -776,7 +778,7 @@ mod tests {
         assert!(f.matches("b-unknown-linux-gnu/doc"));
         assert!(!f.matches("c-unknown-linux-gnu/doc"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "clean",
             "--target",
             "a-unknown-linux-gnu",
@@ -788,7 +790,7 @@ mod tests {
         assert!(f.matches("b-unknown-linux-gnu/release"));
         assert!(!f.matches("c-unknown-linux-gnu/debug"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "clean",
             "--release",
             "--target",
@@ -799,7 +801,7 @@ mod tests {
         assert!(!f.matches("release"));
         assert!(!f.matches("release@incremental"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "clean",
             "--doc",
             "--target",
@@ -809,7 +811,7 @@ mod tests {
         assert!(f.matches("x86_64-unknown-linux-musl/doc"));
         assert!(!f.matches("doc"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "build",
             "--release",
             "--target",
@@ -819,7 +821,7 @@ mod tests {
         assert!(f.matches("x86_64-unknown-linux-musl/release"));
         assert!(f.matches("release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args([
+        let (f, clean) = requested_restore(&cargo(&[
             "zigbuild",
             "--release",
             "--target",
@@ -829,10 +831,49 @@ mod tests {
         assert!(f.matches("aarch64-unknown-linux-gnu/release"));
         assert!(!f.matches("aarch64-unknown-linux-gnu.2.17/release"));
 
-        let (f, clean) = requested_restore(Command::new("cargo").args(["test", "--doc"]));
+        let (f, clean) = requested_restore(&cargo(&["test", "--doc"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
         assert!(!f.matches("doc"));
+    }
+
+    #[test]
+    fn incremental_disabled_skips_incremental_bucket_except_clean() {
+        let mut build_off = Command::new("cargo");
+        build_off.env("CARGO_INCREMENTAL", "0").args(["build"]);
+        let (f, clean) = requested_restore(&build_off);
+        assert_eq!(clean, CleanAction::None);
+        assert!(f.matches("debug"));
+        assert!(!f.matches("debug@incremental"));
+
+        let mut test_off = Command::new("cargo");
+        test_off
+            .env("CARGO_INCREMENTAL", "0")
+            .args(["test", "--lib"]);
+        let (f, clean) = requested_restore(&test_off);
+        assert_eq!(clean, CleanAction::None);
+        assert!(f.matches("debug"));
+        assert!(!f.matches("debug@incremental"));
+
+        let mut clean_off = Command::new("cargo");
+        clean_off.env("CARGO_INCREMENTAL", "0").args([
+            "clean",
+            "--target",
+            "x86_64-unknown-linux-musl",
+        ]);
+        let (f, clean) = requested_restore(&clean_off);
+        assert_eq!(clean, CleanAction::DropMatching);
+        assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
+
+        let mut build_on = Command::new("cargo");
+        build_on.env("CARGO_INCREMENTAL", "1").args(["build"]);
+        let (f, _) = requested_restore(&build_on);
+        assert!(f.matches("debug@incremental"));
+
+        let mut build_unset = Command::new("cargo");
+        build_unset.env_remove("CARGO_INCREMENTAL").args(["build"]);
+        let (f, _) = requested_restore(&build_unset);
+        assert!(f.matches("debug@incremental"));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::{
         available_space, clone_or_copy, enable_ntfs_compression, ensure_dir, ensure_regular,
         is_lock_held, is_plain_dir, try_open_lock_exclusive,
     },
+    layout,
     lockfile::{lock_all_fingerprints, lock_overlap, verified_lock_package_map},
     pack::{self, SlotArchive},
     pool::PoolIndex,
@@ -56,24 +57,6 @@ fn pkg_matches_wanted(
         .is_some_and(|fps| fps.iter().any(|fp| wanted_fps.contains(fp)))
 }
 
-pub(crate) fn is_unit_hash(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn split_pkg_hash(name: &str) -> Option<(&str, &str)> {
-    let (pkg, hash) = name.rsplit_once('-')?;
-    if is_unit_hash(hash) && !pkg.is_empty() {
-        Some((pkg, hash))
-    } else {
-        None
-    }
-}
-
-fn file_hash(filename: &str) -> Option<&str> {
-    let stem = filename.split('.').next().unwrap_or(filename);
-    split_pkg_hash(stem).map(|(_, hash)| hash)
-}
-
 fn insert_pkg_names(set: &mut HashSet<String>, pkg: &str) {
     set.insert(pkg.to_owned());
     set.insert(pkg.replace('-', "_"));
@@ -85,10 +68,6 @@ fn normalized_members(members: &HashSet<String>) -> HashSet<String> {
         insert_pkg_names(&mut set, m);
     }
     set
-}
-
-fn is_build_script_file(name: &str) -> bool {
-    name.starts_with("run-build-script-") || name.starts_with("build-script-")
 }
 
 fn detach_external_links(subset: &mut pack::Archive) -> u64 {
@@ -121,8 +100,8 @@ fn extract_safe_hash_packages(
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some("build"), Some(pkg), Some(hash), Some(sub))
                 if !pkg.is_empty()
-                    && is_unit_hash(hash)
-                    && matches!(sub, "out" | "fingerprint" | "run" | "artifact") =>
+                    && layout::is_unit_hash(hash)
+                    && layout::is_v2_unit_subdir(sub) =>
             {
                 if matches!(sub, "run" | "artifact") {
                     blocked_hashes.insert(hash.to_owned());
@@ -130,7 +109,7 @@ fn extract_safe_hash_packages(
                 } else if sub == "fingerprint"
                     && let Some(file) = parts.next()
                 {
-                    if !e.hash.is_empty() && is_build_script_file(file) {
+                    if !e.hash.is_empty() && layout::is_build_script_fingerprint(file) {
                         blocked_hashes.insert(hash.to_owned());
                         insert_pkg_names(&mut blocked_pkgs, pkg);
                     } else if members.contains(pkg) || members.contains(&pkg.replace('-', "_")) {
@@ -140,15 +119,15 @@ fn extract_safe_hash_packages(
                     }
                 }
             }
-            (Some("build"), Some(dir), third, _) if !third.is_some_and(is_unit_hash) => {
-                if let Some((pkg, hash)) = split_pkg_hash(dir) {
+            (Some("build"), Some(dir), third, _) if !third.is_some_and(layout::is_unit_hash) => {
+                if let Some((pkg, hash)) = layout::split_pkg_hash(dir) {
                     blocked_hashes.insert(hash.to_owned());
                     insert_pkg_names(&mut blocked_pkgs, pkg);
                 }
             }
             (Some(".fingerprint"), Some(dir), Some(file), None) => {
-                if let Some((pkg, hash)) = split_pkg_hash(dir) {
-                    if !e.hash.is_empty() && is_build_script_file(file) {
+                if let Some((pkg, hash)) = layout::split_pkg_hash(dir) {
+                    if !e.hash.is_empty() && layout::is_build_script_fingerprint(file) {
                         blocked_hashes.insert(hash.to_owned());
                         insert_pkg_names(&mut blocked_pkgs, pkg);
                     } else if members.contains(pkg) || members.contains(&pkg.replace('-', "_")) {
@@ -196,7 +175,7 @@ pub(crate) fn extract_safe_crates_from_entries(
         let mut parts = name.split('/');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(".fingerprint"), Some(dir), _, _) => {
-                if let Some((pkg, hash)) = split_pkg_hash(dir)
+                if let Some((pkg, hash)) = layout::split_pkg_hash(dir)
                     && safe_hashes.contains(hash)
                 {
                     hash_to_dir
@@ -210,8 +189,8 @@ pub(crate) fn extract_safe_crates_from_entries(
             }
             (Some("build"), Some(pkg), Some(hash), Some(sub))
                 if !pkg.is_empty()
-                    && is_unit_hash(hash)
-                    && matches!(sub, "out" | "fingerprint")
+                    && layout::is_unit_hash(hash)
+                    && layout::is_v2_packable_unit_subdir(sub)
                     && safe_hashes.contains(hash) =>
             {
                 let key = format!("{pkg}/{hash}");
@@ -226,7 +205,7 @@ pub(crate) fn extract_safe_crates_from_entries(
     for (name, e) in entries {
         let mut parts = name.split('/');
         if let (Some("deps"), Some(file), None) = (parts.next(), parts.next(), parts.next())
-            && let Some(hash) = file_hash(file)
+            && let Some(hash) = layout::file_hash(file)
             && let Some(dir) = hash_to_dir.get(hash)
             && let Some(slot) = out.get_mut(dir)
         {
@@ -271,7 +250,7 @@ fn extract_safe_live_crates(
                     let Some(hash) = unit
                         .file_name()
                         .to_str()
-                        .filter(|h| is_unit_hash(h))
+                        .filter(|h| layout::is_unit_hash(h))
                         .map(str::to_owned)
                     else {
                         continue;
@@ -309,7 +288,11 @@ fn extract_safe_live_crates(
                             if inner.path().symlink_metadata().is_ok_and(|m| m.is_file()) {
                                 has_fp_file = true;
                             }
-                            if inner.file_name().to_str().is_some_and(is_build_script_file) {
+                            if inner
+                                .file_name()
+                                .to_str()
+                                .is_some_and(layout::is_build_script_fingerprint)
+                            {
                                 has_build_script = true;
                                 break;
                             }
@@ -323,7 +306,7 @@ fn extract_safe_live_crates(
                     }
                 }
             }
-            if !saw_v2 && let Some((pkg, hash)) = split_pkg_hash(&name) {
+            if !saw_v2 && let Some((pkg, hash)) = layout::split_pkg_hash(&name) {
                 blocked_hashes.insert(hash.to_owned());
                 insert_pkg_names(&mut blocked_pkgs, pkg);
             }
@@ -337,7 +320,7 @@ fn extract_safe_live_crates(
             let entry = entry?;
             let path = entry.path();
             let dir_name = entry.file_name();
-            let Some((pkg, hash)) = dir_name.to_str().and_then(split_pkg_hash) else {
+            let Some((pkg, hash)) = dir_name.to_str().and_then(layout::split_pkg_hash) else {
                 continue;
             };
             if members.contains(pkg) || members.contains(&pkg.replace('-', "_")) {
@@ -348,7 +331,11 @@ fn extract_safe_live_crates(
             if is_plain_dir(&path) {
                 for inner in fs::read_dir(&path)? {
                     let inner = inner?;
-                    if inner.file_name().to_str().is_some_and(is_build_script_file) {
+                    if inner
+                        .file_name()
+                        .to_str()
+                        .is_some_and(layout::is_build_script_fingerprint)
+                    {
                         has_build_script = true;
                         break;
                     }
@@ -377,10 +364,12 @@ fn extract_safe_live_crates(
 fn path_hash(rel: &str) -> Option<&str> {
     let mut parts = rel.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(".fingerprint"), Some(dir), _, _) => split_pkg_hash(dir).map(|(_, h)| h),
-        (Some("deps"), Some(file), None, None) => file_hash(file),
+        (Some(".fingerprint"), Some(dir), _, _) => layout::split_pkg_hash(dir).map(|(_, h)| h),
+        (Some("deps"), Some(file), None, None) => layout::file_hash(file),
         (Some("build"), Some(pkg), Some(hash), Some(sub))
-            if !pkg.is_empty() && is_unit_hash(hash) && matches!(sub, "out" | "fingerprint") =>
+            if !pkg.is_empty()
+                && layout::is_unit_hash(hash)
+                && layout::is_v2_packable_unit_subdir(sub) =>
         {
             Some(hash)
         }
@@ -399,7 +388,7 @@ fn existing_fingerprint_dirs(dest_profile: &Path) -> (HashSet<String>, HashSet<S
     if let Ok(entries) = fs::read_dir(fp_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && let Some((_, hash)) = split_pkg_hash(name)
+                && let Some((_, hash)) = layout::split_pkg_hash(name)
             {
                 dirs.insert(name.to_owned());
                 hashes.insert(hash.to_owned());
@@ -421,7 +410,7 @@ fn existing_fingerprint_dirs(dest_profile: &Path) -> (HashSet<String>, HashSet<S
                     let Some(hash) = unit
                         .file_name()
                         .to_str()
-                        .filter(|h| is_unit_hash(h))
+                        .filter(|h| layout::is_unit_hash(h))
                         .map(str::to_owned)
                     else {
                         continue;
@@ -1367,6 +1356,34 @@ mod tests {
             dest.join("build/ext_dep/aaaaaaaaaaaaaaaa/fingerprint/lib-ext_dep")
                 .is_file()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_layout_is_safely_skipped_for_seeding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src_profile = root.path().join("src/debug");
+        let unknown_file = src_profile.join("v3-units/pkg/0123456789abcdef/blob.bin");
+        fs::create_dir_all(unknown_file.parent().unwrap())?;
+        fs::write(&unknown_file, b"v3")?;
+
+        let members = HashSet::new();
+        assert!(extract_safe_live_crates(&src_profile, &members)?.is_empty());
+
+        let mut entries = pack::Archive::new();
+        entries.insert(
+            "v3-units/pkg/0123456789abcdef/blob.bin".to_owned(),
+            pack::Entry {
+                link: None,
+                hash: "a".repeat(64),
+                size: 2,
+                mtime: std::time::Duration::from_secs(1),
+                #[cfg(unix)]
+                mode: 0o644,
+            },
+        );
+        assert!(extract_safe_hash_packages(&entries, &members).is_empty());
+        assert!(extract_safe_crates_from_entries(&entries, &members).is_empty());
         Ok(())
     }
 }

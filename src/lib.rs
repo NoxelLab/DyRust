@@ -4,6 +4,7 @@ mod blob;
 mod cargo_home;
 mod display;
 mod fs_util;
+mod layout;
 mod lease;
 mod lockfile;
 mod metadata;

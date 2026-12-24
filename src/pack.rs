@@ -5,7 +5,7 @@ use crate::{
         is_plain_dir, read_json, remove_dir_all_safe, sync_if_ntfs_compressed, valid_key,
         write_json_atomic,
     },
-    scan,
+    layout, scan,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -21,8 +21,6 @@ pub(crate) const ROOT_BUCKET: &str = "_root";
 pub(crate) const INCREMENTAL_SUFFIX: &str = "@incremental";
 const ARCHIVE_VERSION: u32 = 2;
 const RACY_MARGIN: Duration = Duration::from_secs(2);
-const PROFILE_NAMES: [&str; 5] = ["debug", "release", "doc", "package", "tmp"];
-const CARGO_MARKERS: [&str; 5] = ["deps", ".fingerprint", "build", "incremental", "examples"];
 
 pub(crate) fn is_incremental_bucket(bucket: &str) -> bool {
     bucket.ends_with(INCREMENTAL_SUFFIX)
@@ -408,16 +406,12 @@ fn jobs() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
-fn has_cargo_marker(dir: &Path) -> bool {
-    CARGO_MARKERS.iter().any(|m| is_plain_dir(&dir.join(m)))
-}
-
 fn is_triple_container(
     dir: &Path,
     name: &str,
     known_buckets: Option<&BTreeMap<String, BucketManifest>>,
 ) -> Result<bool> {
-    if PROFILE_NAMES.contains(&name) || has_cargo_marker(dir) {
+    if layout::is_profile_name(name) || layout::has_cargo_marker(dir) {
         return Ok(false);
     }
     let prefix = format!("{name}/");
@@ -434,7 +428,13 @@ fn is_triple_container(
         if meta.is_file() {
             return Ok(false);
         }
-        if meta.is_dir() && (entry.file_name() == "doc" || has_cargo_marker(&entry.path())) {
+        if meta.is_dir()
+            && (entry
+                .file_name()
+                .to_str()
+                .is_some_and(layout::is_standard_profile)
+                || layout::has_cargo_marker(&entry.path()))
+        {
             has_child_profile = true;
         }
     }
@@ -998,69 +998,6 @@ pub(crate) fn freeze_external_buckets(
     Ok(stats)
 }
 
-fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
-    if unit_dir.join("run").symlink_metadata().is_ok() {
-        return true;
-    }
-    let fp_dir = unit_dir.join("fingerprint");
-    if !is_plain_dir(&fp_dir) {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(&fp_dir) else {
-        return true;
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with("run-build-script-"))
-    })
-}
-
-pub(crate) fn v2_packable_units(profile_root: &Path) -> HashSet<(String, String)> {
-    let mut units = HashSet::new();
-    let build_dir = profile_root.join("build");
-    if !is_plain_dir(&build_dir) {
-        return units;
-    }
-    let Ok(pkgs) = fs::read_dir(&build_dir) else {
-        return units;
-    };
-    for pkg in pkgs.flatten() {
-        let pkg_path = pkg.path();
-        if !is_plain_dir(&pkg_path) {
-            continue;
-        }
-        let Some(pkg_name) = pkg.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(hashes) = fs::read_dir(&pkg_path) else {
-            continue;
-        };
-        for unit in hashes.flatten() {
-            let Some(hash) = unit
-                .file_name()
-                .to_str()
-                .filter(|h| crate::seed::is_unit_hash(h))
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let unit_path = unit.path();
-            if !is_plain_dir(&unit_path) {
-                continue;
-            }
-            if (is_plain_dir(&unit_path.join("out"))
-                || is_plain_dir(&unit_path.join("fingerprint")))
-                && !is_v2_build_script_run_unit(&unit_path)
-            {
-                units.insert((pkg_name.clone(), hash));
-            }
-        }
-    }
-    units
-}
-
 fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> {
     let mut builder = SnapshotBuilder::default();
     ensure_dir(root)?;
@@ -1075,7 +1012,7 @@ fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> 
         }
         ensure_dir(&base)?;
         if sub == "build" {
-            let mut units: Vec<_> = v2_packable_units(root).into_iter().collect();
+            let mut units: Vec<_> = layout::v2_packable_units(root).into_iter().collect();
             if units.is_empty() {
                 continue;
             }
@@ -1117,7 +1054,7 @@ fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> 
                 && path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with("run-build-script-"))
+                    .is_some_and(layout::is_run_build_script_fingerprint)
             {
                 return Ok(());
             }
@@ -1861,6 +1798,54 @@ mod tests {
             fs::read(slot.join("target/debug/incremental/keep"))?,
             b"live"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn freeze_and_thaw_round_trip_unknown_layout_opaquely() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let debug_rel = "v3-units/pkg/blob.bin";
+        let release_rel = "v3-units/pkg/blob.bin";
+        let debug_bytes: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let release_bytes: Vec<u8> = (0..3072).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+
+        let debug_file = slot.join("target/debug").join(debug_rel);
+        let release_file = slot
+            .join("target/x86_64-unknown-linux-gnu/release")
+            .join(release_rel);
+        fs::create_dir_all(debug_file.parent().unwrap())?;
+        fs::create_dir_all(release_file.parent().unwrap())?;
+        fs::write(&debug_file, &debug_bytes)?;
+        fs::write(&release_file, &release_bytes)?;
+
+        let stats = freeze_slot_filtered(&slot, &objects, false)?;
+        assert_eq!(stats.buckets_packed, 2);
+        assert!(!debug_file.exists());
+        assert!(!release_file.exists());
+
+        let release_filter = RestoreFilter::Profiles {
+            profile: Some("release".to_owned()),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_owned()],
+            include_doc: false,
+            include_incremental: false,
+            include_host_for_targets: true,
+        };
+        thaw_slot(&slot, &objects, &release_filter)?;
+        assert_eq!(fs::read(&release_file)?, release_bytes);
+        assert!(!debug_file.exists());
+
+        let debug_filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: false,
+            include_host_for_targets: true,
+        };
+        thaw_slot(&slot, &objects, &debug_filter)?;
+        assert_eq!(fs::read(&debug_file)?, debug_bytes);
         Ok(())
     }
 }

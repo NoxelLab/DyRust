@@ -11,6 +11,8 @@ use std::path::Path;
 const RAW: &[u8] = b"DyRaw01\0";
 const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 const TEMP: &str = ".dyrust-blob-";
+const SMALL_IO_BUF: usize = 16 * 1024;
+const LARGE_IO_BUF: usize = 128 * 1024;
 
 pub(crate) fn cleanup_temps(dir: &Path) -> Result<()> {
     for item in fs::read_dir(dir)? {
@@ -156,7 +158,7 @@ fn classify_blob_io_err(err: io::Error) -> BlobCheck {
 
 fn hash_stream_checked(input: &mut impl Read) -> Result<(String, u64), BlobCheck> {
     let mut hash = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = vec![0u8; LARGE_IO_BUF];
     let mut total = 0u64;
     loop {
         match input.read(&mut buf) {
@@ -271,9 +273,31 @@ fn decode(dir: &Path, key: &str, size: u64, output: &mut impl Write) -> Result<(
     Ok(())
 }
 
-fn copy_hashed(input: &mut impl Read, output: &mut impl Write, mut left: u64) -> Result<String> {
+fn copy_hashed(input: &mut impl Read, output: &mut impl Write, left: u64) -> Result<String> {
+    if left == 0 {
+        let mut trail = [0u8; 1];
+        ensure!(input.read(&mut trail)? == 0, "file exceeds expected size");
+        return Ok(hex::encode(Sha256::new().finalize()));
+    }
+    if left <= SMALL_IO_BUF as u64 {
+        let mut buf = [0u8; SMALL_IO_BUF];
+        copy_hashed_with_buf(input, output, left, &mut buf)
+    } else {
+        let buf_len = usize::try_from(left)
+            .unwrap_or(LARGE_IO_BUF)
+            .min(LARGE_IO_BUF);
+        let mut buf = vec![0u8; buf_len];
+        copy_hashed_with_buf(input, output, left, &mut buf)
+    }
+}
+
+fn copy_hashed_with_buf(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    mut left: u64,
+    buf: &mut [u8],
+) -> Result<String> {
     let mut hash = Sha256::new();
-    let mut buf = [0; 32 * 1024];
     while left != 0 {
         let n = left.min(buf.len() as u64) as usize;
         input.read_exact(&mut buf[..n])?;

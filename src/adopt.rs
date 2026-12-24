@@ -4,7 +4,7 @@ use crate::{
         canonical_path_string, is_plain, is_plain_dir, now_secs, open_lock_existing,
         remove_dir_all_safe, strip_trailing_sep, try_open_lock_exclusive, write_json_atomic,
     },
-    lockfile, pack, scan,
+    layout, lockfile, pack, scan,
     store::{Meta, Store, slot_staging_dir},
 };
 use anyhow::{Context, Result};
@@ -29,19 +29,6 @@ const SKIP_DIRS: [&str; 9] = [
     "target",
 ];
 
-const ADOPTABLE_SUBDIRS: [&str; 6] = [
-    "deps",
-    "build",
-    ".fingerprint",
-    "incremental",
-    "examples",
-    "native",
-];
-
-const PACKABLE_SUBDIRS: [&str; 5] = ["deps", ".fingerprint", "incremental", "examples", "native"];
-
-const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
-
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct DiscoveredProject {
     pub project: PathBuf,
@@ -52,22 +39,6 @@ pub(crate) struct DiscoveredProject {
     pub last_modified: u64,
     pub idle_days: u64,
     pub profiles: Vec<String>,
-}
-
-fn is_cargo_target(dir: &Path) -> bool {
-    [
-        "CACHEDIR.TAG",
-        ".rustc_info.json",
-        "debug",
-        "release",
-        "doc",
-    ]
-    .iter()
-    .any(|m| {
-        dir.join(m)
-            .symlink_metadata()
-            .is_ok_and(|meta| is_plain(&meta))
-    })
 }
 
 fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
@@ -108,7 +79,7 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
         let v2_units = if is_doc {
             HashSet::new()
         } else {
-            pack::v2_packable_units(root)
+            layout::v2_packable_units(root)
         };
         let has_packable = is_doc || !bucket_subdirs(bucket, root).is_empty();
         pack::walk(root, |path, meta| {
@@ -129,28 +100,20 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
                 .ok()
                 .and_then(|rel| rel.components().next())
                 .and_then(|c| c.as_os_str().to_str());
-            let adopt =
-                has_packable && (is_doc || top.is_some_and(|t| ADOPTABLE_SUBDIRS.contains(&t)));
+            let adopt = has_packable
+                && (is_doc || top.is_some_and(|t| layout::ADOPTABLE_SUBDIRS.contains(&t)));
             if adopt && seen_adopt.insert(id) {
                 adoptable = adoptable.saturating_add(meta.len());
             }
-            let v2_pack = if !is_doc {
-                path.strip_prefix(root).ok().is_some_and(|rel| {
-                    let mut comps = rel.components().filter_map(|c| c.as_os_str().to_str());
-                    match (comps.next(), comps.next(), comps.next(), comps.next()) {
-                        (Some("build"), Some(pkg), Some(hash), Some(sub)) => {
-                            sub != ".lock"
-                                && sub != "run"
-                                && v2_units.contains(&(pkg.to_owned(), hash.to_owned()))
-                        }
-                        _ => false,
-                    }
-                })
-            } else {
-                false
-            };
+            let v2_pack = !is_doc
+                && path
+                    .strip_prefix(root)
+                    .ok()
+                    .is_some_and(|rel| layout::is_v2_packable_rel_path(rel, &v2_units));
             let pack = has_packable
-                && (is_doc || top.is_some_and(|t| PACKABLE_SUBDIRS.contains(&t)) || v2_pack);
+                && (is_doc
+                    || top.is_some_and(|t| layout::PACKABLE_SUBDIRS.contains(&t))
+                    || v2_pack);
             if pack && seen_pack.insert(id) {
                 packable = packable.saturating_add(meta.len());
             }
@@ -186,7 +149,7 @@ pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<Discov
             .symlink_metadata()
             .is_ok_and(|m| is_plain(&m) && m.is_file())
             && is_plain_dir(&target)
-            && is_cargo_target(&target);
+            && layout::is_cargo_target_dir(&target);
         if is_project
             && let Ok((total_bytes, adoptable_bytes, packable_bytes, last_modified, profiles)) =
                 measure_target(&target)
@@ -239,12 +202,12 @@ fn bucket_subdirs(bucket: &str, root: &Path) -> Vec<String> {
     if bucket == "doc" || bucket.ends_with("/doc") {
         return vec![String::new()];
     }
-    let mut subdirs: Vec<String> = PACKABLE_SUBDIRS
+    let mut subdirs: Vec<String> = layout::PACKABLE_SUBDIRS
         .iter()
         .filter(|s| is_plain_dir(&root.join(s)))
         .map(|s| (*s).to_owned())
         .collect();
-    if !pack::v2_packable_units(root).is_empty() {
+    if !layout::v2_packable_units(root).is_empty() {
         subdirs.push("build".to_owned());
     }
     subdirs
@@ -260,7 +223,7 @@ fn remove_adopted_subdirs(buckets: &[(String, PathBuf)]) -> Result<()> {
             }
             continue;
         }
-        for sub in ADOPTABLE_SUBDIRS {
+        for sub in layout::ADOPTABLE_SUBDIRS {
             let dir = root.join(sub);
             if dir.try_exists()? {
                 pack::walk(&dir, |_, _| Ok(()))?;
@@ -336,7 +299,7 @@ fn acquire_cargo_locks(
         if !checked.insert(dir.to_owned()) {
             continue;
         }
-        for name in CARGO_LOCK_FILES {
+        for name in layout::CARGO_LOCK_FILES {
             let lock_path = dir.join(name);
             if name == ".cargo-lock" && locked_cargo_lock.contains(&lock_path) {
                 continue;
@@ -357,7 +320,7 @@ fn acquire_cargo_locks(
 
 pub(crate) fn target_is_locked(target: &Path) -> Result<bool> {
     for dir in lock_candidate_dirs(target)? {
-        for name in CARGO_LOCK_FILES {
+        for name in layout::CARGO_LOCK_FILES {
             let lock_path = dir.join(name);
             if !lock_path.try_exists()? {
                 continue;
@@ -544,7 +507,7 @@ fn adopt_project(
                 }
                 continue;
             }
-            for sub in ADOPTABLE_SUBDIRS {
+            for sub in layout::ADOPTABLE_SUBDIRS {
                 let dir = root.join(sub);
                 if dir.try_exists()? {
                     pack::walk(&dir, |_, _| Ok(()))?;
