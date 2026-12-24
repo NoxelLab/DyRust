@@ -10,6 +10,7 @@ readme = "README.md"
 keywords = ["cargo", "disk-usage", "storage", "compression", "deduplication"]
 categories = ["development-tools::build-utils", "filesystem", "compression"]
 description = "Inspect Cargo disk usage, deduplicate and compress idle build artifacts, and restore them automatically"
+exclude = [".antigravityignore"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/dyrust-v{ version }-{ target }.tar.gz"

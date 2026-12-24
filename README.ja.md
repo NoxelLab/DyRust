@@ -14,7 +14,29 @@ Rust での開発時に増えがちなディスク使用量を 62〜90% 削減�
 
 ## インストール
 
-Git から直接インストールします（ビルドには Rust 1.88 以降と MSVC / gcc / clang が必要）:
+### プリビルドバイナリ（GitHub Releases）
+
+[GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest) から環境に合ったアーカイブ（`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` / `x86_64-pc-windows-msvc` / `aarch64-apple-darwin` / `x86_64-apple-darwin`）と `SHA256SUMS.txt` を取得し、チェックサムを検証します:
+
+```sh
+# Linux / macOS
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+### `cargo-binstall`
+
+```sh
+cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+```
+
+### ソースからビルド
+
+ビルドには Rust 1.88 以降と MSVC / gcc / clang が必要です:
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust

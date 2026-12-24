@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2026-12-24
+
+- Support Cargo 1.100 build-dir layout v2 alongside layout v1, centralize layout detection in `src/layout.rs`, and fall back to opaque profile packing for unknown layouts.
+- Skip restoring `@incremental` buckets when `CARGO_INCREMENTAL=0`, adapt blob I/O buffer sizes to file size, and harden short flag clusters, `clean --doc`/`--workspace`, pool budget enforcement, adoption incremental splitting, and PowerShell cross-module hook scoping.
 
 - Inspect Cargo output sizes, duplicate files, `CARGO_HOME` caches, and managed storage savings with read-only `status` command.
 - Add `dyrust scan` to discover Cargo projects and non-destructively adopt idle intermediate directories (`--pack --apply`) while keeping final binaries intact and skipping active builds.

@@ -14,7 +14,29 @@ Logical file sizes across 2–3 workspace copies (including final outputs), meas
 
 ## Install
 
-Install from Git (requires Rust 1.88+ and a C toolchain: MSVC, gcc, or clang):
+### Prebuilt binaries (GitHub Releases)
+
+Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest):
+
+```sh
+# Linux / macOS
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+### `cargo-binstall`
+
+```sh
+cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+```
+
+### Build from source
+
+Requires Rust 1.88+ and a C toolchain (MSVC, gcc, or clang):
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust

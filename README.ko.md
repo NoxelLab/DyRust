@@ -14,7 +14,29 @@ Rust 개발 중에 쉽게 불어나는 디스크 용량을 62–90% 줄입니다
 
 ## 설치
 
-Git에서 바로 설치합니다(빌드에는 Rust 1.88 이상과 MSVC / gcc / clang 필요):
+### 사전 빌드된 바이너리 (GitHub Releases)
+
+[GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest)에서 플랫폼에 맞는 아카이브(`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` / `x86_64-pc-windows-msvc` / `aarch64-apple-darwin` / `x86_64-apple-darwin`)와 `SHA256SUMS.txt`를 내려받아 체크섬을 확인합니다:
+
+```sh
+# Linux / macOS
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+### `cargo-binstall`
+
+```sh
+cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+```
+
+### 소스에서 빌드
+
+빌드에는 Rust 1.88 이상과 MSVC / gcc / clang이 필요합니다:
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust

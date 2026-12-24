@@ -14,7 +14,29 @@ DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压�
 
 ## 安装
 
-直接从 Git 安装（构建需要 Rust 1.88+ 和 MSVC / gcc / clang）：
+### 预编译二进制文件（GitHub Releases）
+
+从 [GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest) 下载对应平台的归档（`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` / `x86_64-pc-windows-msvc` / `aarch64-apple-darwin` / `x86_64-apple-darwin`）和 `SHA256SUMS.txt`，并校验哈希:
+
+```sh
+# Linux / macOS
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\dyrust-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+```
+
+### `cargo-binstall`
+
+```sh
+cargo binstall --git https://github.com/NoxelLab/DyRust dyrust-cli
+```
+
+### 从源码构建
+
+构建需要 Rust 1.88+ 和 MSVC / gcc / clang:
 
 ```sh
 cargo install --locked --git https://github.com/NoxelLab/DyRust
