@@ -197,7 +197,7 @@ pub(crate) fn storage_base() -> Result<PathBuf> {
         .join(".dyrust/storage"))
 }
 
-fn free_space_for(path: &Path) -> Option<u64> {
+pub(crate) fn free_space_for(path: &Path) -> Option<u64> {
     path.ancestors()
         .find(|p| p.exists())
         .and_then(|p| available_space(p).ok())
@@ -231,6 +231,10 @@ pub(crate) fn inspect_readonly(settings: &settings::Settings) -> Result<Value> {
             "settings": settings.report(policy.enabled),
             "free_before_bytes": free_space_for(&root),
             "total_logical_bytes": 0,
+            "before_disk_bytes": 0,
+            "archive_objects_bytes": 0,
+            "pool_objects_bytes": 0,
+            "pool_only_objects_bytes": 0,
             "saved_bytes": 0,
             "saved_percent": 0.0,
             "pool_crates": 0,
@@ -842,11 +846,14 @@ impl Store {
         let slots = self.inventories()?;
         let mut plans = vec![];
         let mut summary = vec![];
-        let stored = pack::size(&self.objects)?;
-        let quarantined = pack::size(&self.root.join("quarantine"))?;
+        let (stored, stored_disk) = pack::size_pair(&self.objects)?;
+        let (quarantined, quarantined_disk) = pack::size_pair(&self.root.join("quarantine"))?;
         let mut usage = stored.saturating_add(quarantined);
+        let mut usage_disk = stored_disk.saturating_add(quarantined_disk);
         let mut total_logical = 0u64;
         let mut refs = BTreeMap::<String, usize>::new();
+        let mut pool_hashes = HashSet::<String>::new();
+        let mut archive_hashes = HashSet::<String>::new();
         let mut pool = if opts.prune || opts.apply {
             PoolIndex::load(&self.root)?
         } else {
@@ -855,6 +862,7 @@ impl Store {
         for item in pool.profiles.values().flat_map(BTreeMap::values) {
             for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
                 *refs.entry(e.hash.clone()).or_default() += 1;
+                pool_hashes.insert(e.hash.clone());
             }
         }
         let mut idle: Vec<IdleSlot<'_>> = vec![];
@@ -873,16 +881,17 @@ impl Store {
                 .filter(|e| !e.hash.is_empty())
             {
                 *refs.entry(item.hash.clone()).or_default() += 1;
+                archive_hashes.insert(item.hash.clone());
             }
             let is_protected = Some(path.as_path()) == opts.protected;
             let slot_busy =
                 meta.running || (!is_protected && is_lock_held(&path.join("lease.lock")));
             let active = slot_busy || is_protected;
-            let unpacked_bytes = if slot_busy {
+            let (unpacked_bytes, unpacked_disk_bytes) = if slot_busy {
                 busy += 1;
-                pack::size(&path.join("target")).unwrap_or(meta.bytes)
+                pack::size_pair(&path.join("target")).unwrap_or((meta.bytes, meta.bytes))
             } else {
-                pack::size(&path.join("target"))?
+                pack::size_pair(&path.join("target"))?
             };
             let packed_logical_bytes = archive.as_ref().map_or(0, SlotArchive::logical_bytes);
             let logical_bytes = unpacked_bytes.saturating_add(packed_logical_bytes);
@@ -898,6 +907,7 @@ impl Store {
             };
             let orphaned = project_missing(&meta.project);
             usage = usage.saturating_add(unpacked_bytes);
+            usage_disk = usage_disk.saturating_add(unpacked_disk_bytes);
             total_logical = total_logical.saturating_add(logical_bytes);
             summary.push(json!({
                 "project": meta.project,
@@ -909,6 +919,7 @@ impl Store {
                 "packed_profiles": packed_profiles,
                 "unpacked_profiles": unpacked_profiles,
                 "bytes": unpacked_bytes,
+                "disk_bytes": unpacked_disk_bytes,
                 "logical_bytes": logical_bytes,
                 "seeded_bytes": meta.seeded_bytes,
                 "last_used": meta.last_used,
@@ -1150,6 +1161,32 @@ impl Store {
             report_pool_crates = updated_pool.crate_count();
             report_pool_logical = updated_pool.total_logical_bytes();
         }
+        let mut archive_objects_bytes = 0u64;
+        let mut pool_objects_bytes = 0u64;
+        let mut pool_only_objects_bytes = 0u64;
+        for hash in archive_hashes.union(&pool_hashes) {
+            if !valid_key(hash) {
+                continue;
+            }
+            let Ok(meta) = self.objects.join(hash).symlink_metadata() else {
+                continue;
+            };
+            if !is_plain(&meta) || !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let in_archive = archive_hashes.contains(hash);
+            let in_pool = pool_hashes.contains(hash);
+            if in_archive {
+                archive_objects_bytes = archive_objects_bytes.saturating_add(len);
+            }
+            if in_pool {
+                pool_objects_bytes = pool_objects_bytes.saturating_add(len);
+                if !in_archive {
+                    pool_only_objects_bytes = pool_only_objects_bytes.saturating_add(len);
+                }
+            }
+        }
         Ok(json!({
             "root": self.root,
             "policy": self.policy,
@@ -1157,10 +1194,14 @@ impl Store {
             "active_excluded": busy,
             "quarantine_bytes": quarantined,
             "before_bytes": usage,
+            "before_disk_bytes": usage_disk,
             "total_logical_bytes": total_logical,
             "saved_bytes": saved_bytes,
             "saved_percent": saved_percent,
             "objects_bytes": stored,
+            "archive_objects_bytes": archive_objects_bytes,
+            "pool_objects_bytes": pool_objects_bytes,
+            "pool_only_objects_bytes": pool_only_objects_bytes,
             "pool_crates": report_pool_crates,
             "pool_logical_bytes": report_pool_logical,
             "free_before_bytes": free,
@@ -2362,6 +2403,76 @@ mod tests {
         })?;
         let updated: Meta = read_json(&slot.join("meta.json"))?;
         assert_eq!(updated.bytes, 512);
+        Ok(())
+    }
+
+    #[test]
+    fn collect_reports_pool_only_objects_and_disk_bytes() -> Result<()> {
+        let (_temp, store) = temp_store()?;
+        let proj = store.root.join("app");
+        fs::create_dir_all(&proj)?;
+        let lock_path = proj.join("Cargo.lock");
+        fs::write(
+            &lock_path,
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111\"\n",
+        )?;
+        let lock_hash = crate::fs_util::sha256_file(&lock_path, 1 << 20)?.unwrap();
+
+        let src = proj.join("libfoo.rlib");
+        let payload = vec![42u8; 4096];
+        fs::write(&src, &payload)?;
+        let key = blob::publish_file(&store.objects, &src, payload.len() as u64)?;
+        let obj_len = fs::metadata(store.objects.join(&key))?.len();
+
+        let mut entries = BTreeMap::new();
+        let fp = "0123456789abcdef";
+        entries.insert(
+            format!(".fingerprint/foo-{fp}/lib-foo"),
+            pack::Entry {
+                link: None,
+                hash: key.clone(),
+                size: payload.len() as u64,
+                mtime: std::time::Duration::from_secs(1),
+                #[cfg(unix)]
+                mode: 0o644,
+            },
+        );
+        entries.insert(
+            format!("deps/libfoo-{fp}.rlib"),
+            pack::Entry {
+                link: None,
+                hash: key,
+                size: payload.len() as u64,
+                mtime: std::time::Duration::from_secs(1),
+                #[cfg(unix)]
+                mode: 0o644,
+            },
+        );
+        let mut archive = SlotArchive::empty();
+        archive.buckets.insert(
+            "debug".into(),
+            pack::BucketManifest {
+                logical_bytes: (payload.len() * 2) as u64,
+                entries,
+            },
+        );
+        let mut meta = Meta::new(
+            proj.clone(),
+            proj.join("target").to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.workspace_members = vec!["app".into()];
+        meta.lock_hash = Some(lock_hash);
+        meta.toolchain_key = Some("0123456789abcdef".into());
+        assert!(store.harvest_archive_to_pool(&archive, &meta)?);
+
+        let report = store.collect(CollectOpts::default())?;
+        assert_eq!(report["archive_objects_bytes"], 0);
+        assert_eq!(report["pool_objects_bytes"], obj_len);
+        assert_eq!(report["pool_only_objects_bytes"], obj_len);
+        let before = report["before_bytes"].as_u64().unwrap();
+        let disk = report["before_disk_bytes"].as_u64().unwrap();
+        assert!(disk <= before);
         Ok(())
     }
 }

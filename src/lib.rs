@@ -359,6 +359,40 @@ fn execute(command: CommandKind) -> Result<i32> {
                     "{}",
                     display::render(display::ReportKind::Status, &root, &managed)
                 );
+                let env_storage_set =
+                    std::env::var_os("DYRUST_STORAGE_DIR").is_some_and(|v| !v.is_empty());
+                let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let cargo_target_bytes = cargo_target_dir.as_deref().and_then(|td| {
+                    let needle = fs_util::strip_trailing_sep(td)
+                        .canonicalize()
+                        .unwrap_or_else(|_| fs_util::strip_trailing_sep(td));
+                    target_report
+                        .as_ref()?
+                        .get("roots")?
+                        .as_array()?
+                        .iter()
+                        .find(|r| {
+                            r["path"].as_str().is_some_and(|p| {
+                                let rp = std::path::Path::new(p);
+                                rp == needle || rp.canonicalize().ok().as_deref() == Some(&needle)
+                            })
+                        })
+                        .and_then(|r| r["totals"]["bytes"].as_u64())
+                });
+                let home = cargo_home::cargo_home_dir();
+                for hint in display::storage_hints(
+                    &root,
+                    managed["free_before_bytes"].as_u64(),
+                    managed["policy"]["min_free_space"].as_u64(),
+                    env_storage_set,
+                    home.as_deref(),
+                    cargo_target_dir.as_deref(),
+                    cargo_target_bytes,
+                ) {
+                    println!("{hint}");
+                }
             }
             Ok(0)
         }

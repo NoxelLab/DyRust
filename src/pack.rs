@@ -1,9 +1,8 @@
 use crate::{
     blob,
     fs_util::{
-        available_space, enable_ntfs_compression, ensure_dir, ensure_regular, is_plain,
-        is_plain_dir, read_json, remove_dir_all_safe, sync_if_ntfs_compressed, valid_key,
-        write_json_atomic,
+        available_space, enable_ntfs_compression, ensure_dir, ensure_regular, file_disk_bytes,
+        is_plain, is_plain_dir, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
     },
     layout, scan,
 };
@@ -320,18 +319,26 @@ pub(crate) fn walk(
 }
 
 pub(crate) fn size(root: &Path) -> Result<u64> {
+    Ok(size_pair(root)?.0)
+}
+
+pub(crate) fn size_pair(root: &Path) -> Result<(u64, u64)> {
     if !root.try_exists()? {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut seen = HashSet::new();
-    let mut unique = 0u64;
+    let mut logical = 0u64;
+    let mut disk = 0u64;
     walk(root, |path, meta| {
         if meta.is_file() && seen.insert(scan::identity(path, meta)?) {
-            unique = unique.checked_add(meta.len()).context("size overflow")?;
+            logical = logical.checked_add(meta.len()).context("size overflow")?;
+            disk = disk
+                .checked_add(file_disk_bytes(path, meta))
+                .context("size overflow")?;
         }
         Ok(())
     })?;
-    Ok(unique)
+    Ok((logical, disk))
 }
 
 pub(crate) fn cold_size(
@@ -1150,12 +1157,15 @@ pub(crate) fn thaw_slot(
     let target = slot.join("target");
     let mut staged = Vec::with_capacity(selected.len());
     for bucket in &selected {
-        let manifest = slot_archive.buckets.get(bucket).unwrap();
         let tmp = staging_dir(slot)?;
         enable_ntfs_compression(tmp.path());
-        restore_files(tmp.path(), objects, manifest.entries.clone())?;
         staged.push((bucket.clone(), tmp));
     }
+    let batch: Vec<(&Path, &Archive)> = staged
+        .iter()
+        .map(|(bucket, tmp)| (tmp.path(), &slot_archive.buckets[bucket].entries))
+        .collect();
+    restore_staged_buckets(&batch, objects)?;
     let mut index = HashIndex::load(slot);
     let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut restored_names = Vec::new();
@@ -1328,41 +1338,54 @@ pub(crate) fn thaw_slot(
     Ok(restored_names)
 }
 
-pub(crate) fn restore_files(root: &Path, objects: &Path, entries: Archive) -> Result<()> {
+pub(crate) fn restore_staged_buckets(buckets: &[(&Path, &Archive)], objects: &Path) -> Result<()> {
     let mut links = Vec::new();
-    for (name, e) in &entries {
-        if let Some(alias) = &e.link {
-            let original = entries.get(alias).context("missing hard link source")?;
-            ensure!(
-                original.link.is_none()
-                    && !e.hash.is_empty()
-                    && original.hash == e.hash
-                    && original.size == e.size
-                    && original.mtime == e.mtime,
-                "invalid archive hard link"
-            );
-            #[cfg(unix)]
-            ensure!(
-                original.mode == e.mode,
-                "inconsistent hard link permissions"
-            );
-            links.push((root.join(relative(alias)?), root.join(relative(name)?)));
-        }
-    }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for (name, e) in entries {
-        if e.link.is_some() {
-            continue;
+    for (root, entries) in buckets {
+        for (name, e) in *entries {
+            if let Some(alias) = &e.link {
+                let original = entries.get(alias).context("missing hard link source")?;
+                ensure!(
+                    original.link.is_none()
+                        && !e.hash.is_empty()
+                        && original.hash == e.hash
+                        && original.size == e.size
+                        && original.mtime == e.mtime,
+                    "invalid archive hard link"
+                );
+                #[cfg(unix)]
+                ensure!(
+                    original.mode == e.mode,
+                    "inconsistent hard link permissions"
+                );
+                links.push((root.join(relative(alias)?), root.join(relative(name)?)));
+            }
         }
-        let dest = root.join(relative(&name)?);
-        if e.hash.is_empty() {
-            dirs.push(dest);
-            continue;
+        for (name, e) in *entries {
+            if e.link.is_some() {
+                continue;
+            }
+            let dest = root.join(relative(name)?);
+            if e.hash.is_empty() {
+                dirs.push(dest);
+                continue;
+            }
+            if let Some(parent) = dest.parent()
+                && parent != *root
+            {
+                dirs.push(parent.to_owned());
+            }
+            files.push((dest, e));
         }
-        files.push((dest, e));
     }
-    dirs.sort_by_key(|p| p.components().count());
+    dirs.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then(a.cmp(b))
+    });
+    dirs.dedup();
     for dir in dirs {
         if !dir.try_exists()? {
             fs::create_dir_all(dir)?;
@@ -1370,14 +1393,8 @@ pub(crate) fn restore_files(root: &Path, objects: &Path, entries: Archive) -> Re
     }
     files.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.size));
     parallel(&mut files, jobs(), |(dest, e)| {
-        if let Some(parent) = dest.parent()
-            && !parent.try_exists()?
-        {
-            fs::create_dir_all(parent)?;
-        }
         let handle = blob::restore(objects, &e.hash, e.size, dest)?;
         handle.set_modified(UNIX_EPOCH.checked_add(e.mtime).context("invalid time")?)?;
-        sync_if_ntfs_compressed(&handle, e.size)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1389,6 +1406,10 @@ pub(crate) fn restore_files(root: &Path, objects: &Path, entries: Archive) -> Re
         fs::hard_link(original, alias)?;
     }
     Ok(())
+}
+
+pub(crate) fn restore_files(root: &Path, objects: &Path, entries: Archive) -> Result<()> {
+    restore_staged_buckets(&[(root, &entries)], objects)
 }
 
 pub(crate) fn remove_index_buckets(slot: &Path, buckets: &[String]) {
@@ -1882,6 +1903,43 @@ mod tests {
         };
         thaw_slot(&slot, &objects, &debug_filter)?;
         assert_eq!(fs::read(&debug_file)?, debug_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn thaw_slot_restores_multiple_buckets_in_one_batch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let dep_file = slot.join("target/debug/deps/libdemo.rlib");
+        let inc_file = slot.join("target/debug/incremental/demo/s-1.bin");
+        fs::create_dir_all(dep_file.parent().unwrap())?;
+        fs::create_dir_all(inc_file.parent().unwrap())?;
+        let dep_bytes = vec![7u8; 4096];
+        let inc_bytes = vec![3u8; 2048];
+        fs::write(&dep_file, &dep_bytes)?;
+        fs::write(&inc_file, &inc_bytes)?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        assert!(!dep_file.exists());
+        assert!(!inc_file.exists());
+
+        let filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_host_for_targets: true,
+        };
+        let restored = thaw_slot(&slot, &objects, &filter)?;
+        assert_eq!(restored, vec!["debug", "debug@incremental"]);
+        assert_eq!(fs::read(&dep_file)?, dep_bytes);
+        assert_eq!(fs::read(&inc_file)?, inc_bytes);
+
+        let (logical, disk) = size_pair(&slot.join("target"))?;
+        assert_eq!(logical, (dep_bytes.len() + inc_bytes.len()) as u64);
+        assert!(disk <= logical);
         Ok(())
     }
 }

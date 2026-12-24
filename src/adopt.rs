@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -39,6 +39,160 @@ pub(crate) struct DiscoveredProject {
     pub last_modified: u64,
     pub idle_days: u64,
     pub profiles: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ExternalTarget {
+    pub project: PathBuf,
+    pub target_dir: PathBuf,
+    pub source: String,
+    pub overridden_by: Option<String>,
+    pub total_bytes: u64,
+    pub adoptable_bytes: u64,
+    pub profiles: Vec<String>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return (!inner.contains('\'')).then(|| inner.to_owned());
+    }
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                _ => return None,
+            }
+        } else if ch == '"' {
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_config_target_dir(content: &str) -> Option<String> {
+    let mut in_top = true;
+    let mut in_build = false;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            in_top = false;
+            if rest.starts_with('[') {
+                in_build = false;
+            } else if let Some(header) = rest.strip_suffix(']') {
+                in_build = header.trim() == "build";
+            } else {
+                in_build = false;
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if (in_build && key == "target-dir") || (in_top && key == "build.target-dir") {
+            return parse_toml_string_value(val);
+        }
+    }
+    None
+}
+
+fn find_config_target_dir(project: &Path) -> Option<(PathBuf, String)> {
+    for anc in project.ancestors() {
+        for name in ["config.toml", "config"] {
+            let cfg_path = anc.join(".cargo").join(name);
+            let Ok(meta) = cfg_path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&cfg_path) else {
+                continue;
+            };
+            if let Some(raw) = parse_config_target_dir(&content)
+                && !raw.is_empty()
+            {
+                let parsed = PathBuf::from(&raw);
+                let resolved = if parsed.is_absolute() {
+                    parsed
+                } else {
+                    anc.join(parsed)
+                };
+                return Some((resolved, format!(".cargo/{name}")));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_external_target(
+    project: &Path,
+    raw: &Path,
+    cache: &mut HashMap<PathBuf, (u64, u64, Vec<String>)>,
+) -> Option<(PathBuf, u64, u64, Vec<String>)> {
+    let resolved = if raw.is_absolute() {
+        raw.to_owned()
+    } else {
+        project.join(raw)
+    };
+    let clean = strip_trailing_sep(&resolved);
+    if !is_plain_dir(&clean) || !layout::is_cargo_target_dir(&clean) {
+        return None;
+    }
+    let canon = clean.canonicalize().ok()?;
+    let (total, adoptable, profiles) = if let Some(hit) = cache.get(&canon) {
+        hit.clone()
+    } else {
+        let (t, a, _, _, p) = measure_target(&canon).ok()?;
+        cache.insert(canon.clone(), (t, a, p.clone()));
+        (t, a, p)
+    };
+    Some((canon, total, adoptable, profiles))
 }
 
 fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
@@ -136,9 +290,19 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
     Ok((total, adoptable, packable, latest, profiles))
 }
 
+#[cfg(test)]
 pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<DiscoveredProject>> {
+    Ok(discover_all(roots, max_depth, None)?.0)
+}
+
+pub(crate) fn discover_all(
+    roots: &[PathBuf],
+    max_depth: usize,
+    env_target_dir: Option<&Path>,
+) -> Result<(Vec<DiscoveredProject>, Vec<ExternalTarget>)> {
     let mut visited = HashSet::new();
     let mut found = Vec::new();
+    let mut no_local_target = Vec::new();
     let now = now_secs();
     let mut pending: Vec<(PathBuf, usize)> =
         roots.iter().map(|p| (strip_trailing_sep(p), 0)).collect();
@@ -156,12 +320,12 @@ pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<Discov
             continue;
         }
         let manifest = canon.join("Cargo.toml");
-        let target = canon.join("target");
-        let is_project = manifest
+        let has_manifest = manifest
             .symlink_metadata()
-            .is_ok_and(|m| is_plain(&m) && m.is_file())
-            && is_plain_dir(&target)
-            && layout::is_cargo_target_dir(&target);
+            .is_ok_and(|m| is_plain(&m) && m.is_file());
+        let target = canon.join("target");
+        let is_project =
+            has_manifest && is_plain_dir(&target) && layout::is_cargo_target_dir(&target);
         if is_project
             && let Ok((total_bytes, adoptable_bytes, packable_bytes, last_modified, profiles)) =
                 measure_target(&target)
@@ -181,6 +345,8 @@ pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<Discov
                 idle_days,
                 profiles,
             });
+        } else if has_manifest {
+            no_local_target.push(canon.clone());
         }
         if depth >= max_depth {
             continue;
@@ -207,7 +373,82 @@ pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<Discov
         }
     }
     found.sort_by_key(|p| std::cmp::Reverse(p.total_bytes));
-    Ok(found)
+
+    let local_set: HashSet<PathBuf> = found.iter().map(|p| p.project.clone()).collect();
+    no_local_target.sort();
+    no_local_target.dedup();
+    let candidate_set: HashSet<PathBuf> = no_local_target.iter().cloned().collect();
+    let mut measure_cache = HashMap::new();
+    let mut external = Vec::new();
+    for project in &no_local_target {
+        if project
+            .ancestors()
+            .skip(1)
+            .any(|anc| local_set.contains(anc) || candidate_set.contains(anc))
+        {
+            continue;
+        }
+        let env_hit = env_target_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|raw| resolve_external_target(project, raw, &mut measure_cache));
+        let cfg_hit = find_config_target_dir(project).and_then(|(raw, source)| {
+            resolve_external_target(project, &raw, &mut measure_cache).map(|res| (res, source))
+        });
+        match (env_hit, cfg_hit) {
+            (Some((et, etot, ead, eprof)), Some(((ct, ctot, cad, cprof), source))) => {
+                external.push(ExternalTarget {
+                    project: project.clone(),
+                    target_dir: et.clone(),
+                    source: "CARGO_TARGET_DIR".to_owned(),
+                    overridden_by: None,
+                    total_bytes: etot,
+                    adoptable_bytes: ead,
+                    profiles: eprof,
+                });
+                if ct != et {
+                    external.push(ExternalTarget {
+                        project: project.clone(),
+                        target_dir: ct,
+                        source,
+                        overridden_by: Some("CARGO_TARGET_DIR".to_owned()),
+                        total_bytes: ctot,
+                        adoptable_bytes: cad,
+                        profiles: cprof,
+                    });
+                }
+            }
+            (Some((et, etot, ead, eprof)), None) => {
+                external.push(ExternalTarget {
+                    project: project.clone(),
+                    target_dir: et,
+                    source: "CARGO_TARGET_DIR".to_owned(),
+                    overridden_by: None,
+                    total_bytes: etot,
+                    adoptable_bytes: ead,
+                    profiles: eprof,
+                });
+            }
+            (None, Some(((ct, ctot, cad, cprof), source))) => {
+                external.push(ExternalTarget {
+                    project: project.clone(),
+                    target_dir: ct,
+                    source,
+                    overridden_by: None,
+                    total_bytes: ctot,
+                    adoptable_bytes: cad,
+                    profiles: cprof,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    external.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.overridden_by.cmp(&b.overridden_by))
+    });
+    Ok((found, external))
 }
 
 fn bucket_subdirs(bucket: &str, root: &Path) -> Vec<String> {
@@ -596,7 +837,11 @@ pub(crate) fn run_scan(
     } else {
         roots
     };
-    let projects = discover(&search_roots, max_depth)?;
+    let env_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (projects, external_targets) =
+        discover_all(&search_roots, max_depth, env_target_dir.as_deref())?;
     let mut actions = Vec::new();
     let mut adopted_bytes = 0u64;
 
@@ -644,6 +889,7 @@ pub(crate) fn run_scan(
         .fold(0u64, |sum, p| sum.saturating_add(p.adoptable_bytes));
     let report = json!({
         "projects": projects,
+        "external_targets": external_targets,
         "total_bytes": total_bytes,
         "adoptable_bytes": adoptable_bytes,
         "adopted_bytes": adopted_bytes,
@@ -871,6 +1117,88 @@ mod tests {
                 .keys()
                 .any(|k| k.starts_with("incremental"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_config_target_dir_handles_sections_quotes_and_comments() {
+        let cfg = r#"
+[env]
+target-dir = "wrong"
+
+[build] # inline comment
+target-dir = 'D:\rust\custom # target' # trailing comment
+"#;
+        assert_eq!(
+            parse_config_target_dir(cfg).as_deref(),
+            Some(r"D:\rust\custom # target")
+        );
+
+        let top_dotted = r#"build.target-dir = "C:\\out\\target" # ok"#;
+        assert_eq!(
+            parse_config_target_dir(top_dotted).as_deref(),
+            Some(r"C:\out\target")
+        );
+
+        let other_only = r#"
+[[bin]]
+name = "app"
+target-dir = "nope"
+"#;
+        assert_eq!(parse_config_target_dir(other_only), None);
+    }
+
+    #[test]
+    fn discover_all_reports_external_targets_and_dedups_members() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ws = root.path().join("ws");
+        let member = ws.join("crates/core");
+        let cfg_target = root.path().join("cfg-target");
+        let env_target = root.path().join("env-target");
+        fs::create_dir_all(ws.join(".cargo"))?;
+        fs::create_dir_all(&member)?;
+        fs::create_dir_all(cfg_target.join("debug/deps"))?;
+        fs::create_dir_all(env_target.join("release/deps"))?;
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = ['crates/core']\n",
+        )?;
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = 'core'\nversion = '0.1.0'\n",
+        )?;
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            format!("[build]\ntarget-dir = '{}'\n", cfg_target.to_string_lossy()),
+        )?;
+        fs::write(cfg_target.join("debug/deps/liba.rlib"), vec![1u8; 1024])?;
+        fs::write(env_target.join("release/deps/libb.rlib"), vec![2u8; 2048])?;
+
+        let (local, external) = discover_all(std::slice::from_ref(&ws), 4, Some(&env_target))?;
+        assert!(local.is_empty());
+        assert_eq!(external.len(), 2);
+
+        let ws_canon = ws.canonicalize()?;
+        assert_eq!(external[0].project, ws_canon);
+        assert_eq!(external[0].target_dir, env_target.canonicalize()?);
+        assert_eq!(external[0].source, "CARGO_TARGET_DIR");
+        assert_eq!(external[0].overridden_by, None);
+        assert_eq!(external[0].total_bytes, 2048);
+
+        assert_eq!(external[1].project, ws_canon);
+        assert_eq!(external[1].target_dir, cfg_target.canonicalize()?);
+        assert_eq!(external[1].source, ".cargo/config.toml");
+        assert_eq!(
+            external[1].overridden_by.as_deref(),
+            Some("CARGO_TARGET_DIR")
+        );
+        assert_eq!(external[1].total_bytes, 1024);
+
+        let (_, same_dedup) = discover_all(&[ws], 4, Some(&cfg_target))?;
+        assert_eq!(same_dedup.len(), 1);
+        assert_eq!(same_dedup[0].source, "CARGO_TARGET_DIR");
+        assert_eq!(same_dedup[0].overridden_by, None);
         Ok(())
     }
 }

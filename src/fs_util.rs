@@ -58,20 +58,39 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
         .is_ok_and(|m| is_plain(&m) && m.is_dir())
 }
 
-pub(crate) fn sync_if_ntfs_compressed(file: &File, size: u64) -> io::Result<()> {
+pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
     #[cfg(windows)]
-    if size >= 1 << 20 {
-        use std::os::windows::fs::MetadataExt;
-        if file.metadata()?.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED
-            != 0
-        {
-            file.sync_all()?;
+    {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, NO_ERROR},
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+                INVALID_FILE_SIZE,
+            },
+        };
+        if meta.file_attributes() & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) == 0 {
+            return meta.len();
         }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut high = 0u32;
+        // SAFETY: wide is a valid NUL-terminated UTF-16 path and high is a writable u32.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        // SAFETY: GetLastError has no preconditions and is read immediately after the API call.
+        if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+            return meta.len();
+        }
+        (u64::from(high) << 32) | u64::from(low)
     }
     #[cfg(not(windows))]
-    let _ = (file, size);
-    Ok(())
+    {
+        let _ = path;
+        meta.len()
+    }
 }
 
 pub(crate) fn ensure_dir(path: &Path) -> Result<()> {
@@ -334,11 +353,6 @@ pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<bool> {
         }
         if let Ok(mtime) = meta.modified() {
             let _ = out.set_modified(mtime);
-        }
-        if let Err(err) = sync_if_ntfs_compressed(&out, meta.len()) {
-            drop(out);
-            let _ = fs::remove_file(dst);
-            return Err(err.into());
         }
         #[cfg(unix)]
         {

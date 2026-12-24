@@ -854,6 +854,30 @@ fn remove_ide_settings(existing: &str) -> Result<Option<String>> {
     )))
 }
 
+fn print_storage_hint() {
+    let Ok(base) = crate::store::storage_base() else {
+        return;
+    };
+    let root = base.join("managed-v1");
+    let free = crate::store::free_space_for(&root);
+    let env_storage_set = std::env::var_os("DYRUST_STORAGE_DIR").is_some_and(|v| !v.is_empty());
+    let home = crate::cargo_home::cargo_home_dir();
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    for hint in crate::display::storage_hints(
+        &root,
+        free,
+        None,
+        env_storage_set,
+        home.as_deref(),
+        cargo_target_dir.as_deref(),
+        None,
+    ) {
+        println!("{hint}");
+    }
+}
+
 pub(crate) fn run(
     target: &str,
     install: bool,
@@ -893,6 +917,7 @@ pub(crate) fn run(
             ensure_parent(&dest)?;
             write_text_atomic(&dest, &updated)?;
             println!("Updated {}", dest.display());
+            print_storage_hint();
         } else {
             let Some((existing, _)) = read_existing_text(&dest)? else {
                 println!("Not installed in {}", dest.display());
@@ -926,6 +951,7 @@ pub(crate) fn run(
         ensure_parent(&dest)?;
         write_encoded_text_atomic(&dest, &updated, enc)?;
         println!("Installed dyrust hook in {}", dest.display());
+        print_storage_hint();
     } else {
         let Some((existing, enc)) = read_existing_text(&dest)? else {
             println!("Not installed in {}", dest.display());
