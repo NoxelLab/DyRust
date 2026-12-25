@@ -149,6 +149,15 @@ class RealWorldBenchTests(unittest.TestCase):
                     fake_scenario("multirepo5", 1562 * 2**20, 264 * 2**20, 1485 * 2**20, 153 * 2**20, False),
                 ],
             },
+            {
+                "platform": "macOS-15.8.3-x86_64-i386-64bit",
+                "wsl": False,
+                "scenarios": [
+                    fake_scenario("single", 207 * 2**20, 64 * 2**20, 72 * 2**20, 46 * 2**20, True),
+                    fake_scenario("worktrees5", 903 * 2**20, 125 * 2**20, 359 * 2**20, 98 * 2**20, True),
+                    fake_scenario("multirepo5", 1009 * 2**20, 211 * 2**20, 479 * 2**20, 151 * 2**20, True),
+                ],
+            },
         ]
         win_svg = rrw.chart_for_os(runs, "windows")
         win_root = ET.fromstring(win_svg)
@@ -176,6 +185,39 @@ class RealWorldBenchTests(unittest.TestCase):
             6,
         )
         self.assertIn("-93.5%", linux_svg)
+
+        mac_svg = rrw.chart_for_os(runs, "macos")
+        mac_root = ET.fromstring(mac_svg)
+        self.assertEqual(mac_root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("macOS 15", mac_svg)
+        self.assertIn("In-place APFS", mac_svg)
+        self.assertEqual(
+            len([e for e in mac_root.iter() if e.tag.endswith("rect") and e.attrib.get("width") == "76"]),
+            7,
+        )
+        self.assertEqual(mac_svg.count('height="16" rx="4" fill="#60a5fa"'), 2)
+        self.assertIn("-89.1%", mac_svg)
+
+    def test_load_runs_deduplicates_by_os_keeping_latest(self):
+        first = self.base / "first.json"
+        second = self.base / "second.json"
+        first.write_text(
+            json.dumps(
+                {
+                    "runs": [
+                        {"platform": "Windows-11", "wsl": False, "tag": "win"},
+                        {"platform": "macOS-15.8.3-x86_64", "wsl": False, "tag": "old-mac"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        second.write_text(
+            json.dumps({"platform": "Darwin-24.0.0", "wsl": False, "tag": "new-mac"}),
+            encoding="utf-8",
+        )
+        loaded = rrw.load_runs([first, second])
+        self.assertEqual([r["tag"] for r in loaded], ["win", "new-mac"])
 
 
 if __name__ == "__main__":

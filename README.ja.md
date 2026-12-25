@@ -4,11 +4,11 @@
 
 [English](README.md) | 日本語 | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Rust での開発時に増えがちなディスク使用量を 75〜94% 削減します。
+Rust での開発時に増えがちなディスク使用量を 69〜94% 削減します。
 
 複数ワークスペースに残る中間生成物を重複排除と zstd 圧縮でまとめて保管し、次のビルド前に必要なプロファイルだけを自動で復元します。最終バイナリは通常の `target/` に残し、`CARGO_BUILD_BUILD_DIR` を使って中間生成物だけを管理領域へ分離します。
 
-- **消さずに縮めて自動で戻す（非 CoW 環境でも有効）**: 休眠中の中間生成物を重複排除と zstd 圧縮で保管し、次回ビルド時に必要なプロファイルだけを自動で復元します。フルリビルドを避けつつ、CoW / Reflink が使えない通常の Windows（NTFS）や Linux（ext4）でも 75〜94% 削減できます。
+- **消さずに縮めて自動で戻す（非 CoW 環境でも有効）**: 休眠中の中間生成物を重複排除と zstd 圧縮で保管し、次回ビルド時に必要なプロファイルだけを自動で復元します。フルリビルドを避けつつ、CoW / Reflink が使えない通常の Windows（NTFS）や Linux（ext4）でも 69〜94% 削減できます。
 - **非侵襲＆3 OS 完結**: `RUSTC_WRAPPER` や Cargo の改造・独自ビルドシステムへの置き換えを強制せず、通常の `cargo`（1.91+）と `target/` の最終バイナリをそのまま保ったまま Windows / Linux / macOS で動作します。
 
 ## ベンチマーク
@@ -17,7 +17,9 @@ Rust での開発時に増えがちなディスク使用量を 75〜94% 削減�
 
 ![Linux (WSL2) 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-linux.svg)
 
-実在の crates.io 依存構成を用い、Windows 11（NTFS）と WSL2 Ubuntu-24.04（ext4）で単一リポ（`-75%`）・5 つの別プロジェクト（`-77〜90%`）・5 worktree（`-81〜94%`）を実測した結果です。Windows NTFS の `--in-place` 透過圧縮では展開待ち 0 秒で `-75〜76%` を達成します。単一リポの復元＋テスト時間は Linux/WSL2 で約 `0.1 秒`、Windows 11 で Hot 層 `0.53 秒` / コールド CAS `1.17 秒` / `--in-place` `0.31 秒` でした。また共有シードにより 5 リポ初回合計ビルド時間も短縮されました（Windows: `71.6 s → 69.3 s`、WSL2: `30.3 s → 29.1 s`）。全データと再現手順は [BENCHMARKS.md](BENCHMARKS.md) と [docs/storage-real-world.json](docs/storage-real-world.json) を参照してください。
+![macOS 15 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-macos.svg)
+
+実在の crates.io 依存構成を用い、Windows 11（NTFS）・WSL2 Ubuntu-24.04（ext4）・macOS 15（APFS, GitHub Actions `macos-15-intel`）で単一リポ（`-69〜75%`）・5 つの別プロジェクト（`-77〜90%`）・5 worktree（`-81〜94%`）を実測した結果です。展開待ち 0 秒の `--in-place` 透過圧縮では Windows NTFS で `-75〜76%`、macOS APFS で `-61〜66%` を達成します。単一リポの復元＋テスト時間は Linux/WSL2 で約 `0.1 秒`、Windows 11 で Hot 層 `0.53 秒` / コールド CAS `1.17 秒` / `--in-place` `0.31 秒`、macOS CI で Hot CoW `0.67 秒` / コールド CAS `3.24 秒` / `--in-place` `0.31 秒` でした。また共有シードにより 5 リポ初回合計ビルド時間も短縮されました（Windows: `71.6 s → 69.3 s`、WSL2: `30.3 s → 29.1 s`、macOS CI: `190.7 s → 178.8 s`）。全データと再現手順は [BENCHMARKS.md](BENCHMARKS.md) と [docs/storage-real-world.json](docs/storage-real-world.json) を参照してください。
 
 ## インストール
 

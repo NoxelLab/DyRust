@@ -8,10 +8,13 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 
 - **Windows 11**: `rustc 1.93.0` / `cargo 1.93.0`, NTFS (with Windows WOF LZX `--in-place` support)
 - **WSL2 Ubuntu-24.04**: `rustc 1.100.1` / `cargo 1.100.1`, ext4 (`--in-place` unsupported and skipped)
+- **macOS 15** (GitHub Actions `macos-15-intel`, x86_64): `rustc 1.101.0` / `cargo 1.101.0`, APFS (with APFS `--in-place` transparent compression and CoW cloning)
 
 ![Windows 11 real-world storage reduction chart](docs/assets/storage-windows.svg)
 
 ![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
+
+![macOS 15 real-world storage reduction chart](docs/assets/storage-macos.svg)
 
 ### Storage reduction (MiB)
 
@@ -23,6 +26,9 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 | WSL2 ext4 | `single` (`web-api × 1`) | 314.1 | 78.0 (**-75.2%**) | unsupported | 50.6 (-83.9%) | 48.5 (**-84.5%**) |
 | WSL2 ext4 | `worktrees5` (`web-api × 5`) | 1,382.9 | 163.9 (**-88.1%**) | unsupported | 98.9 (-92.8%) | 89.6 (**-93.5%**) |
 | WSL2 ext4 | `multirepo5` (5 distinct repos) | 1,562.3 | 263.9 (**-83.1%**) | unsupported | 163.1 (-89.6%) | 153.2 (**-90.2%**) |
+| macOS 15 (CI) | `single` (`web-api × 1`) | 207.0 | 64.5 (**-68.8%**) | 71.8 (**-65.9%**) | 46.1 (-77.7%) | 46.1 (**-77.7%**) |
+| macOS 15 (CI) | `worktrees5` (`web-api × 5`) | 903.5 | 125.2 (**-86.1%**) | 359.0 (**-60.9%**) | 98.6 (-89.1%) | 98.6 (**-89.1%**) |
+| macOS 15 (CI) | `multirepo5` (5 distinct repos) | 1,008.7 | 211.4 (**-79.0%**) | 478.6 (-53.2%) | 151.3 (-85.0%) | 151.3 (**-85.0%**) |
 
 ### Restore, test, and build timings
 
@@ -34,12 +40,16 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 | WSL2 ext4 | `single` | Cargo warm test `36 ms` / check `4.11 s`; DyRust warm `50 ms` / Hot layer restore **`101 ms`** (`hot` 166.9 MiB) / cold CAS restore **`108 ms`** / `pack` **`403 ms`** / `check` `3.87 s` |
 | WSL2 ext4 | `worktrees5` | Total cold build `33.9 s → 32.8 s`, seeded `647.9 MiB`, shared pool `51` crates (`162.0 MiB`), `pack` `1.31 s`, `check` `3.78 s`, merge `test` `50 ms` |
 | WSL2 ext4 | `multirepo5` | Total cold build `30.3 s → 29.1 s`, seeded `643.2 MiB`, shared pool `128` crates (`452.1 MiB`), `pack` `1.61 s`, `check` `3.70 s`, merge `test` `55 ms` |
+| macOS 15 (CI) | `single` | Cargo warm test `213 ms` / check `30.3 s`; DyRust warm `396 ms` / `--in-place` test **`306 ms`** / Hot layer (APFS CoW) restore **`670 ms`** (`hot` 132.1 MiB logical / 54.0 MiB disk) / cold CAS restore **`3.24 s`** / `check` `25.9 s` |
+| macOS 15 (CI) | `worktrees5` | Total cold build `242.5 s → 219.4 s` (`lean` `167.2 s`), seeded `568.8 MiB`, shared pool `51` crates (`142.2 MiB`), `pack` `19.8 s`, `--in-place` `21.9 s` (test `336 ms`), merge `test` `247 ms` |
+| macOS 15 (CI) | `multirepo5` | Total cold build `190.7 s → 178.8 s` (`lean` `158.2 s`), seeded `550.5 MiB`, shared pool `128` crates (`399.1 MiB`), `pack` `20.9 s`, `--in-place` `26.3 s` (test `260 ms`), merge `test` `256 ms` |
 
 ### Notes on measured behavior
 
-- **`auto` `packed_7d_bytes` in the raw JSON**: In the `auto` arm, the restore benchmarks immediately precede the 7-day `prune` step, promoting `166.9–194.7 MiB` into `hot/`. Because that sits below the default `hot` budget (`1 GiB`), `prune` retains `hot/` for fast subsequent restores (`280.0 MiB` single / `431.8 MiB` worktrees5 / `500.1 MiB` multirepo5 on Windows; `254.7 / 327.2 / 428.3 MiB` on WSL2). The `lean` arm runs no intermediate restore, so `packed_7d_bytes` reflects pure archived storage with expired incremental caches removed. Under budget pressure or `--pool-max-size 0`, `hot/` is evicted automatically.
-- **`--in-place` across shared slots**: `dyrust pack --in-place` skips files hard-linked outside the target slot to avoid altering other live targets, so `multirepo5` on Windows (which seeds heavily across slots) shows `-53.2%` rather than the `-74.9%` to `-76.4%` seen on `worktrees5` and `single`. On Linux ext4, `--in-place` reports unsupported and exits cleanly.
-- **`@debuginfo` skip on `check`**: Verified `true` on all Windows scenarios (`debug@debuginfo` stays archived on `dyrust check --lib`). On Linux default profiles, external `.pdb`/`.dSYM` debuginfo files are not emitted.
+- **`auto` `packed_7d_bytes` in the raw JSON**: In the `auto` arm, the restore benchmarks immediately precede the 7-day `prune` step, promoting `132.1–194.7 MiB` into `hot/` (`54.0 MiB` on disk with APFS compression on macOS). Because that sits below the default `hot` budget (`1 GiB`), `prune` retains `hot/` for fast subsequent restores (`280.0 / 431.8 / 500.1 MiB` on Windows; `254.7 / 327.2 / 428.3 MiB` on WSL2; `209.3 / 270.0 / 356.2 MiB` logical and `133.3 / 194.9 / 283.2 MiB` disk on macOS). The `lean` arm runs no intermediate restore, so `packed_7d_bytes` reflects pure archived storage with expired incremental caches removed. Under budget pressure or `--pool-max-size 0`, `hot/` is evicted automatically.
+- **`--in-place` across shared slots**: `dyrust pack --in-place` skips files hard-linked outside the target slot to avoid altering other live targets, so `multirepo5` on Windows and macOS shows `-53.2%` rather than the higher savings seen on `worktrees5` and `single`. On Linux ext4, `--in-place` reports unsupported and exits cleanly.
+- **macOS (CI / APFS)**: Measurements ran on GitHub Actions `macos-15-intel` (x86_64) via `.github/workflows/benchmark-macos.yml`; wall-clock times reflect shared CI hardware. Because `usage()` deduplicates by `(st_dev, st_ino)`, APFS CoW clones count as separate inodes, making active `multirepo5` figures conservative (`1,237.8 MiB` logical vs `1,008.7 MiB` plain Cargo).
+- **`@debuginfo` skip on `check`**: Verified `true` on all Windows scenarios (`debug@debuginfo` stays archived on `dyrust check --lib`). On Linux and macOS default profiles, external `.pdb`/`.dSYM` debuginfo files are not emitted.
 
 ---
 
@@ -121,7 +131,9 @@ Build the binary with `cargo build --release --locked --bin dyrust`. The scripts
 python benches/bench_real_world.py --check-templates
 python benches/bench_real_world.py --binary target/release/dyrust.exe --output docs/storage-real-world-win.json
 python3 benches/bench_real_world.py --binary target/release/dyrust --output docs/storage-real-world-wsl.json
+python3 benches/bench_real_world.py --binary target/release/dyrust --output docs/storage-real-world-macos.json
 python benches/report_real_world.py
+# Or trigger .github/workflows/benchmark-macos.yml via workflow_dispatch
 
 # Historical pinned upstream crate benchmarks
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --copies 3 --output samples.json

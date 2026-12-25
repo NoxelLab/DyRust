@@ -8,10 +8,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUTS = [
     ROOT / "docs/storage-real-world-win.json",
     ROOT / "docs/storage-real-world-wsl.json",
+    ROOT / "docs/storage-real-world-macos.json",
 ]
 REPORT = ROOT / "docs/storage-real-world.json"
 WINDOWS_CHART = ROOT / "docs/assets/storage-windows.svg"
 LINUX_CHART = ROOT / "docs/assets/storage-linux.svg"
+MACOS_CHART = ROOT / "docs/assets/storage-macos.svg"
 
 MIB = 2**20
 
@@ -21,6 +23,7 @@ OS_CONFIG = {
         "title": "Disk usage: Plain Cargo vs. DyRust — Windows 11",
         "subtitle": "Real crates.io apps on NTFS (Cargo = 100%, shorter bar = less space)",
         "has_in_place": True,
+        "in_place_legend": "In-place WOF (0s restore)",
         "default_rustc": "1.93.0",
         "footer": "Windows 11 (rustc {ver}, NTFS). In-place uses WOF LZX disk bytes; others are logical sizes.",
         "specs": [
@@ -49,6 +52,24 @@ OS_CONFIG = {
             ("Linux (WSL2)", "worktrees5", "5 worktrees · lean (7d)", "lean_7d", False),
         ],
     },
+    "macos": {
+        "system": "macOS",
+        "title": "Disk usage: Plain Cargo vs. DyRust — macOS 15",
+        "subtitle": "Real crates.io apps on APFS (Cargo = 100%, shorter bar = less space)",
+        "has_in_place": True,
+        "in_place_legend": "In-place APFS (0s restore)",
+        "default_rustc": "1.101.0",
+        "footer": "macOS 15 x86_64 (CI, rustc {ver}, APFS). In-place uses APFS disk bytes; others are logical sizes.",
+        "specs": [
+            ("macOS", "single", "Single repo · auto", "auto", False),
+            ("macOS", "single", "Single repo · --in-place", "in_place", True),
+            ("macOS", "multirepo5", "5 distinct repos · auto", "auto", False),
+            ("macOS", "multirepo5", "5 distinct repos · lean (7d)", "lean_7d", False),
+            ("macOS", "worktrees5", "5 worktrees · --in-place", "in_place", True),
+            ("macOS", "worktrees5", "5 worktrees · auto", "auto", False),
+            ("macOS", "worktrees5", "5 worktrees · lean (7d)", "lean_7d", False),
+        ],
+    },
 }
 
 
@@ -56,7 +77,10 @@ def system_label(run: dict) -> str:
     if run.get("wsl"):
         return "Linux (WSL2)"
     plat = str(run.get("platform", ""))
-    return plat.split("-")[0] or "Unknown"
+    head = plat.split("-")[0]
+    if head.lower() in {"macos", "darwin"}:
+        return "macOS"
+    return head or "Unknown"
 
 
 def rustc_version(runs: list[dict], sys_name: str, fallback: str) -> str:
@@ -145,12 +169,13 @@ def chart_for_os(runs: list[dict], target_os: str) -> str:
         '<text x="196" y="85" font-size="12.5" fill="#d4e2f2">Packed (auto / lean 7d)</text>',
     ]
     if cfg["has_in_place"]:
+        in_place_label = escape(cfg["in_place_legend"])
         parts.extend(
             [
                 '<rect x="358" y="75" width="12" height="10" rx="2.5" fill="#60a5fa"/>',
-                '<text x="376" y="85" font-size="12.5" fill="#d4e2f2">In-place WOF (0s restore)</text>',
-                '<rect x="556" y="75" width="12" height="10" rx="2.5" fill="#132638" stroke="#3c5e7a" stroke-dasharray="3 2"/>',
-                '<text x="574" y="85" font-size="12.5" fill="#d4e2f2">Saved space</text>',
+                f'<text x="376" y="85" font-size="12.5" fill="#d4e2f2">{in_place_label}</text>',
+                '<rect x="562" y="75" width="12" height="10" rx="2.5" fill="#132638" stroke="#3c5e7a" stroke-dasharray="3 2"/>',
+                '<text x="580" y="85" font-size="12.5" fill="#d4e2f2">Saved space</text>',
             ]
         )
     else:
@@ -234,14 +259,13 @@ def chart_for_os(runs: list[dict], target_os: str) -> str:
 
 
 def load_runs(files: list[Path]) -> list[dict]:
-    runs = []
+    by_os: dict[str, dict] = {}
     for path in files:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if "runs" in data:
-            runs.extend(data["runs"])
-        else:
-            runs.append(data)
-    return runs
+        entries = data["runs"] if "runs" in data else [data]
+        for run in entries:
+            by_os[system_label(run)] = run
+    return list(by_os.values())
 
 
 def main() -> None:
@@ -250,6 +274,7 @@ def main() -> None:
     parser.add_argument("--report", type=Path, default=REPORT)
     parser.add_argument("--windows-chart", type=Path, default=WINDOWS_CHART)
     parser.add_argument("--linux-chart", type=Path, default=LINUX_CHART)
+    parser.add_argument("--macos-chart", type=Path, default=MACOS_CHART)
     args = parser.parse_args()
 
     if args.files:
@@ -267,13 +292,17 @@ def main() -> None:
     args.report.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
 
     wrote = 0
-    for target_os, path in (("windows", args.windows_chart), ("linux", args.linux_chart)):
+    for target_os, path in (
+        ("windows", args.windows_chart),
+        ("linux", args.linux_chart),
+        ("macos", args.macos_chart),
+    ):
         if build_rows(runs, target_os):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(chart_for_os(runs, target_os), encoding="utf-8")
             wrote += 1
     if wrote == 0:
-        raise ValueError("no matching benchmark rows found for windows or linux")
+        raise ValueError("no matching benchmark rows found for windows, linux, or macos")
 
 
 if __name__ == "__main__":

@@ -341,6 +341,177 @@
           }
         }
       ]
+    },
+    {
+      "platform": "macOS-15.8.3-x86_64-i386-64bit",
+      "wsl": false,
+      "versions": {
+        "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+        "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
+      },
+      "scenarios": [
+        {
+          "scenario": "single",
+          "workspaces": 1,
+          "templates": [
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 217004179,
+            "active_disk_bytes": 221048832,
+            "total_cold_ms": 46941.55,
+            "warm_test_ms": 212.98,
+            "warm_check_ms": 30290.53
+          },
+          "dyrust_auto": {
+            "active_bytes": 189511567,
+            "active_disk_bytes": 193695744,
+            "total_cold_ms": 65925.74,
+            "seeded_bytes": 0,
+            "pool_crates": 51,
+            "pool_logical_bytes": 149100726,
+            "archive_objects_bytes": 67115012,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "macos-apfs",
+            "in_place_supported": true,
+            "in_place_ms": 4005.32,
+            "in_place_disk_bytes": 75284480,
+            "in_place_test_ms": 306.32,
+            "pack_ms": 4153.37,
+            "packed_bytes": 67618843,
+            "packed_disk_bytes": 69197824,
+            "warm_test_ms": 395.88,
+            "restore_cold_test_ms": 3243.3,
+            "hot_bytes": 138565916,
+            "hot_disk_bytes": 56627200,
+            "restore_hot_test_ms": 670.16,
+            "restore_check_ms": 25935.53,
+            "debuginfo_skipped_on_check": false,
+            "aged_slots": 1,
+            "prune_7d_ms": 45.52,
+            "packed_7d_bytes": 219456102,
+            "packed_7d_disk_bytes": 139821056
+          },
+          "dyrust_lean": {
+            "active_bytes": 122957296,
+            "active_disk_bytes": 125464576,
+            "total_cold_ms": 48233.64,
+            "pack_ms": 4309.48,
+            "packed_bytes": 48384130,
+            "packed_disk_bytes": 49729536,
+            "aged_slots": 1,
+            "prune_7d_ms": 27.18,
+            "packed_7d_bytes": 48384519,
+            "packed_7d_disk_bytes": 49729536
+          }
+        },
+        {
+          "scenario": "worktrees5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 947359130,
+            "active_disk_bytes": 963334144,
+            "total_cold_ms": 242535.44
+          },
+          "dyrust_auto": {
+            "active_bytes": 947557756,
+            "active_disk_bytes": 965750784,
+            "total_cold_ms": 219358.34,
+            "seeded_bytes": 596402904,
+            "pool_crates": 51,
+            "pool_logical_bytes": 149100726,
+            "archive_objects_bytes": 129261620,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "macos-apfs",
+            "in_place_supported": true,
+            "in_place_ms": 21864.22,
+            "in_place_disk_bytes": 376389632,
+            "in_place_test_ms": 336.18,
+            "pack_ms": 19771.53,
+            "packed_bytes": 131249780,
+            "packed_disk_bytes": 133767168,
+            "restore_check_ms": 31838.05,
+            "debuginfo_skipped_on_check": false,
+            "restore_merge_test_ms": 246.64,
+            "aged_slots": 5,
+            "prune_7d_ms": 71.61,
+            "packed_7d_bytes": 283088706,
+            "packed_7d_disk_bytes": 204390400
+          },
+          "dyrust_lean": {
+            "active_bytes": 614786397,
+            "active_disk_bytes": 625176576,
+            "total_cold_ms": 167190.86,
+            "pack_ms": 10308.42,
+            "packed_bytes": 103395425,
+            "packed_disk_bytes": 105664512,
+            "aged_slots": 5,
+            "prune_7d_ms": 37.85,
+            "packed_7d_bytes": 103397370,
+            "packed_7d_disk_bytes": 105664512
+          }
+        },
+        {
+          "scenario": "multirepo5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "http-worker",
+            "cli-tool",
+            "data-pipe",
+            "proxy-svc"
+          ],
+          "cargo": {
+            "active_bytes": 1057654187,
+            "active_disk_bytes": 1072955392,
+            "total_cold_ms": 190663.35
+          },
+          "dyrust_auto": {
+            "active_bytes": 1297934279,
+            "active_disk_bytes": 1323098112,
+            "total_cold_ms": 178813.89,
+            "seeded_bytes": 577215527,
+            "pool_crates": 128,
+            "pool_logical_bytes": 418522588,
+            "archive_objects_bytes": 219008447,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "macos-apfs",
+            "in_place_supported": true,
+            "in_place_ms": 26312.6,
+            "in_place_disk_bytes": 501895168,
+            "in_place_test_ms": 259.74,
+            "pack_ms": 20917.24,
+            "packed_bytes": 221630292,
+            "packed_disk_bytes": 226381824,
+            "restore_check_ms": 21267.24,
+            "debuginfo_skipped_on_check": false,
+            "restore_merge_test_ms": 256.38,
+            "aged_slots": 5,
+            "prune_7d_ms": 78.62,
+            "packed_7d_bytes": 373469050,
+            "packed_7d_disk_bytes": 297005056
+          },
+          "dyrust_lean": {
+            "active_bytes": 851556168,
+            "active_disk_bytes": 866250752,
+            "total_cold_ms": 158211.08,
+            "pack_ms": 14468.58,
+            "packed_bytes": 158649110,
+            "packed_disk_bytes": 162721792,
+            "aged_slots": 5,
+            "prune_7d_ms": 49.76,
+            "packed_7d_bytes": 158651025,
+            "packed_7d_disk_bytes": 162721792
+          }
+        }
+      ]
     }
   ]
 }

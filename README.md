@@ -4,11 +4,11 @@
 
 English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Cut the disk usage that builds up during Rust development by 75–94%.
+Cut the disk usage that builds up during Rust development by 69–94%.
 
 DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 
-- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 75–94% even on standard NTFS and ext4 volumes.
+- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 69–94% even on standard NTFS and ext4 volumes.
 - **Non-invasive across Windows, Linux, and macOS**: Works with stock `cargo` (1.91+) without requiring a `RUSTC_WRAPPER`, a custom Cargo fork, or a replacement build system, while keeping final binaries in `target/`.
 
 ## Benchmark
@@ -17,7 +17,9 @@ DyRust deduplicates and zstd-compresses idle intermediate build artifacts across
 
 ![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
 
-Measured with real crates.io dependency graphs across a single repo (`-75%`), 5 distinct repos (`-77–90%`), and 5 worktrees (`-81–94%`) on Windows 11 (NTFS) and WSL2 Ubuntu-24.04 (ext4). Windows NTFS also supports `--in-place` transparent compression (`-75–76%` with zero unpack wait). Single-repo restore/test latency measured `~0.1 s` on Linux/WSL2 and `0.53 s` (hot shared layer) / `1.17 s` (cold CAS) / `0.31 s` (`--in-place`) on Windows 11; shared crate seeding also trimmed total cold build time on multi-workspace runs (`71.6 s → 69.3 s` on Windows, `30.3 s → 29.1 s` on WSL2). See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
+![macOS 15 real-world storage reduction chart](docs/assets/storage-macos.svg)
+
+Measured with real crates.io dependency graphs across a single repo (`-69–75%`), 5 distinct repos (`-77–90%`), and 5 worktrees (`-81–94%`) on Windows 11 (NTFS), WSL2 Ubuntu-24.04 (ext4), and macOS 15 (APFS, GitHub Actions `macos-15-intel`). Transparent `--in-place` compression achieved `-75–76%` on Windows NTFS and `-61–66%` on macOS APFS with zero unpack wait. Single-repo restore/test latency measured `~0.1 s` on Linux/WSL2, `0.53 s` (hot shared layer) / `1.17 s` (cold CAS) / `0.31 s` (`--in-place`) on Windows 11, and `0.67 s` (hot APFS CoW) / `3.24 s` (cold CAS) / `0.31 s` (`--in-place`) on macOS CI; shared crate seeding also trimmed total cold build time on 5-repo runs (`71.6 s → 69.3 s` on Windows, `30.3 s → 29.1 s` on WSL2, `190.7 s → 178.8 s` on macOS CI). See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
 
 ## Install
 
