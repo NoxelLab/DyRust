@@ -13,7 +13,9 @@ Rust 개발 중에 쉽게 불어나는 디스크 용량을 75–94% 줄입니다
 
 ## 벤치마크
 
-![실사용 워크로드 디스크 절감 그래프](docs/assets/storage-auto.svg)
+![Windows 11 실사용 워크로드 디스크 절감 그래프](docs/assets/storage-windows.svg)
+
+![Linux (WSL2) 실사용 워크로드 디스크 절감 그래프](docs/assets/storage-linux.svg)
 
 실제 crates.io 의존성 그래프를 사용해 Windows 11(NTFS)과 WSL2 Ubuntu-24.04(ext4)에서 단일 저장소(`-75%`), 서로 다른 5개 프로젝트(`-77–90%`), 5개 worktree(`-81–94%`)를 실측한 결과입니다. Windows NTFS의 `--in-place` 투명 압축은 해제 대기 0초로 `75–76%`를 절감합니다. 단일 저장소 복원+테스트 시간은 Linux/WSL2에서 약 `0.1초`, Windows 11에서 Hot 계층 `0.53초` / 콜드 CAS `1.17초` / `--in-place` `0.31초`였으며, 공유 시딩 덕분에 다중 저장소 초기 전체 빌드 시간도 단축되었습니다(Windows: `71.6 s → 69.3 s`, WSL2: `30.3 s → 29.1 s`). 전체 결과와 재현 방법은 [BENCHMARKS.md](BENCHMARKS.md)와 [docs/storage-real-world.json](docs/storage-real-world.json)을 참고하세요.
 

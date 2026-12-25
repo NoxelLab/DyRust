@@ -13,7 +13,9 @@ DyRust deduplicates and zstd-compresses idle intermediate build artifacts across
 
 ## Benchmark
 
-![Real-world storage reduction chart](docs/assets/storage-auto.svg)
+![Windows 11 real-world storage reduction chart](docs/assets/storage-windows.svg)
+
+![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
 
 Measured with real crates.io dependency graphs across a single repo (`-75%`), 5 distinct repos (`-77–90%`), and 5 worktrees (`-81–94%`) on Windows 11 (NTFS) and WSL2 Ubuntu-24.04 (ext4). Windows NTFS also supports `--in-place` transparent compression (`-75–76%` with zero unpack wait). Single-repo restore/test latency measured `~0.1 s` on Linux/WSL2 and `0.53 s` (hot shared layer) / `1.17 s` (cold CAS) / `0.31 s` (`--in-place`) on Windows 11; shared crate seeding also trimmed total cold build time on multi-workspace runs (`71.6 s → 69.3 s` on Windows, `30.3 s → 29.1 s` on WSL2). See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
 

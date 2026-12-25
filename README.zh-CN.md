@@ -13,7 +13,9 @@ DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压�
 
 ## 基准测试
 
-![真实工作负载存储缩减图表](docs/assets/storage-auto.svg)
+![Windows 11 真实工作负载存储缩减图表](docs/assets/storage-windows.svg)
+
+![Linux (WSL2) 真实工作负载存储缩减图表](docs/assets/storage-linux.svg)
 
 基于真实 crates.io 依赖图在 Windows 11（NTFS）和 WSL2 Ubuntu-24.04（ext4）上的实测结果：单仓库 `-75%`、5 个独立项目 `-77–90%`、5 个 worktree `-81–94%`。Windows NTFS 的 `--in-place` 透明压缩可在零解压等待下减少 `75–76%`。单仓库恢复并测试耗时在 Linux/WSL2 上约 `0.1 秒`，在 Windows 11 上为热共享层 `0.53 秒` / 冷 CAS `1.17 秒` / `--in-place` `0.31 秒`；跨工作区共享预热还缩短了 5 项目冷构建总耗时（Windows: `71.6 s → 69.3 s`，WSL2: `30.3 s → 29.1 s`）。完整数据与复现方式见 [BENCHMARKS.md](BENCHMARKS.md) 和 [docs/storage-real-world.json](docs/storage-real-world.json)。
 

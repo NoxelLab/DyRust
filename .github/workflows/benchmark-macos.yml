@@ -1,0 +1,47 @@
+name: Real-world benchmark (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS GitHub Actions runner"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+      scenarios:
+        description: "Comma-separated scenarios (single,worktrees5,multirepo5)"
+        required: false
+        default: "single,worktrees5,multirepo5"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release binary
+        run: cargo build --release --locked --bin dyrust
+      - name: Run real-world benchmark
+        env:
+          SCENARIOS: ${{ inputs.scenarios || 'single,worktrees5,multirepo5' }}
+        run: |
+          python3 benches/bench_real_world.py \
+            --binary target/release/dyrust \
+            --scenarios "$SCENARIOS" \
+            --output storage-real-world-macos.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-real-world-macos
+          path: storage-real-world-macos.json
+          if-no-files-found: error

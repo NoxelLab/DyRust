@@ -150,16 +150,32 @@ class RealWorldBenchTests(unittest.TestCase):
                 ],
             },
         ]
-        svg = rrw.chart(runs)
-        root = ET.fromstring(svg)
-        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
-        self.assertIn("Single repo (web-api × 1) · Windows · --in-place", svg)
-        self.assertIn("5 worktrees (web-api × 5) · Linux (WSL2) · lean (7d)", svg)
-        self.assertIn("5 distinct repos · Windows · auto", svg)
-        self.assertIn("#60a5fa", svg)
-        self.assertIn("-76.0%", svg)
-        self.assertIn("-93.5%", svg)
-        self.assertEqual(svg.count("· --in-place"), 2)
+        win_svg = rrw.chart_for_os(runs, "windows")
+        win_root = ET.fromstring(win_svg)
+        self.assertEqual(win_root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("Windows 11", win_svg)
+        self.assertIn("Single repo · --in-place", win_svg)
+        self.assertIn("5 worktrees · lean (7d)", win_svg)
+        self.assertIn("5 distinct repos · auto", win_svg)
+        self.assertIn("In-place WOF", win_svg)
+        self.assertEqual(
+            len([e for e in win_root.iter() if e.tag.endswith("rect") and e.attrib.get("width") == "76"]),
+            7,
+        )
+        self.assertEqual(win_svg.count('height="16" rx="4" fill="#60a5fa"'), 2)
+        self.assertIn("-76.0%", win_svg)
+
+        linux_svg = rrw.chart_for_os(runs, "linux")
+        linux_root = ET.fromstring(linux_svg)
+        self.assertEqual(linux_root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("Linux (WSL2)", linux_svg)
+        self.assertNotIn("In-place WOF", linux_svg)
+        self.assertEqual(linux_svg.count("#60a5fa"), 0)
+        self.assertEqual(
+            len([e for e in linux_root.iter() if e.tag.endswith("rect") and e.attrib.get("width") == "76"]),
+            6,
+        )
+        self.assertIn("-93.5%", linux_svg)
 
 
 if __name__ == "__main__":

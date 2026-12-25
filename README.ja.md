@@ -13,7 +13,9 @@ Rust での開発時に増えがちなディスク使用量を 75〜94% 削減�
 
 ## ベンチマーク
 
-![実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-auto.svg)
+![Windows 11 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-windows.svg)
+
+![Linux (WSL2) 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-linux.svg)
 
 実在の crates.io 依存構成を用い、Windows 11（NTFS）と WSL2 Ubuntu-24.04（ext4）で単一リポ（`-75%`）・5 つの別プロジェクト（`-77〜90%`）・5 worktree（`-81〜94%`）を実測した結果です。Windows NTFS の `--in-place` 透過圧縮では展開待ち 0 秒で `-75〜76%` を達成します。単一リポの復元＋テスト時間は Linux/WSL2 で約 `0.1 秒`、Windows 11 で Hot 層 `0.53 秒` / コールド CAS `1.17 秒` / `--in-place` `0.31 秒` でした。また共有シードにより 5 リポ初回合計ビルド時間も短縮されました（Windows: `71.6 s → 69.3 s`、WSL2: `30.3 s → 29.1 s`）。全データと再現手順は [BENCHMARKS.md](BENCHMARKS.md) と [docs/storage-real-world.json](docs/storage-real-world.json) を参照してください。
 

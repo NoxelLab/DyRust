@@ -9,7 +9,9 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 - **Windows 11**: `rustc 1.93.0` / `cargo 1.93.0`, NTFS (with Windows WOF LZX `--in-place` support)
 - **WSL2 Ubuntu-24.04**: `rustc 1.100.1` / `cargo 1.100.1`, ext4 (`--in-place` unsupported and skipped)
 
-![Real-world storage reduction chart](docs/assets/storage-auto.svg)
+![Windows 11 real-world storage reduction chart](docs/assets/storage-windows.svg)
+
+![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
 
 ### Storage reduction (MiB)
 

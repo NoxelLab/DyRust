@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 476" role="img">
+<title>Disk usage: Plain Cargo vs. DyRust — Linux (WSL2)</title>
+<rect width="760" height="476" rx="12" fill="#0f1b29" stroke="#22354a" stroke-width="1"/>
+<g font-family="system-ui,sans-serif" fill="#eef5ff">
+<text x="24" y="36" font-size="19" font-weight="600" fill="#f1f6ff">Disk usage: Plain Cargo vs. DyRust — Linux (WSL2)</text>
+<text x="24" y="58" font-size="13" fill="#9fb4ce">Real crates.io apps on ext4 (Cargo = 100%, shorter bar = less space)</text>
+<rect x="24" y="76" width="12" height="8" rx="2" fill="#58718e"/>
+<text x="42" y="85" font-size="12.5" fill="#d4e2f2">Plain Cargo (100%)</text>
+<rect x="178" y="75" width="12" height="10" rx="2.5" fill="#58d6bf"/>
+<text x="196" y="85" font-size="12.5" fill="#d4e2f2">Packed (auto / lean 7d)</text>
+<rect x="358" y="75" width="12" height="10" rx="2.5" fill="#132638" stroke="#3c5e7a" stroke-dasharray="3 2"/>
+<text x="376" y="85" font-size="12.5" fill="#d4e2f2">Saved space</text>
+<text x="24" y="114" font-size="12.5" fill="#9fb4ce">Workload · Mode</text>
+<text x="548" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">Saved</text>
+<text x="736" y="114" text-anchor="end" font-size="12.5" fill="#9fb4ce">Before → After (MiB)</text>
+<text x="260" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">0%</text>
+<line x1="260" y1="122" x2="260" y2="432" stroke="#1d3046" stroke-width="1"/>
+<text x="318" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">25%</text>
+<line x1="318" y1="122" x2="318" y2="432" stroke="#1d3046" stroke-width="1"/>
+<text x="376" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">50%</text>
+<line x1="376" y1="122" x2="376" y2="432" stroke="#1d3046" stroke-width="1"/>
+<text x="434" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">75%</text>
+<line x1="434" y1="122" x2="434" y2="432" stroke="#1d3046" stroke-width="1"/>
+<text x="492" y="114" text-anchor="middle" font-size="12.5" fill="#9fb4ce">100%</text>
+<line x1="492" y1="122" x2="492" y2="432" stroke="#2d4663" stroke-width="1"/>
+<text x="24" y="152" font-size="13.5" font-weight="500" fill="#eef5ff">Single repo · auto</text>
+<rect x="260" y="133" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="146" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="146" width="57.61" height="16" rx="4" fill="#58d6bf"/>
+<text x="324.6" y="158.5" font-size="12.5" font-weight="600" fill="#7fe5d3">24.8%</text>
+<rect x="510" y="136" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="152.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-75.2%</text>
+<text x="736" y="152" text-anchor="end" font-size="13" fill="#d4e2f2">314.1 → 78.0</text>
+<line x1="24" y1="174" x2="736" y2="174" stroke="#18283b" stroke-width="1"/>
+<text x="24" y="204" font-size="13.5" font-weight="500" fill="#eef5ff">Single repo · lean (7d)</text>
+<rect x="260" y="185" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="198" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="198" width="35.86" height="16" rx="4" fill="#58d6bf"/>
+<text x="302.9" y="210.5" font-size="12.5" font-weight="600" fill="#7fe5d3">15.5%</text>
+<rect x="510" y="188" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="204.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-84.5%</text>
+<text x="736" y="204" text-anchor="end" font-size="13" fill="#d4e2f2">314.1 → 48.5</text>
+<line x1="24" y1="226" x2="736" y2="226" stroke="#18283b" stroke-width="1"/>
+<text x="24" y="256" font-size="13.5" font-weight="500" fill="#eef5ff">5 distinct repos · auto</text>
+<rect x="260" y="237" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="250" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="250" width="39.18" height="16" rx="4" fill="#58d6bf"/>
+<text x="306.2" y="262.5" font-size="12.5" font-weight="600" fill="#7fe5d3">16.9%</text>
+<rect x="510" y="240" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="256.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-83.1%</text>
+<text x="736" y="256" text-anchor="end" font-size="13" fill="#d4e2f2">1,562.3 → 263.9</text>
+<line x1="24" y1="278" x2="736" y2="278" stroke="#18283b" stroke-width="1"/>
+<text x="24" y="308" font-size="13.5" font-weight="500" fill="#eef5ff">5 distinct repos · lean (7d)</text>
+<rect x="260" y="289" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="302" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="302" width="22.75" height="16" rx="4" fill="#58d6bf"/>
+<text x="289.7" y="314.5" font-size="12.5" font-weight="600" fill="#7fe5d3">9.8%</text>
+<rect x="510" y="292" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="308.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-90.2%</text>
+<text x="736" y="308" text-anchor="end" font-size="13" fill="#d4e2f2">1,562.3 → 153.2</text>
+<line x1="24" y1="330" x2="736" y2="330" stroke="#18283b" stroke-width="1"/>
+<text x="24" y="360" font-size="13.5" font-weight="500" fill="#eef5ff">5 worktrees · auto</text>
+<rect x="260" y="341" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="354" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="354" width="27.50" height="16" rx="4" fill="#58d6bf"/>
+<text x="294.5" y="366.5" font-size="12.5" font-weight="600" fill="#7fe5d3">11.9%</text>
+<rect x="510" y="344" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="360.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-88.1%</text>
+<text x="736" y="360" text-anchor="end" font-size="13" fill="#d4e2f2">1,382.9 → 163.9</text>
+<line x1="24" y1="382" x2="736" y2="382" stroke="#18283b" stroke-width="1"/>
+<text x="24" y="412" font-size="13.5" font-weight="500" fill="#eef5ff">5 worktrees · lean (7d)</text>
+<rect x="260" y="393" width="232" height="9" rx="3.5" fill="#58718e"/>
+<rect x="260" y="406" width="232" height="16" rx="4" fill="#132638" stroke="#3c5e7a" stroke-width="1" stroke-dasharray="4 3"/>
+<rect x="260" y="406" width="15.04" height="16" rx="4" fill="#58d6bf"/>
+<text x="282.0" y="418.5" font-size="12.5" font-weight="600" fill="#7fe5d3">6.5%</text>
+<rect x="510" y="396" width="76" height="24" rx="6" fill="#123239" stroke="#28666a" stroke-width="1"/>
+<text x="548" y="412.5" text-anchor="middle" font-size="13" font-weight="600" fill="#6ee7d2">-93.5%</text>
+<text x="736" y="412" text-anchor="end" font-size="13" fill="#d4e2f2">1,382.9 → 89.6</text>
+<text x="24" y="460" font-size="12" fill="#9fb4ce">WSL2 Ubuntu-24.04 (rustc 1.100.1, ext4). All values are logical file sizes (MiB = 2²⁰ B).</text></g></svg>
