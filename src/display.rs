@@ -215,9 +215,16 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                     .filter(|a| a["action"] == "pack")
                     .map(|a| a["bytes"].as_u64().unwrap_or(0))
                     .sum();
-                let in_place_bytes: u64 = actions
+                let in_place_actions: Vec<&Value> = actions
                     .iter()
                     .filter(|a| a["action"] == "compress_in_place")
+                    .collect();
+                let in_place_selected: u64 = in_place_actions
+                    .iter()
+                    .map(|a| a["bytes"].as_u64().unwrap_or(0))
+                    .sum();
+                let in_place_bytes: u64 = in_place_actions
+                    .iter()
                     .map(|a| {
                         a["disk_before_bytes"]
                             .as_u64()
@@ -230,15 +237,23 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                 } else {
                     "Preview: selected for packing"
                 };
-                if pack_bytes > 0 || in_place_bytes == 0 {
+                if pack_bytes > 0 || in_place_actions.is_empty() {
                     let _ = writeln!(out, "{verb}: {}", format_bytes(pack_bytes));
                 }
-                if in_place_bytes > 0 {
-                    let _ = writeln!(
-                        out,
-                        "In-place compressed: {} saved on disk",
-                        format_bytes(in_place_bytes)
-                    );
+                if !in_place_actions.is_empty() {
+                    if applied {
+                        let _ = writeln!(
+                            out,
+                            "In-place compressed: {} saved on disk",
+                            format_bytes(in_place_bytes)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "Preview: selected for in-place compression: {}",
+                            format_bytes(in_place_selected)
+                        );
+                    }
                 }
             }
             ReportKind::Prune => {
@@ -645,5 +660,43 @@ mod tests {
             Some(512 << 20),
         );
         assert!(quiet.is_empty());
+    }
+
+    #[test]
+    fn pack_in_place_preview_and_zero_savings_render_accurately() {
+        let preview = json!({
+            "policy": { "enabled": true },
+            "slots": [],
+            "before_bytes": 4096,
+            "objects_bytes": 0,
+            "free_before_bytes": 1048576,
+            "active_excluded": 0,
+            "applied": false,
+            "actions": [{ "action": "compress_in_place", "path": "/slot/a", "bytes": 4096 }]
+        });
+        let preview_text = render(ReportKind::Pack, Path::new("/store"), &preview);
+        assert!(preview_text.contains("Preview: selected for in-place compression: 4.00 KiB"));
+        assert!(!preview_text.contains("Packed:"));
+        assert!(!preview_text.contains("selected for packing:"));
+
+        let zero_saved = json!({
+            "policy": { "enabled": true },
+            "slots": [],
+            "before_bytes": 4096,
+            "objects_bytes": 0,
+            "free_before_bytes": 1048576,
+            "active_excluded": 0,
+            "applied": true,
+            "actions": [{
+                "action": "compress_in_place",
+                "path": "/slot/a",
+                "bytes": 4096,
+                "disk_before_bytes": 4096,
+                "disk_after_bytes": 4096
+            }]
+        });
+        let applied_text = render(ReportKind::Pack, Path::new("/store"), &zero_saved);
+        assert!(applied_text.contains("In-place compressed: 0 B saved on disk"));
+        assert!(!applied_text.contains("Packed: 0 B"));
     }
 }

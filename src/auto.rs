@@ -361,24 +361,30 @@ fn normalize_profile(raw: &str) -> String {
     }
 }
 
-fn configure_lean_test(cmd: &mut Command) {
-    if !lean_candidate(cmd)
-        || [
-            "CARGO_PROFILE_DEV_DEBUG",
-            "CARGO_PROFILE_TEST_DEBUG",
-            "CARGO_PROFILE_DEV_STRIP",
-            "CARGO_PROFILE_TEST_STRIP",
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
-            "CARGO_BUILD_RUSTFLAGS",
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some() || cmd.get_envs().any(|(k, _)| k == *key))
+fn lean_override_env_set(cmd: &Command) -> bool {
+    [
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+        "CARGO_PROFILE_DEV_STRIP",
+        "CARGO_PROFILE_TEST_STRIP",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some() || cmd.get_envs().any(|(k, _)| k == *key))
         || std::env::vars_os().any(|(k, _)| crate::metadata::is_target_rustflags_key(&k))
         || cmd
             .get_envs()
             .any(|(k, v)| v.is_some() && crate::metadata::is_target_rustflags_key(k))
-    {
+}
+
+fn lean_will_activate(cmd: &Command) -> bool {
+    lean_candidate(cmd) && !lean_override_env_set(cmd)
+}
+
+fn configure_lean_test(cmd: &mut Command) {
+    if !lean_will_activate(cmd) {
         return;
     }
     cmd.env("CARGO_PROFILE_TEST_DEBUG", "0")
@@ -593,7 +599,7 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
             &resolved,
         );
     }
-    let lean_active = lean_enabled && lean_candidate(cmd);
+    let lean_active = lean_enabled && lean_will_activate(cmd);
     let (mut restore_filter, clean_action) = requested_restore(cmd);
     if lean_active
         && let RestoreFilter::Profiles {
@@ -1086,5 +1092,34 @@ mod tests {
         assert!(parse_cargo_invocation(&os(&["-C", "sub", "build"])).is_none());
         assert!(parse_cargo_invocation(&os(&["--version"])).is_none());
         assert!(parse_cargo_invocation(&os(&["status"])).is_none());
+    }
+
+    #[test]
+    fn lean_will_activate_respects_debug_env_overrides() {
+        let mut plain = Command::new("cargo");
+        plain.args(["test", "--lib"]);
+        let env_blocked = [
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_PROFILE_TEST_DEBUG",
+            "CARGO_PROFILE_DEV_STRIP",
+            "CARGO_PROFILE_TEST_STRIP",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+            || std::env::vars_os().any(|(k, _)| crate::metadata::is_target_rustflags_key(&k));
+        assert_eq!(lean_will_activate(&plain), !env_blocked);
+
+        let mut overridden = Command::new("cargo");
+        overridden
+            .env("CARGO_PROFILE_TEST_DEBUG", "2")
+            .args(["test", "--lib"]);
+        assert!(!lean_will_activate(&overridden));
+
+        let mut rustflags = Command::new("cargo");
+        rustflags.env("RUSTFLAGS", "-Copt-level=2").args(["test"]);
+        assert!(!lean_will_activate(&rustflags));
     }
 }

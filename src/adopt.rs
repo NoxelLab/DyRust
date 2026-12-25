@@ -1,7 +1,7 @@
 use crate::{
     display,
     fs_util::{
-        canonical_path_string, is_plain, is_plain_dir, now_secs, open_lock_existing,
+        canonical_path_string, is_plain, is_plain_dir, is_plain_path, now_secs, open_lock_existing,
         remove_dir_all_safe, strip_trailing_sep, try_open_lock_exclusive, write_json_atomic,
     },
     layout, lockfile, pack, scan,
@@ -148,7 +148,7 @@ fn find_config_target_dir(project: &Path) -> Option<(PathBuf, String)> {
             let Ok(meta) = cfg_path.symlink_metadata() else {
                 continue;
             };
-            if !is_plain(&meta) || !meta.is_file() {
+            if !is_plain_path(&cfg_path, &meta) || !meta.is_file() {
                 continue;
             }
             let Ok(content) = fs::read_to_string(&cfg_path) else {
@@ -213,7 +213,7 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
             for entry in fs::read_dir(root)? {
                 let path = entry?.path();
                 let meta = path.symlink_metadata()?;
-                if is_plain(&meta) && meta.is_file() {
+                if is_plain_path(&path, &meta) && meta.is_file() {
                     if let Ok(mtime) = meta.modified()
                         && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
                     {
@@ -322,7 +322,7 @@ pub(crate) fn discover_all(
         let manifest = canon.join("Cargo.toml");
         let has_manifest = manifest
             .symlink_metadata()
-            .is_ok_and(|m| is_plain(&m) && m.is_file());
+            .is_ok_and(|m| is_plain_path(&manifest, &m) && m.is_file());
         let target = canon.join("target");
         let is_project =
             has_manifest && is_plain_dir(&target) && layout::is_cargo_target_dir(&target);

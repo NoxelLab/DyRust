@@ -1,12 +1,15 @@
 use crate::{
     blob,
-    fs_util::{ensure_dir_create, file_disk_bytes, is_plain_path, try_reflink, valid_key},
+    fs_util::{
+        ensure_dir_create, file_disk_bytes, is_plain_path, set_file_metadata_no_write, try_reflink,
+        valid_key,
+    },
     layout, os_compress,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -15,12 +18,18 @@ use std::{
 
 pub(crate) const HOT_MIN_FILE_BYTES: u64 = 64 * 1024;
 const HOT_TEMP: &str = ".dyrust-hot-";
+const APFS_TEMP: &str = ".dyrust-apfs-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_immutable_artifact_ext(file: &str) -> bool {
     [".rlib", ".rmeta", ".so", ".dylib", ".dll", ".a", ".lib"]
         .iter()
         .any(|ext| file.ends_with(ext))
+}
+
+pub(crate) fn is_hardlink_safe_artifact(rel: &str, workspace_members: &HashSet<String>) -> bool {
+    (rel.ends_with(".rlib") || rel.ends_with(".rmeta"))
+        && is_immutable_dep_artifact(rel, workspace_members)
 }
 
 fn crate_stem(file: &str) -> &str {
@@ -65,7 +74,7 @@ pub(crate) fn cleanup_temps(hot_dir: &Path) -> Result<()> {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|s| s.starts_with(HOT_TEMP))
+            .is_some_and(|s| s.starts_with(HOT_TEMP) || s.starts_with(APFS_TEMP))
         {
             let path = entry.path();
             if let Ok(meta) = path.symlink_metadata()
@@ -104,23 +113,39 @@ pub(crate) fn size_pair(hot_dir: &Path) -> Result<(u64, u64)> {
     Ok((logical, disk))
 }
 
-pub(crate) fn try_restore_from_hot(
-    hot_dir: &Path,
-    objects_dir: &Path,
-    hash: &str,
-    size: u64,
-    mtime: Duration,
-    #[cfg(unix)] mode: u32,
-    dest: &Path,
-) -> Result<bool> {
+pub(crate) struct HotRestoreReq<'a> {
+    pub hot_dir: &'a Path,
+    pub objects_dir: &'a Path,
+    pub hash: &'a str,
+    pub size: u64,
+    pub mtime: Duration,
+    #[cfg(unix)]
+    pub mode: u32,
+    pub dest: &'a Path,
+    pub allow_hardlink: bool,
+}
+
+pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
+    let HotRestoreReq {
+        hot_dir,
+        objects_dir,
+        hash,
+        size,
+        mtime,
+        #[cfg(unix)]
+        mode,
+        dest,
+        allow_hardlink,
+    } = req;
     if !valid_key(hash) || size < HOT_MIN_FILE_BYTES {
         return Ok(false);
     }
+    let Some(target_mtime) = UNIX_EPOCH.checked_add(mtime) else {
+        return Ok(false);
+    };
     let hot_path = hot_dir.join(hash);
-    let meta = match hot_path.symlink_metadata() {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
+    let Ok(meta) = hot_path.symlink_metadata() else {
+        return Ok(false);
     };
     if !is_plain_path(&hot_path, &meta) || !meta.is_file() || meta.len() != size {
         return Ok(false);
@@ -128,26 +153,38 @@ pub(crate) fn try_restore_from_hot(
     if blob::quick_verify(objects_dir, hash).is_err() {
         return Ok(false);
     }
-    if try_reflink(&hot_path, dest)? {
-        if let Some(target_mtime) = UNIX_EPOCH.checked_add(mtime)
-            && let Ok(f) = fs::File::options().write(true).open(dest)
-        {
-            let _ = f.set_modified(target_mtime);
-            #[cfg(unix)]
+    match try_reflink(&hot_path, dest) {
+        Ok(true) => {
+            if set_file_metadata_no_write(
+                dest,
+                target_mtime,
+                #[cfg(unix)]
+                mode,
+            )
+            .is_err()
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(fs::Permissions::from_mode(mode & 0o777));
+                let _ = fs::remove_file(dest);
+                return Ok(false);
             }
+            return Ok(true);
         }
-        return Ok(true);
+        Ok(false) => {}
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+        {
+            return Err(err);
+        }
+        Err(_) => return Ok(false),
     }
-    let Some(expected_mtime) = UNIX_EPOCH.checked_add(mtime) else {
+    if !allow_hardlink {
         return Ok(false);
-    };
+    }
     let Ok(actual_mtime) = meta.modified() else {
         return Ok(false);
     };
-    if actual_mtime != expected_mtime {
+    if actual_mtime != target_mtime {
         return Ok(false);
     }
     #[cfg(unix)]
@@ -169,6 +206,7 @@ pub(crate) fn promote_to_hot(
     hash: &str,
     src: &Path,
     backend: os_compress::CompressionBackend,
+    allow_hardlink: bool,
 ) {
     if !valid_key(hash) {
         return;
@@ -183,7 +221,7 @@ pub(crate) fn promote_to_hot(
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = hot_dir.join(format!("{HOT_TEMP}{}-{seq}", std::process::id()));
     let cloned = try_reflink(src, &tmp).unwrap_or(false);
-    if !cloned && fs::hard_link(src, &tmp).is_err() {
+    if !cloned && (!allow_hardlink || fs::hard_link(src, &tmp).is_err()) {
         return;
     }
     if cloned && backend.is_supported() {
@@ -198,6 +236,7 @@ pub(crate) fn enforce_budget(
     live_refs: &HashSet<String>,
     max_disk_bytes: u64,
     apply: bool,
+    mut live_inode_refs: Option<&mut HashMap<crate::scan::Id, (u64, usize)>>,
     plans: &mut Vec<Value>,
 ) -> Result<u64> {
     if !hot_dir.try_exists()? {
@@ -206,6 +245,22 @@ pub(crate) fn enforce_budget(
     let mut reclaimed = 0u64;
     let mut retained: Vec<(SystemTime, (std::path::PathBuf, u64))> = Vec::new();
     let mut total_disk = 0u64;
+    let mut account_evict = |path: &Path, meta: Option<&fs::Metadata>, disk: u64| {
+        if let Some(inode_refs) = live_inode_refs.as_deref_mut() {
+            if let Some(meta) = meta
+                && let Ok(id) = crate::scan::identity(path, meta)
+                && let Some((len, count)) = inode_refs.get_mut(&id)
+                && *count > 0
+            {
+                *count -= 1;
+                if *count == 0 {
+                    reclaimed = reclaimed.saturating_add(*len);
+                }
+            }
+        } else {
+            reclaimed = reclaimed.saturating_add(disk);
+        }
+    };
     for entry in fs::read_dir(hot_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -229,10 +284,10 @@ pub(crate) fn enforce_budget(
                 "path": path,
                 "bytes": disk,
             }));
+            account_evict(&path, Some(&meta), disk);
             if apply {
                 let _ = fs::remove_file(&path);
             }
-            reclaimed = reclaimed.saturating_add(disk);
         } else {
             total_disk = total_disk.saturating_add(disk);
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
@@ -245,16 +300,17 @@ pub(crate) fn enforce_budget(
             if total_disk <= max_disk_bytes {
                 break;
             }
+            let meta = path.symlink_metadata().ok();
             plans.push(json!({
                 "action": "evict_hot",
                 "path": path,
                 "bytes": disk,
             }));
+            account_evict(&path, meta.as_ref(), disk);
             if apply {
                 let _ = fs::remove_file(&path);
             }
             total_disk = total_disk.saturating_sub(disk);
-            reclaimed = reclaimed.saturating_add(disk);
         }
     }
     Ok(reclaimed)
@@ -315,32 +371,40 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::metadata(&src)?.permissions().mode() & 0o777
         };
-        promote_to_hot(&hot, &hash, &src, os_compress::CompressionBackend::None);
+        promote_to_hot(
+            &hot,
+            &hash,
+            &src,
+            os_compress::CompressionBackend::None,
+            true,
+        );
 
         let dst_ok = temp.path().join("dst_ok.rlib");
-        assert!(try_restore_from_hot(
-            &hot,
-            &objects,
-            &hash,
-            data.len() as u64,
+        assert!(try_restore_from_hot(HotRestoreReq {
+            hot_dir: &hot,
+            objects_dir: &objects,
+            hash: &hash,
+            size: data.len() as u64,
             mtime,
             #[cfg(unix)]
             mode,
-            &dst_ok,
-        )?);
+            dest: &dst_ok,
+            allow_hardlink: true,
+        })?);
         assert_eq!(fs::read(&dst_ok)?, data);
 
         let dst_mismatch = temp.path().join("dst_mismatch.rlib");
-        let hit = try_restore_from_hot(
-            &hot,
-            &objects,
-            &hash,
-            data.len() as u64,
-            mtime + Duration::from_secs(5),
+        let hit = try_restore_from_hot(HotRestoreReq {
+            hot_dir: &hot,
+            objects_dir: &objects,
+            hash: &hash,
+            size: data.len() as u64,
+            mtime: mtime + Duration::from_secs(5),
             #[cfg(unix)]
             mode,
-            &dst_mismatch,
-        )?;
+            dest: &dst_mismatch,
+            allow_hardlink: true,
+        })?;
         #[cfg(windows)]
         assert!(!hit);
         #[cfg(not(windows))]
@@ -353,21 +417,76 @@ mod tests {
 
         fs::write(objects.join(&hash), b"corrupt!!")?;
         let dst_corrupt = temp.path().join("dst_corrupt.rlib");
-        assert!(!try_restore_from_hot(
-            &hot,
-            &objects,
-            &hash,
-            data.len() as u64,
+        assert!(!try_restore_from_hot(HotRestoreReq {
+            hot_dir: &hot,
+            objects_dir: &objects,
+            hash: &hash,
+            size: data.len() as u64,
             mtime,
             #[cfg(unix)]
             mode,
-            &dst_corrupt,
-        )?);
+            dest: &dst_corrupt,
+            allow_hardlink: true,
+        })?);
 
         let mut plans = Vec::new();
-        let reclaimed = enforce_budget(&hot, &HashSet::new(), 1024 * 1024, true, &mut plans)?;
+        let reclaimed = enforce_budget(&hot, &HashSet::new(), 1024 * 1024, true, None, &mut plans)?;
         assert!(reclaimed > 0);
         assert!(!hot.join(&hash).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn try_restore_from_hot_rejects_overflow_mtime_before_restore() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let objects = temp.path().join("objects");
+        let hot = temp.path().join("hot");
+        let src = temp.path().join("src.rlib");
+        fs::create_dir(&objects)?;
+        fs::create_dir(&hot)?;
+        let data = vec![0x44u8; 128 * 1024];
+        fs::write(&src, &data)?;
+        let hash = blob::store(&objects, &src)?;
+        promote_to_hot(
+            &hot,
+            &hash,
+            &src,
+            os_compress::CompressionBackend::None,
+            true,
+        );
+        let dest = temp.path().join("dest.rlib");
+        let hit = try_restore_from_hot(HotRestoreReq {
+            hot_dir: &hot,
+            objects_dir: &objects,
+            hash: &hash,
+            size: data.len() as u64,
+            mtime: Duration::MAX,
+            #[cfg(unix)]
+            mode: 0o644,
+            dest: &dest,
+            allow_hardlink: true,
+        })?;
+        assert!(!hit);
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_temps_removes_hot_and_apfs_temp_files_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let hot = temp.path().join("hot");
+        fs::create_dir(&hot)?;
+        let hot_tmp = hot.join(".dyrust-hot-123-0");
+        let apfs_tmp = hot.join(".dyrust-apfs-abcdefghij");
+        let keep = hot.join("a".repeat(64));
+        fs::write(&hot_tmp, b"tmp1")?;
+        fs::write(&apfs_tmp, b"tmp2")?;
+        fs::write(&keep, b"live")?;
+
+        cleanup_temps(&hot)?;
+        assert!(!hot_tmp.exists());
+        assert!(!apfs_tmp.exists());
+        assert!(keep.exists());
         Ok(())
     }
 }

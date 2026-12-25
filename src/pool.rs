@@ -149,6 +149,7 @@ impl PoolIndex {
                 || bucket == "doc"
                 || bucket.contains('/')
                 || pack::is_incremental_bucket(bucket)
+                || pack::is_debuginfo_bucket(bucket)
             {
                 continue;
             }

@@ -362,9 +362,31 @@ pub(crate) fn open_blob_read(path: &Path) -> Result<(File, u64)> {
         // SAFETY: the call succeeded and initialized info.
         let info = unsafe { info.assume_init() };
         ensure!(
-            info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0,
             "expected regular file {path:?}"
         );
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            ensure!(is_wof_file_handle(&file), "expected regular file {path:?}");
+            ensure!(info.nNumberOfLinks == 1, "hard-linked blob {path:?}");
+            let expected_id = handle_file_id(&file)?;
+            drop(file);
+            let reopened = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+                .open(path)
+                .with_context(|| format!("open {path:?}"))?;
+            let reopened_meta = reopened.metadata()?;
+            ensure!(reopened_meta.is_file(), "expected regular file {path:?}");
+            ensure!(
+                handle_file_id(&reopened)? == expected_id && is_wof_file_handle(&reopened),
+                "file changed while opening {path:?}"
+            );
+            ensure!(
+                file_link_count(&reopened)? == 1,
+                "hard-linked blob {path:?}"
+            );
+            return Ok((reopened, reopened_meta.len()));
+        }
         ensure!(info.nNumberOfLinks == 1, "hard-linked blob {path:?}");
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         Ok((file, size))
@@ -619,11 +641,60 @@ pub(crate) fn spawn_detached(cmd: &mut std::process::Command) -> Result<u32> {
     Ok(cmd.spawn()?.id())
 }
 
-pub(crate) fn single_link(file: &File) -> Result<bool> {
+#[cfg(windows)]
+pub(crate) fn set_file_metadata_no_write(path: &Path, mtime: SystemTime) -> Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_WRITE_ATTRIBUTES,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .with_context(|| format!("open attributes {path:?}"))?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "expected regular file {path:?}");
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        ensure!(is_wof_file_handle(&file), "expected regular file {path:?}");
+    }
+    file.set_modified(mtime)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn set_file_metadata_no_write(path: &Path, mtime: SystemTime, mode: u32) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open metadata {path:?}"))?;
+    let meta = file.metadata()?;
+    ensure!(
+        is_plain(&meta) && meta.is_file(),
+        "expected regular file {path:?}"
+    );
+    file.set_modified(mtime)?;
+    file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn set_file_metadata_no_write(path: &Path, mtime: SystemTime) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open metadata {path:?}"))?;
+    file.set_modified(mtime)?;
+    Ok(())
+}
+
+pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(file.metadata()?.nlink() == 1)
+        Ok(file.metadata()?.nlink())
     }
     #[cfg(windows)]
     {
@@ -634,13 +705,28 @@ pub(crate) fn single_link(file: &File) -> Result<bool> {
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // SAFETY: file owns a live handle and info is writable for the entire call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: the call succeeded and initialized the structure.
-        Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
+        Ok(u64::from(unsafe { info.assume_init() }.nNumberOfLinks))
     }
     #[cfg(not(any(unix, windows)))]
-    anyhow::bail!("cannot check link count on this platform")
+    {
+        let _ = file;
+        Ok(1)
+    }
+}
+
+pub(crate) fn single_link(file: &File) -> Result<bool> {
+    #[cfg(any(unix, windows))]
+    {
+        Ok(file_link_count(file)? == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        anyhow::bail!("cannot check link count on this platform")
+    }
 }
 
 #[cfg(not(windows))]
@@ -1139,6 +1225,49 @@ mod tests {
         let alias = temp.path().join("alias");
         fs::hard_link(&file, &alias)?;
         assert!(open_blob_read(&file).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_blob_read_supports_wof_compressed_blobs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let objects = temp.path().join("objects");
+        fs::create_dir(&objects)?;
+        let dest = temp.path().join("restored.rlib");
+        let payload = vec![0x5Au8; 128 * 1024];
+        let key = hex::encode(Sha256::digest(&payload));
+        let blob_path = objects.join(&key);
+        let mut raw_blob = Vec::with_capacity(8 + payload.len());
+        raw_blob.extend_from_slice(b"DyRaw01\0");
+        raw_blob.extend_from_slice(&payload);
+        fs::write(&blob_path, &raw_blob)?;
+        crate::blob::verify(&objects, &key, payload.len() as u64)?;
+        let compressed = crate::os_compress::compress_file_in_place(
+            &blob_path,
+            crate::os_compress::CompressionBackend::WindowsWofLzx,
+        )?;
+        assert!(compressed);
+        let meta = blob_path.symlink_metadata()?;
+        assert!(file_disk_bytes(&blob_path, &meta) < meta.len());
+        assert!(!crate::os_compress::compress_file_in_place(
+            &blob_path,
+            crate::os_compress::CompressionBackend::WindowsWofLzx,
+        )?);
+
+        let (mut handle, size) = open_blob_read(&blob_path)?;
+        assert_eq!(size, meta.len());
+        let mut raw = Vec::new();
+        handle.read_to_end(&mut raw)?;
+        assert_eq!(raw, raw_blob);
+        drop(handle);
+
+        crate::blob::restore(&objects, &key, payload.len() as u64, &dest)?;
+        assert_eq!(fs::read(&dest)?, payload);
+
+        let alias = temp.path().join("alias");
+        fs::hard_link(&blob_path, &alias)?;
+        assert!(open_blob_read(&blob_path).is_err());
         Ok(())
     }
 }

@@ -186,11 +186,14 @@ impl Lease {
             let root = store.root.clone();
             let objects = store.objects.clone();
             let gc_lock = store.gc_lock.clone();
+            let store_lock = store.store_lock.clone();
+            drop(store);
             Some(std::thread::spawn(move || {
                 crate::store::prune_candidates_detached(
                     &root,
                     &objects,
                     &gc_lock,
+                    &store_lock,
                     &slot_for_gc,
                     gc_candidates,
                 );

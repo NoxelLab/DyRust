@@ -1,4 +1,6 @@
-use crate::fs_util::{ensure_dir, ensure_regular, is_plain, write_bytes_atomic, write_text_atomic};
+use crate::fs_util::{
+    ensure_dir, ensure_regular, is_plain_path, write_bytes_atomic, write_text_atomic,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::{
@@ -687,7 +689,7 @@ fn read_existing_text(path: &Path) -> Result<Option<(String, TextEncoding)>> {
     match path.symlink_metadata() {
         Ok(m) => {
             ensure!(
-                is_plain(&m) && m.is_file(),
+                is_plain_path(path, &m) && m.is_file(),
                 "unsafe config file: {}",
                 path.display()
             );

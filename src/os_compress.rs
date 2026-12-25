@@ -1,6 +1,7 @@
-use crate::fs_util::{file_disk_bytes, is_plain_path};
+use crate::fs_util::{file_disk_bytes, file_link_count, is_plain_path};
 use anyhow::Result;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -202,7 +203,15 @@ fn clear_ntfs_compression(file: &fs::File) {
 }
 
 pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -> Result<bool> {
-    if !backend.is_supported() {
+    compress_file_in_place_with_links(path, backend, 1)
+}
+
+fn compress_file_in_place_with_links(
+    path: &Path,
+    backend: CompressionBackend,
+    max_links: u64,
+) -> Result<bool> {
+    if !backend.is_supported() || max_links == 0 {
         return Ok(false);
     }
     let meta = match path.symlink_metadata() {
@@ -222,9 +231,10 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
             };
             use windows_sys::Win32::{
                 Storage::FileSystem::{
-                    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_REPARSE_POINT,
-                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_PROVIDER_COMPRESSION_LZX,
-                    FILE_PROVIDER_COMPRESSION_XPRESS16K, WOF_PROVIDER_FILE,
+                    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
+                    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+                    FILE_PROVIDER_COMPRESSION_LZX, FILE_PROVIDER_COMPRESSION_XPRESS16K,
+                    WOF_PROVIDER_FILE,
                 },
                 System::{
                     IO::DeviceIoControl,
@@ -239,7 +249,12 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                 wof: WOF_EXTERNAL_INFO,
                 provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
             }
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if meta.file_attributes()
+                & (FILE_ATTRIBUTE_REPARSE_POINT
+                    | FILE_ATTRIBUTE_READONLY
+                    | FILE_ATTRIBUTE_ENCRYPTED)
+                != 0
+            {
                 return Ok(false);
             }
             let probe = match fs::OpenOptions::new()
@@ -252,7 +267,7 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) || matches!(e.raw_os_error(), Some(5 | 32)) =>
+                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
                 {
                     return Ok(false);
                 }
@@ -260,6 +275,11 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
             };
             if is_wof_backed(&probe) {
                 return Ok(false);
+            }
+            match file_link_count(&probe) {
+                Ok(n) if n > max_links => return Ok(false),
+                Ok(_) => {}
+                Err(_) => return Ok(false),
             }
             let mtime = probe.metadata()?.modified().ok();
             drop(probe);
@@ -274,16 +294,25 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) || matches!(e.raw_os_error(), Some(5 | 32)) =>
+                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
                 {
                     return Ok(false);
                 }
                 Err(e) => return Err(e.into()),
             };
-            if is_wof_backed(&file) {
+            let fmeta = file.metadata()?;
+            if !fmeta.is_file()
+                || fmeta.file_attributes()
+                    & (FILE_ATTRIBUTE_REPARSE_POINT
+                        | FILE_ATTRIBUTE_READONLY
+                        | FILE_ATTRIBUTE_ENCRYPTED)
+                    != 0
+                || is_wof_backed(&file)
+                || !file_link_count(&file).is_ok_and(|n| n <= max_links)
+            {
                 return Ok(false);
             }
-            if meta.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0 {
+            if fmeta.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0 {
                 clear_ntfs_compression(&file);
             }
             let algorithm = if backend == CompressionBackend::WindowsWofXpress16k {
@@ -318,7 +347,10 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
             };
             if ok == 0 {
                 let err = std::io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(1 | 5 | 32 | 50 | 300 | 344)) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(1 | 5 | 32 | 33 | 50 | 87 | 183 | 300 | 344 | 345 | 1920 | 6002 | 6009)
+                ) {
                     return Ok(false);
                 }
                 return Err(err.into());
@@ -330,6 +362,7 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
         }
         #[cfg(target_os = "linux")]
         CompressionBackend::LinuxBtrfsZstd => {
+            use crate::fs_util::is_plain;
             use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
             #[repr(C)]
             struct BtrfsIoctlDefragRangeArgs {
@@ -369,17 +402,27 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) || matches!(
+                        e.raw_os_error(),
+                        Some(libc::EISDIR | libc::ENXIO | libc::EROFS | libc::EBUSY)
                     ) =>
                 {
                     return Ok(false);
                 }
                 Err(e) => return Err(e.into()),
             };
-            let mtime = file.metadata()?.modified().ok();
+            let fmeta = file.metadata()?;
+            if !is_plain(&fmeta)
+                || !fmeta.is_file()
+                || !file_link_count(&file).is_ok_and(|n| n <= max_links)
+            {
+                return Ok(false);
+            }
+            let mtime = fmeta.modified().ok();
             let args = BtrfsIoctlDefragRangeArgs {
                 start: 0,
                 len: u64::MAX,
-                flags: 1,
+                flags: 3,
                 extent_thresh: 0,
                 compress_type: 3,
                 unused: [0; 4],
@@ -396,7 +439,16 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                 let err = std::io::Error::last_os_error();
                 if matches!(
                     err.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::EACCES)
+                    Some(
+                        libc::EOPNOTSUPP
+                            | libc::ENOTTY
+                            | libc::EINVAL
+                            | libc::EACCES
+                            | libc::EISDIR
+                            | libc::ENXIO
+                            | libc::EROFS
+                            | libc::EBUSY
+                    )
                 ) {
                     return Ok(false);
                 }
@@ -409,12 +461,25 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
         }
         #[cfg(target_os = "macos")]
         CompressionBackend::MacosApfs => {
+            use crate::fs_util::open_regular_read;
             use std::os::macos::fs::MetadataExt as _;
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+            use std::process::Stdio;
             const UF_COMPRESSED: u32 = 0x20;
-            if meta.st_flags() & UF_COMPRESSED != 0 {
+            if meta.st_flags() & UF_COMPRESSED != 0 || meta.nlink() != 1 {
                 return Ok(false);
             }
+            let Ok(opened) = open_regular_read(path) else {
+                return Ok(false);
+            };
+            let opened_meta = opened.metadata()?;
+            if opened_meta.dev() != meta.dev()
+                || opened_meta.ino() != meta.ino()
+                || !file_link_count(&opened).is_ok_and(|n| n == 1)
+            {
+                return Ok(false);
+            }
+            drop(opened);
             let Some(parent) = path.parent() else {
                 return Ok(false);
             };
@@ -424,10 +489,20 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
                 .rand_bytes(10)
                 .tempfile_in(parent)?;
             let tmp_path = tmp.into_temp_path();
+            let src_arg = std::path::absolute(path).unwrap_or_else(|_| {
+                if path.is_relative() && path.to_string_lossy().starts_with('-') {
+                    Path::new(".").join(path)
+                } else {
+                    path.to_owned()
+                }
+            });
             let status = std::process::Command::new("/usr/bin/ditto")
                 .args(["--hfsCompression"])
-                .arg(path)
+                .arg(&src_arg)
                 .arg(&tmp_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             if !status.is_ok_and(|s| s.success()) {
                 return Ok(false);
@@ -435,7 +510,10 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
             let Ok(new_meta) = tmp_path.symlink_metadata() else {
                 return Ok(false);
             };
-            if !is_plain_path(&tmp_path, &new_meta) || !new_meta.is_file() {
+            if !is_plain_path(&tmp_path, &new_meta)
+                || !new_meta.is_file()
+                || new_meta.len() != meta.len()
+            {
                 return Ok(false);
             }
             let after_disk = file_disk_bytes(&tmp_path, &new_meta);
@@ -446,7 +524,7 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
             if new_meta.permissions().mode() & 0o777 != want_mode {
                 let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(want_mode));
             }
-            fs::rename(&tmp_path, path)?;
+            tmp_path.persist(path)?;
             Ok(true)
         }
         CompressionBackend::None => Ok(false),
@@ -460,18 +538,28 @@ pub(crate) fn compress_tree_in_place(
     if !backend.is_supported() || !root.try_exists()? {
         return Ok(InPlaceCompressStats::default());
     }
-    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut seen: HashMap<crate::scan::Id, (PathBuf, usize)> = HashMap::new();
     let mut before_disk = 0u64;
     crate::pack::walk(root, |path, meta| {
         if meta.is_file() {
-            let disk = file_disk_bytes(path, meta);
-            before_disk = before_disk.saturating_add(disk);
-            if meta.len() >= 4096 {
-                files.push((path.to_owned(), disk));
+            let id = crate::scan::identity(path, meta)?;
+            if let Some((_, links)) = seen.get_mut(&id) {
+                *links = links.saturating_add(1);
+            } else {
+                let disk = file_disk_bytes(path, meta);
+                before_disk = before_disk.saturating_add(disk);
+                seen.insert(id, (path.to_owned(), 1));
             }
         }
         Ok(())
     })?;
+    let mut files: Vec<(PathBuf, u64)> = seen
+        .into_values()
+        .filter_map(|(path, links)| {
+            let len = path.symlink_metadata().ok()?.len();
+            (len >= 4096).then_some((path, links as u64))
+        })
+        .collect();
     let files_scanned = files.len();
     let compressed_count = std::sync::atomic::AtomicUsize::new(0);
     let jobs = {
@@ -488,16 +576,20 @@ pub(crate) fn compress_tree_in_place(
             crate::pack::jobs()
         }
     };
-    crate::pack::parallel(&mut files, jobs, |(path, _)| {
-        if compress_file_in_place(path, backend)? {
+    crate::pack::parallel(&mut files, jobs, |(path, max_links)| {
+        if compress_file_in_place_with_links(path, backend, *max_links)? {
             compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     })?;
+    let mut after_seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut after_disk = 0u64;
     crate::pack::walk(root, |path, meta| {
         if meta.is_file() {
-            after_disk = after_disk.saturating_add(file_disk_bytes(path, meta));
+            let id = crate::scan::identity(path, meta)?;
+            if after_seen.insert(id) {
+                after_disk = after_disk.saturating_add(file_disk_bytes(path, meta));
+            }
         }
         Ok(())
     })?;
@@ -585,6 +677,44 @@ mod tests {
         let ok = compress_file_in_place(&large, CompressionBackend::WindowsWofXpress16k)?;
         assert!(ok);
         assert!(file_disk_bytes(&large, &large.symlink_metadata()?) < data.len() as u64);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compress_tree_in_place_dedups_internal_hardlinks_and_skips_external_hardlinks() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree)?;
+        let data = vec![0x5Au8; 256 * 1024];
+        let internal_a = tree.join("a.rlib");
+        let internal_b = tree.join("b.rlib");
+        fs::write(&internal_a, &data)?;
+        fs::hard_link(&internal_a, &internal_b)?;
+
+        let shared_in = tree.join("shared.rlib");
+        let shared_out = temp.path().join("external.rlib");
+        fs::write(&shared_in, &data)?;
+        fs::hard_link(&shared_in, &shared_out)?;
+
+        let backend = detect_backend(&tree);
+        let st = compress_tree_in_place(&tree, backend)?;
+        assert_eq!(st.files_scanned, 2);
+        assert_eq!(st.files_compressed, 1);
+        assert!(st.after_disk_bytes < st.before_disk_bytes);
+        assert!(is_wof_backed(&crate::fs_util::open_regular_read(
+            &internal_a
+        )?));
+        assert!(is_wof_backed(&crate::fs_util::open_regular_read(
+            &internal_b
+        )?));
+        assert!(!is_wof_backed(&crate::fs_util::open_regular_read(
+            &shared_in
+        )?));
+        assert!(!is_wof_backed(&crate::fs_util::open_regular_read(
+            &shared_out
+        )?));
         Ok(())
     }
 }

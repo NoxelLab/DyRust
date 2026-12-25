@@ -1,7 +1,7 @@
 use crate::{
     fs_util::{
         available_space, clone_or_copy, ensure_dir, ensure_regular, is_lock_held, is_plain_dir,
-        try_open_lock_exclusive, try_reflink,
+        set_file_metadata_no_write, try_open_lock_exclusive, try_reflink,
     },
     hot, layout,
     lockfile::{lock_all_fingerprints, lock_overlap, verified_lock_package_map},
@@ -525,29 +525,46 @@ fn project_live_files(
         let placed = if file.len >= hot::HOT_MIN_FILE_BYTES
             && hot::is_immutable_dep_artifact(&file.rel, &norm_members)
         {
-            if try_reflink(&file.src, &dest)? {
-                #[cfg(not(unix))]
-                if let Ok(meta) = fs::symlink_metadata(&file.src)
-                    && let Ok(f) = fs::File::options().write(true).open(&dest)
-                    && let Ok(mtime) = meta.modified()
-                {
-                    let _ = f.set_modified(mtime);
-                }
-                #[cfg(unix)]
-                if let Ok(meta) = fs::symlink_metadata(&file.src)
-                    && let Ok(f) = fs::File::options().write(true).open(&dest)
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(mtime) = meta.modified() {
-                        let _ = f.set_modified(mtime);
+            let reflinked = match try_reflink(&file.src, &dest) {
+                Ok(true) => {
+                    let meta_ok = fs::symlink_metadata(&file.src)
+                        .ok()
+                        .and_then(|meta| {
+                            let mtime = meta.modified().ok()?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                Some((mtime, meta.permissions().mode() & 0o777))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                Some(mtime)
+                            }
+                        })
+                        .is_some_and(|stamp| {
+                            #[cfg(unix)]
+                            {
+                                set_file_metadata_no_write(&dest, stamp.0, stamp.1).is_ok()
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                set_file_metadata_no_write(&dest, stamp).is_ok()
+                            }
+                        });
+                    if meta_ok {
+                        true
+                    } else {
+                        let _ = fs::remove_file(&dest);
+                        false
                     }
-                    let _ = f.set_permissions(fs::Permissions::from_mode(
-                        meta.permissions().mode() & 0o777,
-                    ));
                 }
+                Ok(false) | Err(_) => false,
+            };
+            if reflinked {
                 true
             } else {
-                fs::hard_link(&file.src, &dest).is_ok()
+                hot::is_hardlink_safe_artifact(&file.rel, &norm_members)
+                    && fs::hard_link(&file.src, &dest).is_ok()
             }
         } else {
             false
@@ -1016,6 +1033,7 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
             fs::create_dir(req.dest_target)?;
         }
         pack::publish_directory(staging.path(), &dest_profile)?;
+        let _ = staging.keep();
         seeded_bytes
     } else {
         publish_delta_files(staging.path(), &dest_profile)?

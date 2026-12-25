@@ -1,8 +1,8 @@
 use crate::{
     blob,
     fs_util::{
-        available_space, ensure_dir, ensure_regular, file_disk_bytes, is_plain, is_plain_dir,
-        is_plain_path, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
+        available_space, ensure_dir, ensure_dir_create, ensure_regular, file_disk_bytes, is_plain,
+        is_plain_dir, is_plain_path, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
     },
     hot, layout, os_compress, scan,
 };
@@ -365,27 +365,71 @@ pub(crate) fn size(root: &Path) -> Result<u64> {
     Ok(size_pair(root)?.0)
 }
 
-pub(crate) fn size_pair(root: &Path) -> Result<(u64, u64)> {
-    let mut seen = HashSet::new();
-    size_pair_into(root, &mut seen)
+pub(crate) struct SlotSizeReport {
+    pub slot_logical: u64,
+    pub slot_disk: u64,
+    pub add_logical: u64,
+    pub add_disk: u64,
+    pub inodes: Vec<(scan::Id, u64)>,
 }
 
-pub(crate) fn size_pair_into(root: &Path, seen: &mut HashSet<scan::Id>) -> Result<(u64, u64)> {
+pub(crate) fn size_pair_with_inodes(
+    root: &Path,
+    global_seen: &mut HashSet<scan::Id>,
+) -> Result<SlotSizeReport> {
     if !root.try_exists()? {
-        return Ok((0, 0));
+        return Ok(SlotSizeReport {
+            slot_logical: 0,
+            slot_disk: 0,
+            add_logical: 0,
+            add_disk: 0,
+            inodes: Vec::new(),
+        });
     }
-    let mut logical = 0u64;
-    let mut disk = 0u64;
+    let mut slot_seen = HashSet::new();
+    let mut inodes = Vec::new();
+    let (mut slot_logical, mut slot_disk) = (0u64, 0u64);
+    let (mut add_logical, mut add_disk) = (0u64, 0u64);
     walk(root, |path, meta| {
-        if meta.is_file() && seen.insert(scan::identity(path, meta)?) {
-            logical = logical.checked_add(meta.len()).context("size overflow")?;
-            disk = disk
-                .checked_add(file_disk_bytes(path, meta))
-                .context("size overflow")?;
+        if meta.is_file() {
+            let id = scan::identity(path, meta)?;
+            #[cfg(not(any(unix, windows)))]
+            let is_slot_new = slot_seen.insert(id.clone());
+            #[cfg(any(unix, windows))]
+            let is_slot_new = slot_seen.insert(id);
+            #[cfg(not(any(unix, windows)))]
+            let is_global_new = global_seen.insert(id.clone());
+            #[cfg(any(unix, windows))]
+            let is_global_new = global_seen.insert(id);
+            if is_slot_new || is_global_new {
+                let len = meta.len();
+                let disk = file_disk_bytes(path, meta);
+                if is_slot_new {
+                    slot_logical = slot_logical.checked_add(len).context("size overflow")?;
+                    slot_disk = slot_disk.checked_add(disk).context("size overflow")?;
+                    inodes.push((id, len));
+                }
+                if is_global_new {
+                    add_logical = add_logical.checked_add(len).context("size overflow")?;
+                    add_disk = add_disk.checked_add(disk).context("size overflow")?;
+                }
+            }
         }
         Ok(())
     })?;
-    Ok((logical, disk))
+    Ok(SlotSizeReport {
+        slot_logical,
+        slot_disk,
+        add_logical,
+        add_disk,
+        inodes,
+    })
+}
+
+pub(crate) fn size_pair(root: &Path) -> Result<(u64, u64)> {
+    let mut seen = HashSet::new();
+    let report = size_pair_with_inodes(root, &mut seen)?;
+    Ok((report.slot_logical, report.slot_disk))
 }
 
 pub(crate) fn cold_size(
@@ -424,32 +468,41 @@ pub(crate) fn parallel_with_init<T: Send, S>(
     init: impl Fn() -> Result<S> + Sync,
     f: impl Fn(&mut S, &mut T) -> Result<()> + Sync,
 ) -> Result<()> {
-    if jobs == 1 || items.len() < 2 {
+    if jobs <= 1 || items.len() < 2 {
         let mut state = init()?;
         return items.iter_mut().try_for_each(|item| f(&mut state, item));
     }
     let count = jobs.min(items.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let ptr = items.as_mut_ptr() as usize;
-    let len = items.len();
+    let iter = std::sync::Mutex::new(items.iter_mut());
+    let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let mut workers = Vec::with_capacity(count);
         let init = &init;
         let f = &f;
-        let next = &next;
+        let iter = &iter;
+        let failed = &failed;
         for _ in 0..count {
             workers.push(std::thread::Builder::new().spawn_scoped(
                 scope,
                 move || -> Result<()> {
                     let mut state = init()?;
                     loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= len {
+                        if failed.load(std::sync::atomic::Ordering::Acquire) {
                             return Ok(());
                         }
-                        // SAFETY: each index 0..len is claimed at most once by AtomicUsize::fetch_add.
-                        let item = unsafe { &mut *(ptr as *mut T).add(idx) };
-                        f(&mut state, item)?;
+                        let next_item = {
+                            let Ok(mut guard) = iter.lock() else {
+                                return Ok(());
+                            };
+                            guard.next()
+                        };
+                        let Some(item) = next_item else {
+                            return Ok(());
+                        };
+                        if let Err(err) = f(&mut state, item) {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(err);
+                        }
                     }
                 },
             )?);
@@ -741,7 +794,12 @@ fn pack_entries(
     let hit_flags = std::sync::atomic::AtomicUsize::new(0);
     let hash_flags = std::sync::atomic::AtomicUsize::new(0);
     parallel(&mut primaries, jobs, |(name, e)| {
-        if let Some(cached_hash) = index.matches(bucket, name, e)
+        let cached = index.matches(bucket, name, e).or_else(|| {
+            is_debuginfo_rel_path(name)
+                .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
+                .flatten()
+        });
+        if let Some(cached_hash) = cached
             && objects.join(cached_hash).try_exists()?
             && blob::quick_verify(objects, cached_hash).is_ok()
         {
@@ -822,7 +880,9 @@ fn rollback_archive(
         }
     }
     if slot_archive.buckets.is_empty() {
-        fs::remove_file(archive_path)?;
+        if archive_path.try_exists()? {
+            fs::remove_file(archive_path)?;
+        }
     } else {
         write_json_atomic(archive_path, slot_archive, true)?;
     }
@@ -909,6 +969,199 @@ fn split_debuginfo_entries(packed: Archive) -> (Archive, Archive, u64, u64) {
     (regular, debuginfo, reg_bytes, dbg_bytes)
 }
 
+fn unit_hash_for_rel(rel: &str) -> Option<&str> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    match parts.as_slice() {
+        ["build", _, hash, ..] if layout::is_unit_hash(hash) => Some(hash),
+        [".fingerprint", dir, ..] => layout::split_pkg_hash(dir).map(|(_, h)| h),
+        ["deps", first, ..] | ["examples", first, ..] => {
+            if let Some(stem) = first.strip_suffix(".dSYM") {
+                layout::split_pkg_hash(stem).map(|(_, h)| h)
+            } else {
+                layout::file_hash(first)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unhashed_stem_key(rel: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if let Some(pos) = parts.iter().position(|p| p.ends_with(".dSYM")) {
+        let parent = parts[..pos].join("/");
+        let stem = parts[pos].strip_suffix(".dSYM")?;
+        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        return Some((parent, stem.replace('-', "_")));
+    }
+    let (parent, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let stem = file.split('.').next().unwrap_or(file);
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    Some((parent.to_owned(), stem.replace('-', "_")))
+}
+
+fn is_debuginfo_invalidating_artifact(rel: &str) -> bool {
+    if rel.starts_with(".fingerprint/") {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if matches!(
+        parts.as_slice(),
+        ["build", _, hash, "fingerprint", ..] if layout::is_unit_hash(hash)
+    ) {
+        return false;
+    }
+    !rel.ends_with(".d") && !rel.ends_with(".rmeta")
+}
+
+fn merge_retained_debuginfo(
+    regular: &Archive,
+    mut fresh_dbg: Archive,
+    prev_dbg: Option<&BucketManifest>,
+) -> (Archive, u64) {
+    if let Some(prev) = prev_dbg {
+        let mut reg_hashes: HashSet<&str> = HashSet::new();
+        let mut reg_hash_artifact_mtime: BTreeMap<&str, Duration> = BTreeMap::new();
+        let mut reg_stem_max_mtime: BTreeMap<(String, String), Duration> = BTreeMap::new();
+        for (name, e) in regular {
+            if e.hash.is_empty() {
+                continue;
+            }
+            let invalidates = is_debuginfo_invalidating_artifact(name);
+            if let Some(hash) = unit_hash_for_rel(name) {
+                reg_hashes.insert(hash);
+                if invalidates {
+                    reg_hash_artifact_mtime
+                        .entry(hash)
+                        .and_modify(|m| *m = (*m).max(e.mtime))
+                        .or_insert(e.mtime);
+                }
+            } else if invalidates && let Some(key) = unhashed_stem_key(name) {
+                reg_stem_max_mtime
+                    .entry(key)
+                    .and_modify(|m| *m = (*m).max(e.mtime))
+                    .or_insert(e.mtime);
+            }
+        }
+        let mut retained_files = Vec::new();
+        for (name, e) in &prev.entries {
+            if e.hash.is_empty() || fresh_dbg.contains_key(name) {
+                continue;
+            }
+            let keep = if let Some(hash) = unit_hash_for_rel(name) {
+                reg_hashes.contains(hash)
+                    && reg_hash_artifact_mtime
+                        .get(hash)
+                        .is_none_or(|&max_mtime| max_mtime <= e.mtime)
+            } else if let Some(key) = unhashed_stem_key(name) {
+                reg_stem_max_mtime
+                    .get(&key)
+                    .is_none_or(|&max_mtime| max_mtime <= e.mtime)
+            } else {
+                false
+            };
+            if keep {
+                fresh_dbg.insert(name.clone(), e.clone());
+                retained_files.push(name.clone());
+            }
+        }
+        for name in retained_files {
+            let detach = match fresh_dbg.get(&name).and_then(|e| e.link.as_deref()) {
+                Some(alias) => {
+                    let e = &fresh_dbg[&name];
+                    !fresh_dbg.get(alias).is_some_and(|t| {
+                        t.link.is_none()
+                            && !e.hash.is_empty()
+                            && t.hash == e.hash
+                            && t.size == e.size
+                            && t.mtime == e.mtime
+                            && {
+                                #[cfg(unix)]
+                                {
+                                    t.mode == e.mode
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    true
+                                }
+                            }
+                    })
+                }
+                None => false,
+            };
+            if detach {
+                fresh_dbg.get_mut(&name).unwrap().link = None;
+            }
+        }
+        let file_keys: Vec<String> = fresh_dbg
+            .iter()
+            .filter(|(_, e)| !e.hash.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (name, e) in &prev.entries {
+            if !e.hash.is_empty() || fresh_dbg.contains_key(name) {
+                continue;
+            }
+            let prefix = format!("{name}/");
+            if file_keys.iter().any(|fk| fk.starts_with(&prefix)) {
+                fresh_dbg.insert(name.clone(), e.clone());
+            }
+        }
+    }
+    let dbg_bytes = fresh_dbg
+        .values()
+        .filter(|e| e.link.is_none() && !e.hash.is_empty())
+        .fold(0u64, |sum, e| sum.saturating_add(e.size));
+    (fresh_dbg, dbg_bytes)
+}
+
+fn merge_retained_root(mut fresh: Archive, prev: &BucketManifest) -> (Archive, u64) {
+    let mut retained = Vec::new();
+    for (name, e) in &prev.entries {
+        if fresh.contains_key(name) {
+            continue;
+        }
+        fresh.insert(name.clone(), e.clone());
+        retained.push(name.clone());
+    }
+    for name in retained {
+        let detach = match fresh.get(&name).and_then(|e| e.link.as_deref()) {
+            Some(alias) => {
+                let e = &fresh[&name];
+                !fresh.get(alias).is_some_and(|t| {
+                    t.link.is_none()
+                        && !e.hash.is_empty()
+                        && t.hash == e.hash
+                        && t.size == e.size
+                        && t.mtime == e.mtime
+                        && {
+                            #[cfg(unix)]
+                            {
+                                t.mode == e.mode
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        }
+                })
+            }
+            None => false,
+        };
+        if detach {
+            fresh.get_mut(&name).unwrap().link = None;
+        }
+    }
+    let bytes = fresh
+        .values()
+        .filter(|e| e.link.is_none() && !e.hash.is_empty())
+        .fold(0u64, |sum, e| sum.saturating_add(e.size));
+    (fresh, bytes)
+}
+
+fn is_cargo_root_meta_file(name: &str) -> bool {
+    layout::CARGO_LOCK_FILES.contains(&name) || matches!(name, "CACHEDIR.TAG" | ".rustc_info.json")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct HotRestoreCtx<'a> {
     pub hot_dir: &'a Path,
@@ -949,7 +1202,8 @@ pub(crate) fn freeze_slot_filtered(
             continue;
         }
         ensure!(
-            is_incremental_bucket(&bucket)
+            bucket == ROOT_BUCKET
+                || is_incremental_bucket(&bucket)
                 || is_debuginfo_bucket(&bucket)
                 || !slot_archive.buckets.contains_key(&bucket),
             "bucket already archived: {bucket}"
@@ -958,6 +1212,14 @@ pub(crate) fn freeze_slot_filtered(
         if entries.is_empty() {
             remove_bucket_files(&target, &root, files_only, &entries)?;
             continue;
+        }
+        if bucket == ROOT_BUCKET
+            && let Some(prev) = slot_archive.buckets.get(&bucket)
+        {
+            let safe_merge = entries
+                .keys()
+                .all(|name| !prev.entries.contains_key(name) || is_cargo_root_meta_file(name));
+            ensure!(safe_merge, "bucket already archived: {bucket}");
         }
         let (packed, hits, hashed) = pack_entries(&bucket, &root, entries, objects, &index, jobs)?;
         let (after, _) = snapshot_dir(&root, files_only)?;
@@ -974,16 +1236,33 @@ pub(crate) fn freeze_slot_filtered(
             && bucket != ROOT_BUCKET
             && !is_incremental_bucket(&bucket)
             && !is_debuginfo_bucket(&bucket);
-        let (regular_entries, debug_entries, regular_bytes, debug_bytes) = if split_debug {
-            split_debuginfo_entries(packed)
-        } else {
-            (packed, Archive::new(), logical_bytes, 0)
-        };
-        let debug_bucket_name =
-            (!debug_entries.is_empty()).then(|| format!("{bucket}{DEBUGINFO_SUFFIX}"));
+        let (mut regular_entries, raw_debug_entries, mut regular_bytes, raw_debug_bytes) =
+            if split_debug {
+                split_debuginfo_entries(packed)
+            } else {
+                (packed, Archive::new(), logical_bytes, 0)
+            };
+        let live_keys: Vec<String> = regular_entries.keys().cloned().collect();
+        if bucket == ROOT_BUCKET
+            && let Some(prev) = &prev_bucket
+        {
+            let (merged, merged_bytes) = merge_retained_root(regular_entries, prev);
+            regular_entries = merged;
+            regular_bytes = merged_bytes;
+        }
+        let debug_bucket_name = split_debug.then(|| format!("{bucket}{DEBUGINFO_SUFFIX}"));
         let prev_debug_bucket = debug_bucket_name
             .as_ref()
             .and_then(|name| slot_archive.buckets.get(name).cloned());
+        let (debug_entries, debug_bytes) = if split_debug {
+            merge_retained_debuginfo(
+                &regular_entries,
+                raw_debug_entries,
+                prev_debug_bucket.as_ref(),
+            )
+        } else {
+            (raw_debug_entries, raw_debug_bytes)
+        };
         if let Some(old_dbg) = &prev_debug_bucket {
             old_hashes.extend(
                 old_dbg
@@ -1003,13 +1282,17 @@ pub(crate) fn freeze_slot_filtered(
             );
         }
         if let Some(dbg_name) = &debug_bucket_name {
-            slot_archive.buckets.insert(
-                dbg_name.clone(),
-                BucketManifest {
-                    logical_bytes: debug_bytes,
-                    entries: debug_entries.clone(),
-                },
-            );
+            if !debug_entries.is_empty() {
+                slot_archive.buckets.insert(
+                    dbg_name.clone(),
+                    BucketManifest {
+                        logical_bytes: debug_bytes,
+                        entries: debug_entries.clone(),
+                    },
+                );
+            } else if prev_debug_bucket.is_some() {
+                slot_archive.buckets.remove(dbg_name);
+            }
         }
         write_json_atomic(&archive_path, &slot_archive, true)?;
         if !files_only {
@@ -1025,7 +1308,11 @@ pub(crate) fn freeze_slot_filtered(
                         index.record_bucket(&bucket, &regular_entries);
                     }
                     if let Some(dbg_name) = &debug_bucket_name {
-                        index.record_bucket(dbg_name, &debug_entries);
+                        if !debug_entries.is_empty() {
+                            index.record_bucket(dbg_name, &debug_entries);
+                        } else if prev_debug_bucket.is_some() {
+                            index.remove_bucket(dbg_name);
+                        }
                     }
                     index.saved_at = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1089,7 +1376,7 @@ pub(crate) fn freeze_slot_filtered(
             };
             let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
             let move_res = (|| -> Result<()> {
-                for name in regular_entries.keys() {
+                for name in &live_keys {
                     let src = root.join(relative(name)?);
                     if !src.try_exists()? {
                         continue;
@@ -1409,10 +1696,8 @@ pub(crate) fn thaw_slot_with_hot(
                         });
                         dirs.dedup();
                         for dir in dirs {
-                            if !dir.try_exists()? {
-                                fs::create_dir_all(&dir)?;
-                            }
-                            ensure_dir(&dir)?;
+                            ensure_safe_ancestors(&dest, &dir)?;
+                            ensure_dir_create(&dir)?;
                         }
                     }
                     for (idx, (name, e)) in manifest.entries.iter().enumerate() {
@@ -1428,6 +1713,9 @@ pub(crate) fn thaw_slot_with_hot(
                                     "unsafe file in managed target: {}",
                                     dst.display()
                                 );
+                                if is_debuginfo_bucket(&bucket) {
+                                    continue;
+                                }
                                 let saved = backup.path().join(format!("orig-{idx}"));
                                 publish_directory(&dst, &saved)?;
                                 backed_up.push((saved, dst.clone()));
@@ -1633,6 +1921,8 @@ pub(crate) fn restore_staged_buckets_with_hot(
         }
     }
     files.sort_unstable_by_key(|(_, _, e)| std::cmp::Reverse(e.size));
+    let force_verify =
+        verify_sha256 || std::env::var_os("DYRUST_VERIFY_RESTORE").is_some_and(|v| v == "1");
     parallel_with_init(
         &mut files,
         jobs(),
@@ -1642,18 +1932,22 @@ pub(crate) fn restore_staged_buckets_with_hot(
                 e.size >= hot::HOT_MIN_FILE_BYTES
                     && hot::is_immutable_dep_artifact(rel, ctx.workspace_members)
             });
-            if eligible_hot
+            let allow_hardlink =
+                hot.is_some_and(|ctx| hot::is_hardlink_safe_artifact(rel, ctx.workspace_members));
+            if !force_verify
+                && eligible_hot
                 && let Some(ctx) = hot
-                && hot::try_restore_from_hot(
-                    ctx.hot_dir,
-                    objects,
-                    &e.hash,
-                    e.size,
-                    e.mtime,
+                && hot::try_restore_from_hot(hot::HotRestoreReq {
+                    hot_dir: ctx.hot_dir,
+                    objects_dir: objects,
+                    hash: &e.hash,
+                    size: e.size,
+                    mtime: e.mtime,
                     #[cfg(unix)]
-                    e.mode,
+                    mode: e.mode,
                     dest,
-                )?
+                    allow_hardlink,
+                })?
             {
                 return Ok(());
             }
@@ -1670,7 +1964,7 @@ pub(crate) fn restore_staged_buckets_with_hot(
                 && let Some(ctx) = hot
                 && ctx.allow_promote
             {
-                hot::promote_to_hot(ctx.hot_dir, &e.hash, dest, ctx.backend);
+                hot::promote_to_hot(ctx.hot_dir, &e.hash, dest, ctx.backend, allow_hardlink);
             }
             Ok(())
         },
@@ -2306,6 +2600,213 @@ mod tests {
         assert!(is_debuginfo_rel_path(
             "build/demo/0123456789abcdef/out/demo.pdb"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn debuginfo_repack_preserves_untouched_drops_rebuilt_and_thaw_keeps_live_pdb() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let new_time = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+
+        let keep_rlib = slot.join("target/debug/deps/libkeep-1111111111111111.rlib");
+        let keep_pdb = slot.join("target/debug/deps/keep-1111111111111111.pdb");
+        let rebuilt_rlib = slot.join("target/debug/deps/librebuilt-2222222222222222.rlib");
+        let rebuilt_pdb = slot.join("target/debug/deps/rebuilt-2222222222222222.pdb");
+        fs::create_dir_all(keep_rlib.parent().unwrap())?;
+        for (p, data) in [
+            (&keep_rlib, b"keep-rlib".as_slice()),
+            (&keep_pdb, b"keep-pdb".as_slice()),
+            (&rebuilt_rlib, b"rebuilt-rlib-v1".as_slice()),
+            (&rebuilt_pdb, b"rebuilt-pdb-v1".as_slice()),
+        ] {
+            fs::write(p, data)?;
+            fs::File::options()
+                .write(true)
+                .open(p)?
+                .set_modified(old_time)?;
+        }
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let check_filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_debuginfo: false,
+            include_host_for_targets: true,
+        };
+        thaw_slot(&slot, &objects, &check_filter)?;
+        fs::write(&rebuilt_rlib, b"rebuilt-rlib-v2")?;
+        fs::File::options()
+            .write(true)
+            .open(&rebuilt_rlib)?
+            .set_modified(new_time)?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let repacked = SlotArchive::read(&slot)?;
+        let dbg_entries = &repacked.buckets["debug@debuginfo"].entries;
+        assert!(dbg_entries.contains_key("deps/keep-1111111111111111.pdb"));
+        assert!(!dbg_entries.contains_key("deps/rebuilt-2222222222222222.pdb"));
+
+        thaw_slot(&slot, &objects, &check_filter)?;
+        fs::write(&keep_pdb, b"fresh-live-pdb")?;
+        thaw_slot(&slot, &objects, &RestoreFilter::All)?;
+        assert_eq!(fs::read(&keep_pdb)?, b"fresh-live-pdb");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_with_init_handles_zero_jobs_and_fails_fast() -> Result<()> {
+        let mut items = vec![1, 2, 3, 4];
+        parallel_with_init(
+            &mut items,
+            0,
+            || Ok(10),
+            |bias, x| {
+                *x += *bias;
+                Ok(())
+            },
+        )?;
+        assert_eq!(items, vec![11, 12, 13, 14]);
+
+        let mut fail_items: Vec<i32> = (0..16).collect();
+        let res = parallel_with_init(
+            &mut fail_items,
+            4,
+            || Ok(()),
+            |(), x| {
+                if *x == 0 {
+                    anyhow::bail!("boom");
+                }
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn debuginfo_repack_keeps_pdb_when_only_fingerprint_or_rmeta_is_newer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let new_time = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+
+        let rlib = slot.join("target/debug/deps/libkeep-1111111111111111.rlib");
+        let rmeta = slot.join("target/debug/deps/libkeep-1111111111111111.rmeta");
+        let fp = slot.join("target/debug/.fingerprint/keep-1111111111111111/lib-keep");
+        let pdb = slot.join("target/debug/deps/keep-1111111111111111.pdb");
+        fs::create_dir_all(rlib.parent().unwrap())?;
+        fs::create_dir_all(fp.parent().unwrap())?;
+        for (p, data) in [
+            (&rlib, b"keep-rlib".as_slice()),
+            (&rmeta, b"keep-rmeta".as_slice()),
+            (&fp, b"fp-v1".as_slice()),
+            (&pdb, b"keep-pdb".as_slice()),
+        ] {
+            fs::write(p, data)?;
+            fs::File::options()
+                .write(true)
+                .open(p)?
+                .set_modified(old_time)?;
+        }
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let check_filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_debuginfo: false,
+            include_host_for_targets: true,
+        };
+        thaw_slot(&slot, &objects, &check_filter)?;
+        fs::File::options()
+            .write(true)
+            .open(&rmeta)?
+            .set_modified(new_time)?;
+        fs::File::options()
+            .write(true)
+            .open(&fp)?
+            .set_modified(new_time)?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        let repacked = SlotArchive::read(&slot)?;
+        assert!(
+            repacked.buckets["debug@debuginfo"]
+                .entries
+                .contains_key("deps/keep-1111111111111111.pdb")
+        );
+
+        thaw_slot(&slot, &objects, &RestoreFilter::All)?;
+        let mut index = HashIndex::load(&slot);
+        index.saved_at = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        index.save(&slot);
+        let stats = freeze_slot_filtered(&slot, &objects, false)?;
+        assert_eq!(stats.index_hits, 4);
+        assert_eq!(stats.hashed_files, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn root_bucket_repack_merges_retained_entries_and_restores_all() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let slot = root.path().join("slot");
+        let objects = root.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let rustc_info = slot.join("target/.rustc_info.json");
+        let cache_tag = slot.join("target/CACHEDIR.TAG");
+        let custom_file = slot.join("target/custom.txt");
+        let dep_file = slot.join("target/debug/deps/libdemo.rlib");
+        fs::create_dir_all(dep_file.parent().unwrap())?;
+        fs::write(&rustc_info, br#"{"rustc_fingerprint":1}"#)?;
+        fs::write(&cache_tag, b"tag-v1")?;
+        fs::write(&custom_file, b"custom")?;
+        fs::write(&dep_file, vec![7u8; 4096])?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        assert!(!rustc_info.exists());
+        assert!(!cache_tag.exists());
+        assert!(!custom_file.exists());
+        assert!(!dep_file.exists());
+        let before = SlotArchive::read(&slot)?;
+        assert!(before.buckets.contains_key(ROOT_BUCKET));
+
+        let deferred_trash = slot.join(format!("{STAGING}abcdef123456"));
+        fs::create_dir(&deferred_trash)?;
+        let cargo_lock = slot.join("target/.cargo-lock");
+        fs::create_dir_all(slot.join("target"))?;
+        fs::write(&cache_tag, b"tag-v2")?;
+        fs::write(&cargo_lock, b"lock")?;
+
+        freeze_slot_filtered(&slot, &objects, false)?;
+        assert!(!cache_tag.exists());
+        assert!(!cargo_lock.exists());
+        assert!(deferred_trash.is_dir());
+        let after = SlotArchive::read(&slot)?;
+        let root_entries = &after.buckets[ROOT_BUCKET].entries;
+        assert!(root_entries.contains_key(".rustc_info.json"));
+        assert!(root_entries.contains_key("CACHEDIR.TAG"));
+        assert!(root_entries.contains_key("custom.txt"));
+        assert!(root_entries.contains_key(".cargo-lock"));
+
+        fs::create_dir_all(slot.join("target"))?;
+        fs::write(&custom_file, b"conflict")?;
+        assert!(freeze_slot_filtered(&slot, &objects, false).is_err());
+        fs::remove_file(&custom_file)?;
+
+        thaw(&slot, &objects)?;
+        assert_eq!(fs::read(&rustc_info)?, br#"{"rustc_fingerprint":1}"#);
+        assert_eq!(fs::read(&cache_tag)?, b"tag-v2");
+        assert_eq!(fs::read(&cargo_lock)?, b"lock");
+        assert_eq!(fs::read(&custom_file)?, b"custom");
+        assert_eq!(fs::read(&dep_file)?, vec![7u8; 4096]);
         Ok(())
     }
 }
