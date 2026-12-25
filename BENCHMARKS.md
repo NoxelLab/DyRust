@@ -10,9 +10,15 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 - **WSL2 Ubuntu-24.04**: `rustc 1.100.1` / `cargo 1.100.1`, ext4 (`--in-place` unsupported and skipped)
 - **macOS 15** (GitHub Actions `macos-15-intel`, x86_64): `rustc 1.101.0` / `cargo 1.101.0`, APFS (with APFS `--in-place` transparent compression and CoW cloning)
 
+### Windows 11 (NTFS)
+
 ![Windows 11 real-world storage reduction chart](docs/assets/storage-windows.svg)
 
+### Linux (WSL2 / ext4)
+
 ![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
+
+### macOS 15 (APFS, CI)
 
 ![macOS 15 real-world storage reduction chart](docs/assets/storage-macos.svg)
 

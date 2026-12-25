@@ -4,7 +4,7 @@
 
 [English](README.md) | 日本語 | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Rust での開発時に増えがちなディスク使用量を 69〜94% 削減します。
+Rust 開発でのディスク使用量を 69〜94% 削減します。
 
 複数ワークスペースに残る中間生成物を重複排除と zstd 圧縮でまとめて保管し、次のビルド前に必要なプロファイルだけを自動で復元します。最終バイナリは通常の `target/` に残し、`CARGO_BUILD_BUILD_DIR` を使って中間生成物だけを管理領域へ分離します。
 
@@ -13,9 +13,15 @@ Rust での開発時に増えがちなディスク使用量を 69〜94% 削減�
 
 ## ベンチマーク
 
+### Windows 11 (NTFS)
+
 ![Windows 11 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-windows.svg)
 
+### Linux (WSL2 / ext4)
+
 ![Linux (WSL2) 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-linux.svg)
+
+### macOS 15 (APFS, CI)
 
 ![macOS 15 実運用ワークロードのディスク容量削減グラフ](docs/assets/storage-macos.svg)
 

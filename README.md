@@ -4,7 +4,7 @@
 
 English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Cut the disk usage that builds up during Rust development by 69–94%.
+Cut Rust development disk usage by 69–94%.
 
 DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 
@@ -13,9 +13,15 @@ DyRust deduplicates and zstd-compresses idle intermediate build artifacts across
 
 ## Benchmark
 
+### Windows 11 (NTFS)
+
 ![Windows 11 real-world storage reduction chart](docs/assets/storage-windows.svg)
 
+### Linux (WSL2 / ext4)
+
 ![Linux (WSL2) real-world storage reduction chart](docs/assets/storage-linux.svg)
+
+### macOS 15 (APFS, CI)
 
 ![macOS 15 real-world storage reduction chart](docs/assets/storage-macos.svg)
 

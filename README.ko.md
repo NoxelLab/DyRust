@@ -4,7 +4,7 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | 한국어
 
-Rust 개발 중에 쉽게 불어나는 디스크 용량을 69–94% 줄입니다.
+Rust 개발의 디스크 사용량을 69–94% 줄입니다.
 
 여러 작업 공간의 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고, 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 최종 바이너리와 라이브러리는 기존 `target/`에 그대로 두고, `CARGO_BUILD_BUILD_DIR`로 중간 산출물만 관리 디렉터리로 분리합니다.
 
@@ -13,9 +13,15 @@ Rust 개발 중에 쉽게 불어나는 디스크 용량을 69–94% 줄입니다
 
 ## 벤치마크
 
+### Windows 11 (NTFS)
+
 ![Windows 11 실사용 워크로드 디스크 절감 그래프](docs/assets/storage-windows.svg)
 
+### Linux (WSL2 / ext4)
+
 ![Linux (WSL2) 실사용 워크로드 디스크 절감 그래프](docs/assets/storage-linux.svg)
+
+### macOS 15 (APFS, CI)
 
 ![macOS 15 실사용 워크로드 디스크 절감 그래프](docs/assets/storage-macos.svg)
 

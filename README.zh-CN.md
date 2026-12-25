@@ -4,7 +4,7 @@
 
 [English](README.md) | [日本語](README.ja.md) | 简体中文 | [한국어](README.ko.md)
 
-将 Rust 开发过程中容易膨胀的磁盘占用减少 69–94%。
+将 Rust 开发的磁盘占用减少 69–94%。
 
 DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压缩保存，并在下次构建时仅自动恢复所需的 profile。最终可执行文件和库仍输出到 Cargo 默认的 `target/`，仅通过 `CARGO_BUILD_BUILD_DIR` 重定向中间产物目录。
 
@@ -13,9 +13,15 @@ DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压�
 
 ## 基准测试
 
+### Windows 11 (NTFS)
+
 ![Windows 11 真实工作负载存储缩减图表](docs/assets/storage-windows.svg)
 
+### Linux (WSL2 / ext4)
+
 ![Linux (WSL2) 真实工作负载存储缩减图表](docs/assets/storage-linux.svg)
+
+### macOS 15 (APFS, CI)
 
 ![macOS 15 真实工作负载存储缩减图表](docs/assets/storage-macos.svg)
 
