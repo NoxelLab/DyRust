@@ -1,12 +1,51 @@
 # Benchmarks
 
-All storage numbers report logical file sizes (including final outputs) across isolated workspace copies unless marked `disk_bytes`. Test names and outcomes were verified against default Cargo in every phase. See [`docs/storage.md`](docs/storage.md) for methodology and settings.
+All storage numbers report logical file sizes (including final outputs) across isolated workspace copies unless marked `disk_bytes` / `--in-place`. Test names and outcomes were verified against default Cargo in every phase. See [`docs/storage.md`](docs/storage.md) for methodology and settings.
 
-## Idle storage reduction (`auto`)
+## Real-world workloads
+
+Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) using [`benches/bench_real_world.py`](benches/bench_real_world.py). Each workload builds real crates.io dependency graphs (`web-api`: `axum`, `tokio`, `serde`, `tower`, `tracing`, `tracing-subscriber`, `uuid`, `anyhow`; `http-worker`: `tokio`, `hyper`, `tower`, `futures`, `serde`, `tracing`; `cli-tool`: `clap`, `regex`, `rayon`, `zstd`, `sha2`, `tempfile`; `data-pipe`: `rayon`, `regex`, `zstd`, `sha2`, `rand`, `uuid`, `tempfile`; `proxy-svc`: `axum`, `hyper`, `tokio`, `tower`, `clap`, `tracing`, `tracing-subscriber`, `serde`).
+
+- **Windows 11**: `rustc 1.93.0` / `cargo 1.93.0`, NTFS (with Windows WOF LZX `--in-place` support)
+- **WSL2 Ubuntu-24.04**: `rustc 1.100.1` / `cargo 1.100.1`, ext4 (`--in-place` unsupported and skipped)
+
+![Real-world storage reduction chart](docs/assets/storage-auto.svg)
+
+### Storage reduction (MiB)
+
+| OS | Scenario | Plain Cargo | `auto` packed | `--in-place` (disk) | `lean` packed | `lean` (7d) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Windows 11 | `single` (`web-api × 1`) | 303.1 | 75.4 (**-75.1%**) | 71.6 (**-76.4%**) | 59.3 (-80.4%) | 56.7 (**-81.3%**) |
+| Windows 11 | `worktrees5` (`web-api × 5`) | 1,313.3 | 245.0 (**-81.3%**) | 329.0 (**-74.9%**) | 150.3 (-88.6%) | 138.3 (**-89.5%**) |
+| Windows 11 | `multirepo5` (5 distinct repos) | 1,377.1 | 311.2 (**-77.4%**) | 643.8 (-53.2%) | 226.5 (-83.6%) | 214.2 (**-84.4%**) |
+| WSL2 ext4 | `single` (`web-api × 1`) | 314.1 | 78.0 (**-75.2%**) | unsupported | 50.6 (-83.9%) | 48.5 (**-84.5%**) |
+| WSL2 ext4 | `worktrees5` (`web-api × 5`) | 1,382.9 | 163.9 (**-88.1%**) | unsupported | 98.9 (-92.8%) | 89.6 (**-93.5%**) |
+| WSL2 ext4 | `multirepo5` (5 distinct repos) | 1,562.3 | 263.9 (**-83.1%**) | unsupported | 163.1 (-89.6%) | 153.2 (**-90.2%**) |
+
+### Restore, test, and build timings
+
+| OS | Scenario | Detail |
+| :--- | :--- | :--- |
+| Windows 11 | `single` | Cargo warm test `128 ms` / check `6.12 s`; DyRust warm `260 ms` / `--in-place` test **`310 ms`** / Hot layer restore **`529 ms`** (`hot` 194.7 MiB) / cold CAS restore **`1.17 s`** / `check` `6.56 s` (`@debuginfo` skipped) |
+| Windows 11 | `worktrees5` | Seeded `743.1 MiB`, shared pool `52` crates (`177.1 MiB`), `pack` `48.9 s`, `--in-place` `16.0 s`, `check` `11.5 s` (`@debuginfo` skipped), merge `test` `449 ms` |
+| Windows 11 | `multirepo5` | Total cold build `71.6 s → 69.3 s` (faster than Cargo), seeded `903.2 MiB`, shared pool `136` crates (`542.3 MiB`), `pack` `73.7 s`, `--in-place` `12.6 s` |
+| WSL2 ext4 | `single` | Cargo warm test `36 ms` / check `4.11 s`; DyRust warm `50 ms` / Hot layer restore **`101 ms`** (`hot` 166.9 MiB) / cold CAS restore **`108 ms`** / `pack` **`403 ms`** / `check` `3.87 s` |
+| WSL2 ext4 | `worktrees5` | Total cold build `33.9 s → 32.8 s`, seeded `647.9 MiB`, shared pool `51` crates (`162.0 MiB`), `pack` `1.31 s`, `check` `3.78 s`, merge `test` `50 ms` |
+| WSL2 ext4 | `multirepo5` | Total cold build `30.3 s → 29.1 s`, seeded `643.2 MiB`, shared pool `128` crates (`452.1 MiB`), `pack` `1.61 s`, `check` `3.70 s`, merge `test` `55 ms` |
+
+### Notes on measured behavior
+
+- **`auto` `packed_7d_bytes` in the raw JSON**: In the `auto` arm, the restore benchmarks immediately precede the 7-day `prune` step, promoting `166.9–194.7 MiB` into `hot/`. Because that sits below the default `hot` budget (`1 GiB`), `prune` retains `hot/` for fast subsequent restores (`280.0 MiB` single / `431.8 MiB` worktrees5 / `500.1 MiB` multirepo5 on Windows; `254.7 / 327.2 / 428.3 MiB` on WSL2). The `lean` arm runs no intermediate restore, so `packed_7d_bytes` reflects pure archived storage with expired incremental caches removed. Under budget pressure or `--pool-max-size 0`, `hot/` is evicted automatically.
+- **`--in-place` across shared slots**: `dyrust pack --in-place` skips files hard-linked outside the target slot to avoid altering other live targets, so `multirepo5` on Windows (which seeds heavily across slots) shows `-53.2%` rather than the `-74.9%` to `-76.4%` seen on `worktrees5` and `single`. On Linux ext4, `--in-place` reports unsupported and exits cleanly.
+- **`@debuginfo` skip on `check`**: Verified `true` on all Windows scenarios (`debug@debuginfo` stays archived on `dyrust check --lib`). On Linux default profiles, external `.pdb`/`.dSYM` debuginfo files are not emitted.
+
+---
+
+## Upstream crate benchmarks (1–3 copies, historical)
+
+### Idle storage reduction (`auto`)
 
 Generated from [`docs/storage-auto.json`](docs/storage-auto.json). Two or three workspace copies per case; observed peak disk usage during active pack/restore cycles was 1.06–1.31x default Cargo.
-
-![Idle storage reduction chart](docs/assets/storage-auto.svg)
 
 | Project · OS | Active (MiB) | Packed idle (MiB) | Saved |
 | :--- | ---: | ---: | ---: |
@@ -23,7 +62,7 @@ Generated from [`docs/storage-auto.json`](docs/storage-auto.json). Two or three 
 
 \* Minimal consumer test (upstream crate archives omit full test fixtures). Windows additional crates used Rust 1.97.1 with `CARGO_PROFILE_TEST_DEBUG=0`; `percent-encoding` and `httpdate` used default profiles.
 
-## Single workspace (`--copies 1`)
+### Single workspace (`--copies 1`)
 
 Generated from [`docs/storage-single.json`](docs/storage-single.json) (Windows, Rust 1.93.0, default profiles, single workspace copy). Unlike the 2–3 copy runs above, savings come strictly from zstd compression rather than cross-copy deduplication.
 
@@ -34,7 +73,7 @@ Generated from [`docs/storage-single.json`](docs/storage-single.json) (Windows, 
 
 Compared with 3 copies of `httpdate-1.0.4` (78.0% saved), cross-copy deduplication adds the remaining ~5.2 percentage points on top of zstd compression.
 
-## Active `disk_bytes` (historical snapshot)
+### Active `disk_bytes` (historical snapshot)
 
 From [`docs/storage-active.json`](docs/storage-active.json) (sum of 3 workspaces; `GetCompressedFileSizeW` on Windows NTFS, `st_blocks * 512` on WSL2 ext4). Post-test packing was disabled. The WSL2 rows are historical measurements from an earlier revision that included Linux ext4 incremental packing.
 
@@ -45,9 +84,9 @@ From [`docs/storage-active.json`](docs/storage-active.json) (sum of 3 workspaces
 | `percent-encoding-2.3.2` · WSL2 | 30.01 MiB | 25.33 MiB | 15.59% | 15.59% |
 | `httpdate-1.0.4` · WSL2 | 687.32 MiB | 683.07 MiB | 0.62% | 0.61% |
 
-Observed logical peaks were 0.94–1.09x default Cargo. Restoring and retesting `httpdate` on Windows took 0.96–4.45 s because NTFS-compressed files >= 1 MiB are synced before publishing.
+Observed logical peaks were 0.94–1.09x default Cargo. Restoring and retesting `httpdate` on Windows took 0.96–4.45 s in that earlier revision (prior to removing per-file `sync_all()` and adding the hot shared layer and checksum fast path).
 
-## Active `lean` mode (no test debuginfo)
+### Active `lean` mode (no test debuginfo)
 
 From [`docs/storage-lean.json`](docs/storage-lean.json) (sum of 3 workspaces; median timings; before packing). Windows: Rust 1.93.0; WSL2: Rust 1.100.1.
 
@@ -60,7 +99,7 @@ From [`docs/storage-lean.json`](docs/storage-lean.json) (sum of 3 workspaces; me
 
 Repeated test-function edit loops (10 alternating rounds, single workspace, delayed 10 s NTFS allocation check) are recorded in [`docs/storage-loop-delayed.json`](docs/storage-loop-delayed.json).
 
-## `compact` mode (pack after every passing test)
+### `compact` mode (pack after every passing test)
 
 From [`docs/storage-test-packed.json`](docs/storage-test-packed.json) (sum of 3 workspaces; timings include unpack, test, and repack).
 
@@ -73,9 +112,16 @@ From [`docs/storage-test-packed.json`](docs/storage-test-packed.json) (sum of 3 
 
 ## Reproducing
 
-Build the binary with `cargo build --release --locked --bin dyrust`. The scripts require Python 3.12+, local `.crate` archives matching `PINNED_ARCHIVES` in `benches/bench_storage_auto.py`, and cached Cargo dependencies.
+Build the binary with `cargo build --release --locked --bin dyrust`. The scripts require Python 3.12+ and cached Cargo dependencies.
 
 ```sh
+# Real-world workloads (single, 5 worktrees, 5 distinct repos)
+python benches/bench_real_world.py --check-templates
+python benches/bench_real_world.py --binary target/release/dyrust.exe --output docs/storage-real-world-win.json
+python3 benches/bench_real_world.py --binary target/release/dyrust --output docs/storage-real-world-wsl.json
+python benches/report_real_world.py
+
+# Historical pinned upstream crate benchmarks
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --copies 3 --output samples.json
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --archives <crate-archive-directory> --copies 1 --output single.json
 python benches/bench_storage_auto.py --binary target/release/dyrust.exe --workspace <tokio-1.54.2> -p tokio --edit-file tokio/src/lib.rs --features full,test-util --output tokio.json

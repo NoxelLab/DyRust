@@ -1,0 +1,166 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+import bench_real_world as rw
+import report_real_world as rrw
+
+
+TEST_OUTPUT = """running 1 test
+test tests::smoke ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+"""
+
+
+class RealWorldBenchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+
+    def test_templates_write_manifest_source_and_variant(self):
+        lock = self.base / "Cargo.lock"
+        lock.write_text("version = 3\n", encoding="utf-8")
+        for name in rw.TEMPLATES:
+            dest = self.base / name
+            rw.write_template(dest, name, variant="wt-2", lock_file=lock)
+            self.assertTrue((dest / "Cargo.toml").is_file())
+            self.assertIn('"wt-2"', (dest / "src/lib.rs").read_text(encoding="utf-8"))
+            self.assertEqual((dest / "Cargo.lock").read_text(encoding="utf-8"), "version = 3\n")
+
+    def test_sanitize_env_strips_cargo_and_rustflags_overrides(self):
+        dirty = {
+            "CARGO_BUILD_BUILD_DIR": "/tmp/b",
+            "CARGO_TARGET_DIR": "/tmp/t",
+            "RUSTC_WRAPPER": "sccache",
+            "CARGO_PROFILE_TEST_DEBUG": "2",
+            "RUSTFLAGS": "-Copt-level=2",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-Copt-level=1",
+            "KEEP_ME": "yes",
+        }
+        with patch.dict(os.environ, dirty, clear=True):
+            clean = rw.sanitize_env({"DYRUST_STORAGE_DIR": "/store"})
+        for key in (
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_TARGET_DIR",
+            "RUSTC_WRAPPER",
+            "CARGO_PROFILE_TEST_DEBUG",
+            "RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        ):
+            self.assertNotIn(key, clean)
+        self.assertEqual(clean["KEEP_ME"], "yes")
+        self.assertEqual(clean["DYRUST_STORAGE_DIR"], "/store")
+        self.assertEqual(clean["RUSTUP_AUTO_INSTALL"], "0")
+
+    def test_age_slots_updates_only_hex_slot_metadata(self):
+        store = self.base / "store"
+        slot_id = "a" * 64
+        slot = store / "managed-v1/slots" / slot_id
+        other = store / "managed-v1/slots/not-a-slot"
+        slot.mkdir(parents=True)
+        other.mkdir(parents=True)
+        now = int(time.time())
+        (slot / "meta.json").write_text(json.dumps({"last_used": now}), encoding="utf-8")
+        (other / "meta.json").write_text(json.dumps({"last_used": now}), encoding="utf-8")
+
+        count = rw.age_slots(store, days=7)
+        self.assertEqual(count, 1)
+        aged_ts = json.loads((slot / "meta.json").read_text(encoding="utf-8"))["last_used"]
+        other_ts = json.loads((other / "meta.json").read_text(encoding="utf-8"))["last_used"]
+        self.assertLessEqual(aged_ts, now - 7 * 86_400 + 5)
+        self.assertEqual(other_ts, now)
+
+    def test_run_scenario_schema_with_mocks(self):
+        lock_cache = {}
+        lock_file = self.base / "web-api.lock"
+        lock_file.write_text("version = 3\n", encoding="utf-8")
+
+        def fake_gen(proj, env, offline_only):
+            dest = proj / "Cargo.lock"
+            dest.write_text("version = 3\n", encoding="utf-8")
+            return dest
+
+        def fake_run(cmd, cwd, env, expect_tests=False, expected_inv=None):
+            if cmd[1] == "pack":
+                return 12.5, json.dumps({"in_place_supported": True, "in_place_backend": "windows-wof-lzx"}), None
+            if cmd[1] == "prune":
+                return 9.0, json.dumps({"applied": True}), None
+            return 10.0, TEST_OUTPUT, ([("tests::smoke", "ok")] if expect_tests else None)
+
+        fake_status = {
+            "pool_crates": 5,
+            "pool_logical_bytes": 1000,
+            "archive_objects_bytes": 300,
+            "pool_only_objects_bytes": 200,
+            "hot_bytes": 400,
+            "hot_disk_bytes": 200,
+            "slots": [{"seeded_bytes": 50, "packed_profiles": ["debug@debuginfo"]}],
+        }
+        with patch.object(rw, "generate_lockfile", fake_gen), \
+             patch.object(rw, "run_cmd", fake_run), \
+             patch.object(rw, "read_status", return_value=fake_status), \
+             patch.object(rw.base, "usage", side_effect=lambda *a, **kw: 1000):
+            res = rw.run_scenario("single", "dyrust", self.base, lock_cache, offline_only=True)
+
+        self.assertEqual(res["scenario"], "single")
+        self.assertEqual(res["workspaces"], 1)
+        self.assertIn("active_bytes", res["cargo"])
+        self.assertIn("restore_cold_test_ms", res["dyrust_auto"])
+        self.assertIn("restore_hot_test_ms", res["dyrust_auto"])
+        self.assertTrue(res["dyrust_auto"]["debuginfo_skipped_on_check"])
+        self.assertIn("packed_7d_bytes", res["dyrust_auto"])
+        self.assertIn("packed_7d_bytes", res["dyrust_lean"])
+
+    def test_report_real_world_chart_renders_valid_svg_and_in_place_bar(self):
+        def fake_scenario(name, cargo_b, auto_p, in_place_d, lean_7d, supported):
+            return {
+                "scenario": name,
+                "cargo": {"active_bytes": cargo_b, "active_disk_bytes": cargo_b},
+                "dyrust_auto": {
+                    "packed_bytes": auto_p,
+                    "in_place_supported": supported,
+                    "in_place_disk_bytes": in_place_d,
+                },
+                "dyrust_lean": {"packed_7d_bytes": lean_7d},
+            }
+
+        runs = [
+            {
+                "platform": "Windows-11",
+                "wsl": False,
+                "scenarios": [
+                    fake_scenario("single", 300 * 2**20, 75 * 2**20, 72 * 2**20, 57 * 2**20, True),
+                    fake_scenario("worktrees5", 1300 * 2**20, 245 * 2**20, 329 * 2**20, 138 * 2**20, True),
+                    fake_scenario("multirepo5", 1377 * 2**20, 311 * 2**20, 644 * 2**20, 214 * 2**20, True),
+                ],
+            },
+            {
+                "platform": "Linux-6.6",
+                "wsl": True,
+                "scenarios": [
+                    fake_scenario("single", 314 * 2**20, 78 * 2**20, 279 * 2**20, 49 * 2**20, False),
+                    fake_scenario("worktrees5", 1383 * 2**20, 164 * 2**20, 1227 * 2**20, 90 * 2**20, False),
+                    fake_scenario("multirepo5", 1562 * 2**20, 264 * 2**20, 1485 * 2**20, 153 * 2**20, False),
+                ],
+            },
+        ]
+        svg = rrw.chart(runs)
+        root = ET.fromstring(svg)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("Single repo (web-api × 1) · Windows · --in-place", svg)
+        self.assertIn("5 worktrees (web-api × 5) · Linux (WSL2) · lean (7d)", svg)
+        self.assertIn("5 distinct repos · Windows · auto", svg)
+        self.assertIn("#60a5fa", svg)
+        self.assertIn("-76.0%", svg)
+        self.assertIn("-93.5%", svg)
+        self.assertEqual(svg.count("· --in-place"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

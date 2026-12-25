@@ -1,0 +1,346 @@
+{
+  "runs": [
+    {
+      "platform": "Windows-11-10.0.26200-SP0",
+      "wsl": false,
+      "versions": {
+        "cargo": "cargo 1.93.0 (083ac5135 2025-12-15)",
+        "rustc": "rustc 1.93.0 (254b59607 2026-01-19)"
+      },
+      "scenarios": [
+        {
+          "scenario": "single",
+          "workspaces": 1,
+          "templates": [
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 317777188,
+            "active_disk_bytes": 317777188,
+            "total_cold_ms": 10410.42,
+            "warm_test_ms": 128.36,
+            "warm_check_ms": 6121.31
+          },
+          "dyrust_auto": {
+            "active_bytes": 275543070,
+            "active_disk_bytes": 275543070,
+            "total_cold_ms": 11041.11,
+            "seeded_bytes": 0,
+            "pool_crates": 52,
+            "pool_logical_bytes": 185695562,
+            "archive_objects_bytes": 78704544,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "windows-wof-lzx",
+            "in_place_supported": true,
+            "in_place_ms": 4726.4,
+            "in_place_disk_bytes": 75043282,
+            "in_place_test_ms": 310.32,
+            "pack_ms": 14191.12,
+            "packed_bytes": 79092652,
+            "packed_disk_bytes": 79092652,
+            "warm_test_ms": 259.51,
+            "restore_cold_test_ms": 1174.48,
+            "hot_bytes": 204169202,
+            "hot_disk_bytes": 204169202,
+            "restore_hot_test_ms": 528.93,
+            "restore_check_ms": 6564.48,
+            "debuginfo_skipped_on_check": true,
+            "aged_slots": 1,
+            "prune_7d_ms": 177.64,
+            "packed_7d_bytes": 293641936,
+            "packed_7d_disk_bytes": 293641936
+          },
+          "dyrust_lean": {
+            "active_bytes": 187946066,
+            "active_disk_bytes": 187946066,
+            "total_cold_ms": 13949.23,
+            "pack_ms": 17315.86,
+            "packed_bytes": 62173205,
+            "packed_disk_bytes": 62173205,
+            "aged_slots": 1,
+            "prune_7d_ms": 148.31,
+            "packed_7d_bytes": 59473460,
+            "packed_7d_disk_bytes": 59473460
+          }
+        },
+        {
+          "scenario": "worktrees5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 1377093662,
+            "active_disk_bytes": 1377093662,
+            "total_cold_ms": 57512.49
+          },
+          "dyrust_auto": {
+            "active_bytes": 1078919271,
+            "active_disk_bytes": 1078919271,
+            "total_cold_ms": 67194.86,
+            "seeded_bytes": 779195688,
+            "pool_crates": 52,
+            "pool_logical_bytes": 185695562,
+            "archive_objects_bytes": 255279797,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "windows-wof-lzx",
+            "in_place_supported": true,
+            "in_place_ms": 15974.16,
+            "in_place_disk_bytes": 344977854,
+            "in_place_test_ms": 1861.64,
+            "pack_ms": 48872.07,
+            "packed_bytes": 256881944,
+            "packed_disk_bytes": 256881944,
+            "restore_check_ms": 11540.4,
+            "debuginfo_skipped_on_check": true,
+            "restore_merge_test_ms": 449.04,
+            "aged_slots": 5,
+            "prune_7d_ms": 566.05,
+            "packed_7d_bytes": 452814491,
+            "packed_7d_disk_bytes": 452814491
+          },
+          "dyrust_lean": {
+            "active_bytes": 726322625,
+            "active_disk_bytes": 726322625,
+            "total_cold_ms": 68310.81,
+            "pack_ms": 43053.61,
+            "packed_bytes": 157554981,
+            "packed_disk_bytes": 157554981,
+            "aged_slots": 5,
+            "prune_7d_ms": 318.4,
+            "packed_7d_bytes": 145062643,
+            "packed_7d_disk_bytes": 145062643
+          }
+        },
+        {
+          "scenario": "multirepo5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "http-worker",
+            "cli-tool",
+            "data-pipe",
+            "proxy-svc"
+          ],
+          "cargo": {
+            "active_bytes": 1443968363,
+            "active_disk_bytes": 1443968363,
+            "total_cold_ms": 71623.77
+          },
+          "dyrust_auto": {
+            "active_bytes": 1269199700,
+            "active_disk_bytes": 1269199700,
+            "total_cold_ms": 69349.7,
+            "seeded_bytes": 947113911,
+            "pool_crates": 136,
+            "pool_logical_bytes": 568693704,
+            "archive_objects_bytes": 324280788,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "windows-wof-lzx",
+            "in_place_supported": true,
+            "in_place_ms": 12632.56,
+            "in_place_disk_bytes": 675061751,
+            "in_place_test_ms": 588.62,
+            "pack_ms": 73730.07,
+            "packed_bytes": 326349851,
+            "packed_disk_bytes": 326349851,
+            "restore_check_ms": 10569.08,
+            "debuginfo_skipped_on_check": true,
+            "restore_merge_test_ms": 443.31,
+            "aged_slots": 5,
+            "prune_7d_ms": 755.17,
+            "packed_7d_bytes": 524398339,
+            "packed_7d_disk_bytes": 524398339
+          },
+          "dyrust_lean": {
+            "active_bytes": 878350569,
+            "active_disk_bytes": 878350569,
+            "total_cold_ms": 72226.08,
+            "pack_ms": 77713.51,
+            "packed_bytes": 237451024,
+            "packed_disk_bytes": 237451024,
+            "aged_slots": 5,
+            "prune_7d_ms": 656.49,
+            "packed_7d_bytes": 224596436,
+            "packed_7d_disk_bytes": 224596436
+          }
+        }
+      ]
+    },
+    {
+      "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+      "wsl": true,
+      "versions": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+      },
+      "scenarios": [
+        {
+          "scenario": "single",
+          "workspaces": 1,
+          "templates": [
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 329358877,
+            "active_disk_bytes": 332931072,
+            "total_cold_ms": 7191.56,
+            "warm_test_ms": 35.93,
+            "warm_check_ms": 4112.2
+          },
+          "dyrust_auto": {
+            "active_bytes": 290054378,
+            "active_disk_bytes": 292298752,
+            "total_cold_ms": 6862.75,
+            "seeded_bytes": 0,
+            "pool_crates": 51,
+            "pool_logical_bytes": 169845177,
+            "archive_objects_bytes": 81300354,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "none",
+            "in_place_supported": false,
+            "in_place_ms": 7.22,
+            "in_place_disk_bytes": 292298752,
+            "in_place_test_ms": 53.59,
+            "pack_ms": 403.2,
+            "packed_bytes": 81787511,
+            "packed_disk_bytes": 83406848,
+            "warm_test_ms": 50.0,
+            "restore_cold_test_ms": 107.58,
+            "hot_bytes": 175042894,
+            "hot_disk_bytes": 175042894,
+            "restore_hot_test_ms": 101.29,
+            "restore_check_ms": 3867.22,
+            "debuginfo_skipped_on_check": false,
+            "aged_slots": 1,
+            "prune_7d_ms": 11.84,
+            "packed_7d_bytes": 267084867,
+            "packed_7d_disk_bytes": 269361152
+          },
+          "dyrust_lean": {
+            "active_bytes": 164912768,
+            "active_disk_bytes": 167157760,
+            "total_cold_ms": 6524.54,
+            "pack_ms": 299.93,
+            "packed_bytes": 53042798,
+            "packed_disk_bytes": 54751232,
+            "aged_slots": 1,
+            "prune_7d_ms": 8.41,
+            "packed_7d_bytes": 50903559,
+            "packed_7d_disk_bytes": 52224000
+          }
+        },
+        {
+          "scenario": "worktrees5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api",
+            "web-api"
+          ],
+          "cargo": {
+            "active_bytes": 1450127120,
+            "active_disk_bytes": 1461334016,
+            "total_cold_ms": 33915.58
+          },
+          "dyrust_auto": {
+            "active_bytes": 1276059079,
+            "active_disk_bytes": 1286889472,
+            "total_cold_ms": 32772.18,
+            "seeded_bytes": 679380708,
+            "pool_crates": 51,
+            "pool_logical_bytes": 169845177,
+            "archive_objects_bytes": 169904436,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "none",
+            "in_place_supported": false,
+            "in_place_ms": 24.17,
+            "in_place_disk_bytes": 1286889472,
+            "in_place_test_ms": 48.35,
+            "pack_ms": 1307.63,
+            "packed_bytes": 171904288,
+            "packed_disk_bytes": 175521792,
+            "restore_check_ms": 3783.16,
+            "debuginfo_skipped_on_check": false,
+            "restore_merge_test_ms": 50.5,
+            "aged_slots": 5,
+            "prune_7d_ms": 41.96,
+            "packed_7d_bytes": 343056900,
+            "packed_7d_disk_bytes": 346206208
+          },
+          "dyrust_lean": {
+            "active_bytes": 693481916,
+            "active_disk_bytes": 704307200,
+            "total_cold_ms": 31273.07,
+            "pack_ms": 893.76,
+            "packed_bytes": 103705868,
+            "packed_disk_bytes": 106262528,
+            "aged_slots": 5,
+            "prune_7d_ms": 30.18,
+            "packed_7d_bytes": 93993201,
+            "packed_7d_disk_bytes": 96149504
+          }
+        },
+        {
+          "scenario": "multirepo5",
+          "workspaces": 5,
+          "templates": [
+            "web-api",
+            "http-worker",
+            "cli-tool",
+            "data-pipe",
+            "proxy-svc"
+          ],
+          "cargo": {
+            "active_bytes": 1638222312,
+            "active_disk_bytes": 1650360320,
+            "total_cold_ms": 30276.96
+          },
+          "dyrust_auto": {
+            "active_bytes": 1543829298,
+            "active_disk_bytes": 1556856832,
+            "total_cold_ms": 29079.89,
+            "seeded_bytes": 674427839,
+            "pool_crates": 128,
+            "pool_logical_bytes": 474074212,
+            "archive_objects_bytes": 274169757,
+            "pool_only_objects_bytes": 0,
+            "in_place_backend": "none",
+            "in_place_supported": false,
+            "in_place_ms": 29.27,
+            "in_place_disk_bytes": 1556856832,
+            "in_place_test_ms": 43.36,
+            "pack_ms": 1614.27,
+            "packed_bytes": 276682926,
+            "packed_disk_bytes": 282079232,
+            "restore_check_ms": 3702.71,
+            "debuginfo_skipped_on_check": false,
+            "restore_merge_test_ms": 55.16,
+            "aged_slots": 5,
+            "prune_7d_ms": 46.86,
+            "packed_7d_bytes": 449123300,
+            "packed_7d_disk_bytes": 454111232
+          },
+          "dyrust_lean": {
+            "active_bytes": 832609704,
+            "active_disk_bytes": 845623296,
+            "total_cold_ms": 28600.67,
+            "pack_ms": 1341.18,
+            "packed_bytes": 171005126,
+            "packed_disk_bytes": 176967680,
+            "aged_slots": 5,
+            "prune_7d_ms": 39.25,
+            "packed_7d_bytes": 160623099,
+            "packed_7d_disk_bytes": 164638720
+          }
+        }
+      ]
+    }
+  ]
+}

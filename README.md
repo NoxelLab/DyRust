@@ -4,18 +4,18 @@
 
 English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-Cut the disk usage that builds up during Rust development by 62–90%.
+Cut the disk usage that builds up during Rust development by 75–94%.
 
 DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 
-- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 62–90% even on standard NTFS and ext4 volumes.
+- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 75–94% even on standard NTFS and ext4 volumes.
 - **Non-invasive across Windows, Linux, and macOS**: Works with stock `cargo` (1.91+) without requiring a `RUSTC_WRAPPER`, a custom Cargo fork, or a replacement build system, while keeping final binaries in `target/`.
 
 ## Benchmark
 
-![Idle storage reduction chart](docs/assets/storage-auto.svg)
+![Real-world storage reduction chart](docs/assets/storage-auto.svg)
 
-Logical file sizes across 2–3 workspace copies (including final outputs), measured before and after packing idle slots (single-workspace savings depend mainly on zstd compression rather than cross-copy deduplication). Active builds use slightly more space than plain Cargo, peak usage during pack/restore reached 1.06–1.31x Cargo's peak, and restoring adds latency to the next build. See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-auto.json](docs/storage-auto.json) for full results and reproduction steps.
+Measured with real crates.io dependency graphs across a single repo (`-75%`), 5 distinct repos (`-77–90%`), and 5 worktrees (`-81–94%`) on Windows 11 (NTFS) and WSL2 Ubuntu-24.04 (ext4). Windows NTFS also supports `--in-place` transparent compression (`-75–76%` with zero unpack wait). Single-repo restore/test latency measured `~0.1 s` on Linux/WSL2 and `0.53 s` (hot shared layer) / `1.17 s` (cold CAS) / `0.31 s` (`--in-place`) on Windows 11; shared crate seeding also trimmed total cold build time on multi-workspace runs (`71.6 s → 69.3 s` on Windows, `30.3 s → 29.1 s` on WSL2). See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
 
 ## Install
 
@@ -98,6 +98,7 @@ Pack idle slots, enforce limits, clean `CARGO_HOME` caches, or view and change t
 dyrust pack --min-age-days 7 --dry-run
 dyrust pack --min-age-days 7 --apply
 dyrust pack --cold-only --apply
+dyrust pack --in-place --apply
 dyrust pack --apply --background
 
 dyrust prune --max-size 20GiB --dry-run

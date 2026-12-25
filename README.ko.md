@@ -4,18 +4,18 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | 한국어
 
-Rust 개발 중에 쉽게 불어나는 디스크 용량을 62–90% 줄입니다.
+Rust 개발 중에 쉽게 불어나는 디스크 용량을 75–94% 줄입니다.
 
 여러 작업 공간의 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고, 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 최종 바이너리와 라이브러리는 기존 `target/`에 그대로 두고, `CARGO_BUILD_BUILD_DIR`로 중간 산출물만 관리 디렉터리로 분리합니다.
 
-- **삭제하지 않고 줄였다가 자동 복원(비 CoW 환경에서도 유효)**: 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 전체 재빌드를 피하면서도 CoW / Reflink가 없는 일반 Windows(NTFS)나 Linux(ext4)에서도 62–90%를 절감할 수 있습니다.
+- **삭제하지 않고 줄였다가 자동 복원(비 CoW 환경에서도 유효)**: 유휴 중간 산출물을 중복 제거와 zstd 압축으로 보관하고 다음 빌드 시 필요한 프로파일만 자동으로 복원합니다. 전체 재빌드를 피하면서도 CoW / Reflink가 없는 일반 Windows(NTFS)나 Linux(ext4)에서도 75–94%를 절감할 수 있습니다.
 - **비침습적이며 3개 OS 완벽 지원**: `RUSTC_WRAPPER`나 Cargo 포크, 별도 빌드 시스템 교체를 강제하지 않고 기본 `cargo`(1.91+)와 `target/`의 최종 바이너리를 그대로 유지한 채 Windows / Linux / macOS에서 동작합니다.
 
 ## 벤치마크
 
-![유휴 스토리지 절감 그래프](docs/assets/storage-auto.svg)
+![실사용 워크로드 디스크 절감 그래프](docs/assets/storage-auto.svg)
 
-작업 공간 2–3개 복사본 기준 논리 파일 크기(최종 출력물 포함)의 압축 전후 비교입니다(단일 작업 공간에서는 주로 zstd 압축률에 따라 절감됩니다). 빌드 중 사용량은 기본 Cargo보다 다소 늘어나며, 압축·복원 중 최대 사용량은 1.06–1.31배였습니다. 복원 시 다음 빌드 시간이 늘어납니다. 전체 결과와 재현 방법은 [BENCHMARKS.md](BENCHMARKS.md)와 [docs/storage-auto.json](docs/storage-auto.json)을 참고하세요.
+실제 crates.io 의존성 그래프를 사용해 Windows 11(NTFS)과 WSL2 Ubuntu-24.04(ext4)에서 단일 저장소(`-75%`), 서로 다른 5개 프로젝트(`-77–90%`), 5개 worktree(`-81–94%`)를 실측한 결과입니다. Windows NTFS의 `--in-place` 투명 압축은 해제 대기 0초로 `75–76%`를 절감합니다. 단일 저장소 복원+테스트 시간은 Linux/WSL2에서 약 `0.1초`, Windows 11에서 Hot 계층 `0.53초` / 콜드 CAS `1.17초` / `--in-place` `0.31초`였으며, 공유 시딩 덕분에 다중 저장소 초기 전체 빌드 시간도 단축되었습니다(Windows: `71.6 s → 69.3 s`, WSL2: `30.3 s → 29.1 s`). 전체 결과와 재현 방법은 [BENCHMARKS.md](BENCHMARKS.md)와 [docs/storage-real-world.json](docs/storage-real-world.json)을 참고하세요.
 
 ## 설치
 
@@ -98,6 +98,7 @@ dyrust nextest run --profile ci
 dyrust pack --min-age-days 7 --dry-run
 dyrust pack --min-age-days 7 --apply
 dyrust pack --cold-only --apply
+dyrust pack --in-place --apply
 dyrust pack --apply --background
 
 dyrust prune --max-size 20GiB --dry-run

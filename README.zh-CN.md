@@ -4,18 +4,18 @@
 
 [English](README.md) | [日本語](README.ja.md) | 简体中文 | [한국어](README.ko.md)
 
-将 Rust 开发过程中容易膨胀的磁盘占用减少 62–90%。
+将 Rust 开发过程中容易膨胀的磁盘占用减少 75–94%。
 
 DyRust 会把多个工作区中闲置的中间构建产物去重后以 zstd 压缩保存，并在下次构建时仅自动恢复所需的 profile。最终可执行文件和库仍输出到 Cargo 默认的 `target/`，仅通过 `CARGO_BUILD_BUILD_DIR` 重定向中间产物目录。
 
-- **不删除即可大幅瘦身，非 CoW 文件系统同样有效**：对休眠的中间构建产物进行内容去重与 zstd 压缩，下次构建时仅自动恢复所需 profile；既避免全量重编，又能在不支持 CoW / Reflink 的常规 Windows（NTFS）和 Linux（ext4）上稳定减少 62–90% 磁盘占用。
+- **不删除即可大幅瘦身，非 CoW 文件系统同样有效**：对休眠的中间构建产物进行内容去重与 zstd 压缩，下次构建时仅自动恢复所需 profile；既避免全量重编，又能在不支持 CoW / Reflink 的常规 Windows（NTFS）和 Linux（ext4）上稳定减少 75–94% 磁盘占用。
 - **无侵入且原生支持三大平台**：无需强制启用 `RUSTC_WRAPPER`、修改 Cargo 或替换构建系统，直接配合原生 `cargo`（1.91+）运行并保留 `target/` 中的最终产物，完整支持 Windows / Linux / macOS。
 
 ## 基准测试
 
-![闲置存储占用缩减图表](docs/assets/storage-auto.svg)
+![真实工作负载存储缩减图表](docs/assets/storage-auto.svg)
 
-数据为 2–3 个工作区副本的逻辑文件大小（含最终输出）在闲置压缩前后的对比（单个工作区的缩减比例主要取决于 zstd 压缩效果）。活跃构建时占用略高于原生 Cargo，压缩与恢复期间峰值为原生 Cargo 的 1.06–1.31 倍，恢复操作会增加下次构建耗时。完整数据与复现方式见 [BENCHMARKS.md](BENCHMARKS.md) 和 [docs/storage-auto.json](docs/storage-auto.json)。
+基于真实 crates.io 依赖图在 Windows 11（NTFS）和 WSL2 Ubuntu-24.04（ext4）上的实测结果：单仓库 `-75%`、5 个独立项目 `-77–90%`、5 个 worktree `-81–94%`。Windows NTFS 的 `--in-place` 透明压缩可在零解压等待下减少 `75–76%`。单仓库恢复并测试耗时在 Linux/WSL2 上约 `0.1 秒`，在 Windows 11 上为热共享层 `0.53 秒` / 冷 CAS `1.17 秒` / `--in-place` `0.31 秒`；跨工作区共享预热还缩短了 5 项目冷构建总耗时（Windows: `71.6 s → 69.3 s`，WSL2: `30.3 s → 29.1 s`）。完整数据与复现方式见 [BENCHMARKS.md](BENCHMARKS.md) 和 [docs/storage-real-world.json](docs/storage-real-world.json)。
 
 ## 安装
 
@@ -98,6 +98,7 @@ dyrust nextest run --profile ci
 dyrust pack --min-age-days 7 --dry-run
 dyrust pack --min-age-days 7 --apply
 dyrust pack --cold-only --apply
+dyrust pack --in-place --apply
 dyrust pack --apply --background
 
 dyrust prune --max-size 20GiB --dry-run
