@@ -791,26 +791,38 @@ fn pack_entries(
         .iter_mut()
         .filter(|(_, e)| !e.hash.is_empty() && e.link.is_none())
         .collect();
+    primaries.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.size));
     let hit_flags = std::sync::atomic::AtomicUsize::new(0);
     let hash_flags = std::sync::atomic::AtomicUsize::new(0);
-    parallel(&mut primaries, jobs, |(name, e)| {
-        let cached = index.matches(bucket, name, e).or_else(|| {
-            is_debuginfo_rel_path(name)
-                .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
-                .flatten()
-        });
-        if let Some(cached_hash) = cached
-            && objects.join(cached_hash).try_exists()?
-            && blob::quick_verify(objects, cached_hash).is_ok()
-        {
-            e.hash = cached_hash.to_owned();
-            hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
-        }
-        e.hash = blob::publish_file(objects, &root.join(*name), e.size)?;
-        hash_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    })?;
+    parallel_with_init(
+        &mut primaries,
+        jobs,
+        blob::PackScratch::new,
+        |scratch, (name, e)| {
+            let cached = index.matches(bucket, name, e).or_else(|| {
+                is_debuginfo_rel_path(name)
+                    .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
+                    .flatten()
+            });
+            if let Some(cached_hash) = cached
+                && objects.join(cached_hash).try_exists()?
+                && blob::verify_existing_blob(objects, cached_hash, e.size, false).is_ok()
+            {
+                e.hash = cached_hash.to_owned();
+                hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+            e.hash = blob::publish_file_with_scratch(
+                objects,
+                &root.join(*name),
+                e.size,
+                scratch,
+                false,
+            )?;
+            hash_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    )?;
     let hits = hit_flags.into_inner();
     let hashed = hash_flags.into_inner();
     let link_targets: Vec<_> = entries

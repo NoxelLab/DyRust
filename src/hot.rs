@@ -1,23 +1,24 @@
 use crate::{
     blob,
     fs_util::{
-        ensure_dir_create, file_disk_bytes, is_plain_path, set_file_metadata_no_write, try_reflink,
-        valid_key,
+        ensure_dir_create, file_disk_bytes, file_link_count, is_plain_path, open_regular_read,
+        set_file_metadata_no_write, try_open_lock_exclusive, try_reflink, valid_key,
     },
-    layout, os_compress,
+    layout, os_compress, pack, scan,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const HOT_MIN_FILE_BYTES: u64 = 64 * 1024;
 const HOT_TEMP: &str = ".dyrust-hot-";
+const HOT_CMP_TEMP: &str = ".dyrust-hot-cmp-";
 const APFS_TEMP: &str = ".dyrust-apfs-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -150,7 +151,7 @@ pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
     if !is_plain_path(&hot_path, &meta) || !meta.is_file() || meta.len() != size {
         return Ok(false);
     }
-    if blob::quick_verify(objects_dir, hash).is_err() {
+    if blob::quick_verify_sized(objects_dir, hash, size).is_err() {
         return Ok(false);
     }
     match try_reflink(&hot_path, dest) {
@@ -229,6 +230,180 @@ pub(crate) fn promote_to_hot(
     }
     let _ = fs::hard_link(&tmp, &dest);
     let _ = fs::remove_file(&tmp);
+}
+
+fn is_transient_fs_err(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::StorageFull
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 112)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn compress_idle_entries(
+    hot_dir: &Path,
+    objects_dir: &Path,
+    lock_path: &Path,
+    store_lock_path: &Path,
+    backend: os_compress::CompressionBackend,
+) -> Result<os_compress::InPlaceCompressStats> {
+    if !backend.is_supported() || !hot_dir.try_exists()? {
+        return Ok(os_compress::InPlaceCompressStats::default());
+    }
+    let Some(_guard) = try_open_lock_exclusive(lock_path)? else {
+        return Ok(os_compress::InPlaceCompressStats::default());
+    };
+    let mut keys: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(hot_dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(valid_key) {
+            keys.push(entry.path());
+        }
+    }
+    let files_scanned = keys.len();
+    let files_compressed = AtomicUsize::new(0);
+    let before_disk_total = AtomicU64::new(0);
+    let after_disk_total = AtomicU64::new(0);
+    let jobs = pack::jobs().min(4);
+    pack::parallel(&mut keys, jobs, |path| {
+        let Some(key) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_key(s))
+        else {
+            return Ok(());
+        };
+        if !objects_dir.join(key).try_exists().unwrap_or(false) {
+            return Ok(());
+        }
+        let Ok(meta) = path.symlink_metadata() else {
+            return Ok(());
+        };
+        if !is_plain_path(path, &meta) || !meta.is_file() || meta.len() < 4096 {
+            return Ok(());
+        }
+        if os_compress::is_already_compressed(path, &meta, backend) {
+            return Ok(());
+        }
+        let mut opened = match open_regular_read(path) {
+            Ok(f) => f,
+            Err(_) => return Ok(()),
+        };
+        if !file_link_count(&opened).is_ok_and(|n| n == 1) {
+            return Ok(());
+        }
+        let opened_meta = match opened.metadata() {
+            Ok(m) => m,
+            Err(err) if is_transient_fs_err(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let id = match scan::identity(path, &opened_meta) {
+            Ok(id) => id,
+            Err(err) if is_transient_fs_err(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let need_space = opened_meta.len().saturating_mul(2).saturating_add(32 << 20);
+        if crate::fs_util::available_space(hot_dir).is_ok_and(|free| free < need_space) {
+            return Ok(());
+        }
+        let mtime = opened_meta.modified().ok();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            opened_meta.permissions().mode() & 0o777
+        };
+        let before_disk = file_disk_bytes(path, &opened_meta);
+        let mut tmp = match tempfile::Builder::new()
+            .prefix(HOT_CMP_TEMP)
+            .rand_bytes(10)
+            .tempfile_in(hot_dir)
+        {
+            Ok(t) => t,
+            Err(err) if is_transient_fs_err(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        match io::copy(&mut opened, tmp.as_file_mut()) {
+            Ok(_) => {}
+            Err(err) if is_transient_fs_err(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        drop(opened);
+        let tmp_path = tmp.into_temp_path();
+        if !os_compress::compress_file_in_place(&tmp_path, backend).unwrap_or(false) {
+            return Ok(());
+        }
+        let Ok(after_meta) = tmp_path.symlink_metadata() else {
+            return Ok(());
+        };
+        let after_disk = file_disk_bytes(&tmp_path, &after_meta);
+        if after_disk >= before_disk {
+            return Ok(());
+        }
+        if let Some(t) = mtime {
+            if set_file_metadata_no_write(
+                &tmp_path,
+                t,
+                #[cfg(unix)]
+                mode,
+            )
+            .is_err()
+            {
+                return Ok(());
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        let _store_guard = crate::fs_util::open_lock(store_lock_path)?;
+        if !objects_dir.join(key).try_exists().unwrap_or(false) {
+            return Ok(());
+        }
+        let cur_ok = match open_regular_read(path) {
+            Ok(cur) => {
+                cur.metadata()
+                    .ok()
+                    .and_then(|m| scan::identity(path, &m).ok())
+                    .as_ref()
+                    == Some(&id)
+                    && file_link_count(&cur).is_ok_and(|n| n == 1)
+            }
+            Err(_) => false,
+        };
+        if !cur_ok {
+            return Ok(());
+        }
+        match tmp_path.persist(path) {
+            Ok(_) => {
+                files_compressed.fetch_add(1, Ordering::Relaxed);
+                before_disk_total.fetch_add(before_disk, Ordering::Relaxed);
+                after_disk_total.fetch_add(after_disk, Ordering::Relaxed);
+            }
+            Err(err) if is_transient_fs_err(&err.error) => {}
+            Err(err) => return Err(err.error.into()),
+        }
+        Ok(())
+    })?;
+    Ok(os_compress::InPlaceCompressStats {
+        files_scanned,
+        files_compressed: files_compressed.into_inner(),
+        before_disk_bytes: before_disk_total.into_inner(),
+        after_disk_bytes: after_disk_total.into_inner(),
+    })
 }
 
 pub(crate) fn enforce_budget(
@@ -487,6 +662,66 @@ mod tests {
         assert!(!hot_tmp.exists());
         assert!(!apfs_tmp.exists());
         assert!(keep.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn compress_idle_entries_skips_shared_and_temps_and_preserves_mtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let hot = temp.path().join("hot");
+        let objects = temp.path().join("objects");
+        fs::create_dir(&hot)?;
+        fs::create_dir(&objects)?;
+        let lock = temp.path().join(".dyrust-hot.lock");
+        let store_lock = temp.path().join(".dyrust-storage.lock");
+        let payload = vec![0x5Au8; 256 * 1024];
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let idle_key = "1".repeat(64);
+        let shared_key = "2".repeat(64);
+        let orphan_key = "3".repeat(64);
+        let temp_name = ".dyrust-hot-cmp-temp123";
+        let idle_path = hot.join(&idle_key);
+        let shared_path = hot.join(&shared_key);
+        let orphan_path = hot.join(&orphan_key);
+        let outside = temp.path().join("live.rlib");
+        fs::write(objects.join(&idle_key), b"obj")?;
+        fs::write(objects.join(&shared_key), b"obj")?;
+        fs::write(&idle_path, &payload)?;
+        fs::File::options()
+            .write(true)
+            .open(&idle_path)?
+            .set_modified(old_time)?;
+        fs::write(&shared_path, &payload)?;
+        fs::hard_link(&shared_path, &outside)?;
+        fs::write(&orphan_path, &payload)?;
+        fs::write(hot.join(temp_name), &payload)?;
+
+        let backend = os_compress::detect_backend(&hot);
+        let st = compress_idle_entries(&hot, &objects, &lock, &store_lock, backend)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(st.files_scanned, 3);
+            assert_eq!(st.files_compressed, 1);
+            assert!(st.after_disk_bytes < st.before_disk_bytes);
+            assert_eq!(idle_path.symlink_metadata()?.modified()?, old_time);
+            assert_eq!(fs::read(&idle_path)?, payload);
+            assert!(!os_compress::is_already_compressed(
+                &shared_path,
+                &shared_path.symlink_metadata()?,
+                backend
+            ));
+            assert!(!os_compress::is_already_compressed(
+                &orphan_path,
+                &orphan_path.symlink_metadata()?,
+                backend
+            ));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = st;
+        }
+        assert!(hot.join(temp_name).exists());
         Ok(())
     }
 }

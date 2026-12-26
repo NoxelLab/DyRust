@@ -238,7 +238,12 @@ impl Lease {
         Ok(())
     }
 
-    pub(crate) fn finish(self, pack_test: bool, lean_test: bool) -> Result<()> {
+    pub(crate) fn finish(
+        self,
+        pack_test: bool,
+        in_place_eligible: bool,
+        lean_test: bool,
+    ) -> Result<()> {
         let Self {
             target,
             mut meta,
@@ -282,8 +287,20 @@ impl Lease {
         ensure!(path == store.slots.join(meta.id()?), "wrong storage root");
         store.apply_default_policy();
         let bg_pack = store.policy.background_pack;
-        let run_pack = pack_test && store.policy.enabled && measured.is_some();
-        let sync_pack_size = if run_pack && !bg_pack { measured } else { None };
+        let bg_in_place = store.policy.background_pack_in_place;
+        let has_output = measured.is_some_and(|b| b > 0);
+        let in_place_supported =
+            bg_in_place && crate::os_compress::detect_backend(&store.root).is_supported();
+        let run_bg_in_place =
+            in_place_eligible && in_place_supported && store.policy.enabled && has_output;
+        let run_bg_pack =
+            pack_test && store.policy.enabled && has_output && (bg_pack || bg_in_place);
+        let run_pack = pack_test && store.policy.enabled && has_output && !run_bg_in_place;
+        let sync_pack_size = if run_pack && !run_bg_pack {
+            measured
+        } else {
+            None
+        };
         if sync_pack_size.is_some()
             && is_plain_dir(&path)
             && let Ok(Some(_pack_lock)) = try_open_lock_exclusive(&path.join("lease.lock"))
@@ -303,16 +320,25 @@ impl Lease {
             }
         }
         let low_space = store.low_free_space();
-        let needs_bg_maintain = bg_pack
-            && !run_pack
+        let bg_worker_in_place = if run_bg_in_place {
+            Some(true)
+        } else if run_bg_pack {
+            Some(false)
+        } else {
+            None
+        };
+        let needs_bg_maintain = (bg_pack || bg_in_place)
+            && bg_worker_in_place.is_none()
             && store.policy.enabled
             && store.needs_maintenance(Some(meta.bytes))
             && !low_space;
         let needs_sync_maintain = store.policy.enabled
             && store.needs_maintenance(Some(meta.bytes))
             && !needs_bg_maintain
-            && !(run_pack && bg_pack && !low_space);
-        if run_pack && bg_pack {
+            && (bg_worker_in_place.is_none() || low_space);
+        if let Some(worker_in_place) = bg_worker_in_place {
+            let also_bg_maintain =
+                !low_space && store.policy.enabled && store.needs_maintenance(Some(meta.bytes));
             if low_space
                 && store.policy.enabled
                 && let Err(err) = store.maintain(Some(&path), true)
@@ -320,12 +346,17 @@ impl Lease {
                 eprintln!("dyrust: maintenance failed: {err:#}");
             }
             drop(store);
-            if let Err(err) = crate::store::spawn_background_slot_pack(&slot_id) {
+            if let Err(err) = crate::store::spawn_background_slot_pack(&slot_id, worker_in_place) {
                 eprintln!("dyrust: background pack failed: {err:#}");
+            }
+            if also_bg_maintain
+                && let Err(err) = crate::store::spawn_background_maintain(Some(&slot_id))
+            {
+                eprintln!("dyrust: background maintenance failed: {err:#}");
             }
         } else if needs_bg_maintain {
             drop(store);
-            if let Err(err) = crate::store::spawn_background_maintain() {
+            if let Err(err) = crate::store::spawn_background_maintain(Some(&slot_id)) {
                 eprintln!("dyrust: background maintenance failed: {err:#}");
             }
         } else if needs_sync_maintain && let Err(err) = store.maintain(Some(&path), true) {

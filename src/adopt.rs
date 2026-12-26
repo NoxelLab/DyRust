@@ -487,7 +487,7 @@ fn remove_adopted_subdirs(buckets: &[(String, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
-struct CargoLocks {
+pub(crate) struct CargoLocks {
     _guards: Vec<fs::File>,
 }
 
@@ -581,6 +581,152 @@ pub(crate) fn target_is_locked(target: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn has_any_cargo_lock_file(dir: &Path) -> bool {
+    layout::CARGO_LOCK_FILES
+        .iter()
+        .any(|name| dir.join(name).symlink_metadata().is_ok())
+}
+
+fn tolerant_lock_candidate_dirs(target: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![target.to_owned()];
+    let Ok(entries) = fs::read_dir(target) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !is_plain_path(&path, &meta) || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if layout::is_profile_name(&name_str)
+            || layout::has_cargo_marker(&path)
+            || has_any_cargo_lock_file(&path)
+        {
+            dirs.push(path);
+            continue;
+        }
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                let Ok(sub_meta) = sub_path.symlink_metadata() else {
+                    continue;
+                };
+                if is_plain_path(&sub_path, &sub_meta)
+                    && sub_meta.is_dir()
+                    && (layout::is_profile_name(&sub.file_name().to_string_lossy())
+                        || layout::has_cargo_marker(&sub_path)
+                        || has_any_cargo_lock_file(&sub_path))
+                {
+                    dirs.push(sub_path);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn is_skip_lock_error(err: &anyhow::Error) -> bool {
+    if err.chain().any(|c| {
+        c.downcast_ref::<io::Error>().is_some_and(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) {
+                return true;
+            }
+            #[cfg(windows)]
+            if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+                return true;
+            }
+            false
+        })
+    }) {
+        return true;
+    }
+    err.to_string().contains("unsafe lock")
+}
+
+pub(crate) fn target_is_locked_tolerant(target: &Path) -> Result<bool> {
+    for dir in tolerant_lock_candidate_dirs(target) {
+        for name in layout::CARGO_LOCK_FILES {
+            let lock_path = dir.join(name);
+            let Ok(meta) = lock_path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain_path(&lock_path, &meta) || !meta.is_file() {
+                return Ok(true);
+            }
+            match try_lock_existing(&lock_path) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn lock_target_for_in_place(target: &Path) -> Result<Option<CargoLocks>> {
+    let mut locks = CargoLocks {
+        _guards: Vec::new(),
+    };
+    let mut locked_cargo_lock = HashSet::new();
+    let mut checked = HashSet::new();
+    let mut candidate_dirs = Vec::new();
+    for dir in tolerant_lock_candidate_dirs(target) {
+        if !checked.insert(dir.clone()) {
+            continue;
+        }
+        for name in layout::CARGO_LOCK_FILES {
+            let lock_path = dir.join(name);
+            let Ok(meta) = lock_path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain_path(&lock_path, &meta) || !meta.is_file() {
+                return Ok(None);
+            }
+            let maybe_file = match try_lock_existing(&lock_path) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Ok(None),
+                Err(err) if is_skip_lock_error(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if let Some(file) = maybe_file {
+                locks._guards.push(file);
+                if name == ".cargo-lock" {
+                    locked_cargo_lock.insert(lock_path);
+                }
+            }
+        }
+        candidate_dirs.push(dir);
+    }
+    for dir in candidate_dirs {
+        if dir != target && dir.file_name().and_then(|s| s.to_str()) == Some("doc") {
+            continue;
+        }
+        let lock_path = dir.join(".cargo-lock");
+        if !locked_cargo_lock.insert(lock_path.clone()) {
+            continue;
+        }
+        if let Ok(meta) = lock_path.symlink_metadata()
+            && (!is_plain_path(&lock_path, &meta) || !meta.is_file())
+        {
+            return Ok(None);
+        }
+        let file = match try_open_lock_exclusive(&lock_path) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(None),
+            Err(err) if is_skip_lock_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        locks._guards.push(file);
+    }
+    Ok(Some(locks))
 }
 
 fn slot_exists_readonly(project: &Path, target_dir: &Path) -> Result<bool> {
@@ -1199,6 +1345,54 @@ target-dir = "nope"
         assert_eq!(same_dedup.len(), 1);
         assert_eq!(same_dedup[0].source, "CARGO_TARGET_DIR");
         assert_eq!(same_dedup[0].overridden_by, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tolerant_lock_helpers_treat_non_plain_cargo_lock_as_busy_without_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target_dir = root.path().join("target_dir");
+        fs::create_dir_all(target_dir.join(".cargo-lock"))?;
+        assert!(target_is_locked_tolerant(&target_dir)?);
+        assert!(lock_target_for_in_place(&target_dir)?.is_none());
+
+        #[cfg(unix)]
+        {
+            let target_sym = root.path().join("target_sym");
+            let real_lock = root.path().join("real.lock");
+            fs::create_dir_all(&target_sym)?;
+            fs::write(&real_lock, b"")?;
+            std::os::unix::fs::symlink(&real_lock, target_sym.join(".cargo-lock"))?;
+            assert!(target_is_locked_tolerant(&target_sym)?);
+            assert!(lock_target_for_in_place(&target_sym)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tolerant_lock_helpers_detect_custom_profile_cargo_artifact_locks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        for rel in ["custom-dist", "x86_64-unknown-linux-gnu/custom-dist"] {
+            let profile_dir = target.join(rel);
+            fs::create_dir_all(&profile_dir)?;
+            let lock_path = profile_dir.join(".cargo-artifact-lock");
+            let guard = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            fs2::FileExt::lock_exclusive(&guard)?;
+            assert!(target_is_locked_tolerant(&target)?, "{rel}");
+            assert!(lock_target_for_in_place(&target)?.is_none(), "{rel}");
+            drop(guard);
+            assert!(!target_is_locked_tolerant(&target)?, "{rel}");
+            let acquired = lock_target_for_in_place(&target)?;
+            assert!(acquired.is_some(), "{rel}");
+            drop(acquired);
+            fs::remove_file(&lock_path)?;
+        }
         Ok(())
     }
 }

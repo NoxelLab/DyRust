@@ -1,5 +1,5 @@
 use crate::{
-    CommandKind, auto, blob, cargo_home,
+    CommandKind, adopt, auto, blob, cargo_home,
     display::{self, ReportKind},
     fs_util::{
         available_space, ensure_dir, ensure_dir_create, ensure_regular, is_lock_held, is_plain,
@@ -7,9 +7,9 @@ use crate::{
         project_missing, read_json, remove_dir_all_safe, spawn_detached, try_open_lock_exclusive,
         valid_key, write_json, write_json_atomic,
     },
-    hot, lockfile, os_compress,
+    hot, layout, lockfile, os_compress,
     pack::{self, RestoreFilter, SlotArchive},
-    policy::{Policy, apply_policy_limits},
+    policy::{BackgroundPackMode, Policy, apply_policy_limits},
     pool::PoolIndex,
     scan, settings,
 };
@@ -160,6 +160,8 @@ pub(crate) struct CollectOpts<'a> {
     pub pack_days: Option<u64>,
     pub cold_only: bool,
     pub in_place: bool,
+    pub in_place_fast: bool,
+    pub include_target: bool,
     pub only_slot: Option<&'a str>,
     pub prune: bool,
     pub clear_pool: bool,
@@ -406,7 +408,9 @@ impl Store {
         cleanup_slot_temps(&slots)?;
         ensure_dir_create(&objects)?;
         ensure_dir_create(&hot)?;
-        hot::cleanup_temps(&hot)?;
+        if let Ok(Some(_hot_guard)) = try_open_lock_exclusive(&root.join(".dyrust-hot.lock")) {
+            hot::cleanup_temps(&hot)?;
+        }
         let config = root.join("policy.json");
         let configured = config.try_exists()?;
         let policy = if configured {
@@ -491,6 +495,27 @@ impl Store {
         }
         rows.sort_by_key(|(_, m)| (m.retention(), m.last_used));
         Ok(rows)
+    }
+
+    fn slot_count(&self) -> Result<usize> {
+        let mut count = 0usize;
+        for item in fs::read_dir(&self.slots)? {
+            let item = item?;
+            let path = item.path();
+            if item.file_name().to_str().is_some_and(valid_key)
+                && is_plain_dir(&path)
+                && read_json::<Meta>(&path.join("meta.json"))
+                    .is_ok_and(|m| !project_missing(&m.project))
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn allow_hot_promote(&self) -> Result<bool> {
+        Ok(self.policy.effective_hot_max_size() > 0
+            && (self.policy.hot_max_size.is_some() || self.slot_count()? >= 2))
     }
 
     fn external_object_refs(&self, skip: Option<&Path>) -> Result<HashSet<String>> {
@@ -730,7 +755,7 @@ impl Store {
         let norm_members = workspace_members
             .map(|members| hot::normalized_members(&members.iter().cloned().collect()));
         let backend = os_compress::detect_backend(&self.hot);
-        let allow_promote = self.policy.effective_hot_max_size() > 0;
+        let allow_promote = self.allow_hot_promote()?;
         let hot_ctx = norm_members.as_ref().map(|members| pack::HotRestoreCtx {
             hot_dir: &self.hot,
             workspace_members: members,
@@ -1113,7 +1138,8 @@ impl Store {
             usage = usage.saturating_add(extra_hot);
             usage_disk = usage_disk.saturating_add(extra_hot_disk);
         }
-        let in_place_backend = os_compress::detect_backend(&self.root);
+        let in_place_backend =
+            os_compress::detect_backend_with_mode(&self.root, opts.in_place_fast);
         let saved_bytes = total_logical.saturating_sub(usage);
         let disk_saved_bytes = total_logical.saturating_sub(usage_disk);
         let saved_percent = if total_logical == 0 {
@@ -1321,7 +1347,7 @@ impl Store {
         };
         let mut harvested = false;
         if opts.pack_days.is_some() {
-            for slot in idle {
+            for slot in &idle {
                 if let Some(only) = opts.only_slot
                     && slot.path.file_name().and_then(|s| s.to_str()) != Some(only)
                 {
@@ -1410,6 +1436,83 @@ impl Store {
                     }
                 } else {
                     plans.push(json!({"action": "pack", "path": slot.path, "bytes": target_bytes}));
+                }
+            }
+            if opts.in_place && opts.include_target {
+                let min_age_days = opts.pack_days.unwrap_or(0);
+                let excluded_targets: HashSet<PathBuf> = slots
+                    .iter()
+                    .filter(|(p, m)| {
+                        m.running
+                            || is_lock_held(&p.join("lease.lock"))
+                            || Some(p.as_path()) == opts.protected
+                            || (min_age_days > 0
+                                && !project_missing(&m.project)
+                                && !m.expired(Some(min_age_days)))
+                    })
+                    .filter_map(|(_, m)| canonical_target_if_plain(&m.target_dir))
+                    .collect();
+                let targets = collect_safe_final_target_dirs(
+                    &self.root,
+                    idle.iter().map(|s| (s.path, s.meta, s.orphaned)),
+                    &excluded_targets,
+                    min_age_days,
+                    opts.only_slot,
+                );
+                for td in targets {
+                    let td_backend = os_compress::detect_backend_with_mode(&td, opts.in_place_fast);
+                    let bytes = os_compress::tree_logical_bytes(&td);
+                    if bytes == 0 {
+                        continue;
+                    }
+                    if !td_backend.is_supported() {
+                        plans.push(json!({
+                            "action": "skip_unsupported_in_place",
+                            "scope": "target",
+                            "path": td,
+                            "bytes": bytes,
+                        }));
+                    } else if opts.apply {
+                        let Some(_cargo_locks) = adopt::lock_target_for_in_place(&td)? else {
+                            continue;
+                        };
+                        let Some(td_canon) = canonical_target_if_plain(&td.to_string_lossy())
+                        else {
+                            continue;
+                        };
+                        let now_excluded = self.inventories().ok().is_some_and(|latest| {
+                            latest.iter().any(|(p, m)| {
+                                (m.running
+                                    || is_lock_held(&p.join("lease.lock"))
+                                    || Some(p.as_path()) == opts.protected
+                                    || (min_age_days > 0
+                                        && !project_missing(&m.project)
+                                        && !m.expired(Some(min_age_days))))
+                                    && canonical_target_if_plain(&m.target_dir).as_ref()
+                                        == Some(&td_canon)
+                            })
+                        });
+                        if now_excluded {
+                            continue;
+                        }
+                        let st = os_compress::compress_tree_in_place(&td, td_backend)?;
+                        plans.push(json!({
+                            "action": "compress_in_place",
+                            "scope": "target",
+                            "path": td,
+                            "bytes": bytes,
+                            "disk_before_bytes": st.before_disk_bytes,
+                            "disk_after_bytes": st.after_disk_bytes,
+                            "files_compressed": st.files_compressed,
+                        }));
+                    } else {
+                        plans.push(json!({
+                            "action": "compress_in_place",
+                            "scope": "target",
+                            "path": td,
+                            "bytes": bytes,
+                        }));
+                    }
                 }
             }
         }
@@ -1695,20 +1798,73 @@ pub(crate) fn prune_candidates_detached(
     });
 }
 
-pub(crate) fn spawn_background_slot_pack(slot_id: &str) -> Result<u32> {
-    spawn_self_detached(&[
-        "pack",
-        "--apply",
-        "--if-enabled",
-        "--min-age-days",
-        "0",
-        "--slot-id",
-        slot_id,
-    ])
+fn canonical_target_if_plain(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() || !is_plain_dir(&path) {
+        return None;
+    }
+    path.canonicalize().ok()
 }
 
-pub(crate) fn spawn_background_maintain() -> Result<u32> {
-    spawn_self_detached(&["prune", "--apply", "--if-enabled"])
+fn collect_safe_final_target_dirs<'a>(
+    store_root: &Path,
+    candidates: impl IntoIterator<Item = (&'a Path, &'a Meta, bool)>,
+    busy_targets: &HashSet<PathBuf>,
+    min_age_days: u64,
+    only_slot: Option<&str>,
+) -> Vec<PathBuf> {
+    let store_canon = store_root
+        .canonicalize()
+        .unwrap_or_else(|_| store_root.to_owned());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (slot_path, meta, orphaned) in candidates {
+        if orphaned {
+            continue;
+        }
+        if let Some(only) = only_slot
+            && slot_path.file_name().and_then(|s| s.to_str()) != Some(only)
+        {
+            continue;
+        }
+        if !meta.expired(Some(min_age_days)) {
+            continue;
+        }
+        let Some(td_canon) = canonical_target_if_plain(&meta.target_dir) else {
+            continue;
+        };
+        if td_canon.starts_with(&store_canon)
+            || store_canon.starts_with(&td_canon)
+            || busy_targets.contains(&td_canon)
+            || !layout::is_cargo_target_dir(&td_canon)
+            || adopt::target_is_locked_tolerant(&td_canon).unwrap_or(true)
+        {
+            continue;
+        }
+        if seen.insert(td_canon.clone()) {
+            out.push(PathBuf::from(&meta.target_dir));
+        }
+    }
+    out
+}
+
+pub(crate) fn spawn_background_slot_pack(slot_id: &str, in_place: bool) -> Result<u32> {
+    let mut args = vec!["pack", "--apply", "--if-enabled", "--min-age-days", "0"];
+    if in_place {
+        args.push("--in-place");
+    }
+    args.push("--slot-id");
+    args.push(slot_id);
+    spawn_self_detached(&args)
+}
+
+pub(crate) fn spawn_background_maintain(protect_slot: Option<&str>) -> Result<u32> {
+    let mut args = vec!["prune", "--apply", "--if-enabled"];
+    if let Some(id) = protect_slot {
+        args.push("--protect-slot");
+        args.push(id);
+    }
+    spawn_self_detached(&args)
 }
 
 fn can_pack_at(root: &Path, host_volume: Option<&Path>, size: u64) -> Result<bool> {
@@ -1724,9 +1880,22 @@ struct PackUnlockedOpts<'a> {
     min_age_days: u64,
     cold_only: bool,
     in_place: bool,
+    in_place_fast: bool,
+    include_target: bool,
     only_slot: Option<&'a str>,
+    skip_slot: Option<&'a str>,
     host_volume_override: Option<PathBuf>,
     pool_max_size_override: Option<u64>,
+    require_enabled: bool,
+}
+
+struct PackApplyOpts<'a> {
+    min_age_days: u64,
+    cold_only: bool,
+    in_place: bool,
+    in_place_fast: bool,
+    include_target: bool,
+    only_slot: Option<&'a str>,
     require_enabled: bool,
 }
 
@@ -1747,14 +1916,47 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
     }
     let root = store.root.clone();
     let objects = store.objects.clone();
+    let store_lock = store.store_lock.clone();
     let host_volume = opts
         .host_volume_override
         .or_else(|| store.policy.host_volume.clone());
     let mut plans = Vec::new();
     let mut candidates = Vec::new();
-    for (slot_path, meta) in store.inventories()? {
+    let rows = store.inventories()?;
+    let excluded_targets: HashSet<PathBuf> = rows
+        .iter()
+        .filter(|(p, m)| {
+            m.running
+                || is_lock_held(&p.join("lease.lock"))
+                || (opts.min_age_days > 0
+                    && !project_missing(&m.project)
+                    && !m.expired(Some(opts.min_age_days)))
+        })
+        .filter_map(|(_, m)| canonical_target_if_plain(&m.target_dir))
+        .collect();
+    let final_targets = if opts.in_place && opts.include_target {
+        collect_safe_final_target_dirs(
+            &root,
+            rows.iter()
+                .filter(|(p, m)| !m.running && !is_lock_held(&p.join("lease.lock")))
+                .map(|(p, m)| (p.as_path(), m, project_missing(&m.project))),
+            &excluded_targets,
+            opts.min_age_days,
+            opts.only_slot,
+        )
+    } else {
+        Vec::new()
+    };
+    let in_place_backend = os_compress::detect_backend_with_mode(&root, opts.in_place_fast);
+    for (slot_path, meta) in rows {
+        let slot_name = slot_path.file_name().and_then(|s| s.to_str());
         if let Some(only) = opts.only_slot
-            && slot_path.file_name().and_then(|s| s.to_str()) != Some(only)
+            && slot_name != Some(only)
+        {
+            continue;
+        }
+        if let Some(skip) = opts.skip_slot
+            && slot_name == Some(skip)
         {
             continue;
         }
@@ -1783,7 +1985,7 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             continue;
         }
         if opts.in_place {
-            if !os_compress::detect_backend(&root).is_supported() {
+            if !in_place_backend.is_supported() {
                 plans.push(json!({
                     "action": "skip_unsupported_in_place",
                     "path": slot_path,
@@ -1846,8 +2048,8 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             continue;
         }
         if opts.in_place {
-            let backend = os_compress::detect_backend(&root);
-            let st = os_compress::compress_tree_in_place(&slot_path.join("target"), backend)?;
+            let st =
+                os_compress::compress_tree_in_place(&slot_path.join("target"), in_place_backend)?;
             drop(lease_lock);
             plans.push(json!({
                 "action": "compress_in_place",
@@ -1864,22 +2066,20 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             continue;
         }
         let stats = pack::freeze_slot_filtered(&slot_path, &objects, opts.cold_only)?;
-        if opts.cold_only {
-            let backend = os_compress::detect_backend(&root);
-            if backend.is_supported()
-                && let Ok(st) =
-                    os_compress::compress_tree_in_place(&slot_path.join("target"), backend)
-                && st.files_compressed > 0
-            {
-                plans.push(json!({
-                    "action": "compress_in_place",
-                    "path": slot_path,
-                    "bytes": actual_bytes,
-                    "disk_before_bytes": st.before_disk_bytes,
-                    "disk_after_bytes": st.after_disk_bytes,
-                    "files_compressed": st.files_compressed,
-                }));
-            }
+        if opts.cold_only
+            && in_place_backend.is_supported()
+            && let Ok(st) =
+                os_compress::compress_tree_in_place(&slot_path.join("target"), in_place_backend)
+            && st.files_compressed > 0
+        {
+            plans.push(json!({
+                "action": "compress_in_place",
+                "path": slot_path,
+                "bytes": actual_bytes,
+                "disk_before_bytes": st.before_disk_bytes,
+                "disk_after_bytes": st.after_disk_bytes,
+                "files_compressed": st.files_compressed,
+            }));
         }
         current_meta.bytes = pack::size(&slot_path.join("target")).unwrap_or(0);
         let _ = write_json(&meta_path, &current_meta);
@@ -1914,6 +2114,86 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             }
         }
     }
+    let hot_dir = root.join("hot");
+    if hot_dir.try_exists()?
+        && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
+    {
+        let hot_backend = os_compress::detect_backend_with_mode(&hot_dir, opts.in_place_fast);
+        if hot_backend.is_supported()
+            && let Ok(st) = hot::compress_idle_entries(
+                &hot_dir,
+                &objects,
+                &root.join(".dyrust-hot.lock"),
+                &store_lock,
+                hot_backend,
+            )
+            && st.files_compressed > 0
+        {
+            plans.push(json!({
+                "action": "compress_in_place",
+                "scope": "hot",
+                "path": hot_dir,
+                "bytes": st.before_disk_bytes,
+                "disk_before_bytes": st.before_disk_bytes,
+                "disk_after_bytes": st.after_disk_bytes,
+                "files_compressed": st.files_compressed,
+            }));
+        }
+    }
+    for td in final_targets {
+        if !is_plain_dir(&td) {
+            continue;
+        }
+        let Some(_cargo_locks) = adopt::lock_target_for_in_place(&td)? else {
+            continue;
+        };
+        let Some(td_canon) = canonical_target_if_plain(&td.to_string_lossy()) else {
+            continue;
+        };
+        let still_safe = Store::open().ok().is_some_and(|mut s| {
+            s.apply_default_policy();
+            if opts.require_enabled && !s.policy.enabled {
+                return false;
+            }
+            s.inventories().ok().is_some_and(|latest| {
+                !latest.iter().any(|(p, m)| {
+                    (m.running
+                        || is_lock_held(&p.join("lease.lock"))
+                        || (opts.min_age_days > 0
+                            && !project_missing(&m.project)
+                            && !m.expired(Some(opts.min_age_days))))
+                        && canonical_target_if_plain(&m.target_dir).as_ref() == Some(&td_canon)
+                })
+            })
+        });
+        if !still_safe {
+            continue;
+        }
+        let td_backend = os_compress::detect_backend_with_mode(&td, opts.in_place_fast);
+        let bytes = os_compress::tree_logical_bytes(&td);
+        if bytes == 0 {
+            continue;
+        }
+        if !td_backend.is_supported() {
+            plans.push(json!({
+                "action": "skip_unsupported_in_place",
+                "scope": "target",
+                "path": td,
+                "bytes": bytes,
+            }));
+            continue;
+        }
+        let st = os_compress::compress_tree_in_place(&td, td_backend)?;
+        plans.push(json!({
+            "action": "compress_in_place",
+            "scope": "target",
+            "path": td,
+            "bytes": bytes,
+            "disk_before_bytes": st.before_disk_bytes,
+            "disk_after_bytes": st.after_disk_bytes,
+            "files_compressed": st.files_compressed,
+        }));
+    }
     drop(gc_shared);
 
     if !replaced_by_slot.is_empty() {
@@ -1930,13 +2210,7 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
     Ok(PackUnlockedOutcome { plans, harvested })
 }
 
-fn execute_pack_apply(
-    min_age_days: u64,
-    cold_only: bool,
-    in_place: bool,
-    only_slot: Option<&str>,
-    require_enabled: bool,
-) -> Result<(PathBuf, Value)> {
+fn execute_pack_apply(opts: PackApplyOpts<'_>) -> Result<(PathBuf, Value)> {
     let init = Store::open()?;
     let gc_lock_path = init.gc_lock.clone();
     let root = init.root.clone();
@@ -1944,17 +2218,23 @@ fn execute_pack_apply(
 
     let outcome = pack_slots_unlocked(PackUnlockedOpts {
         gc_lock_path: &gc_lock_path,
-        min_age_days,
-        cold_only,
-        in_place,
-        only_slot,
+        min_age_days: opts.min_age_days,
+        cold_only: opts.cold_only,
+        in_place: opts.in_place,
+        in_place_fast: opts.in_place_fast,
+        include_target: opts.include_target,
+        only_slot: opts.only_slot,
+        skip_slot: None,
         host_volume_override: None,
         pool_max_size_override: None,
-        require_enabled,
+        require_enabled: opts.require_enabled,
     })?;
     let mut after = Store::open()?;
     after.apply_default_policy();
-    let mut report = after.collect(CollectOpts::default())?;
+    let mut report = after.collect(CollectOpts {
+        in_place_fast: opts.in_place_fast,
+        ..Default::default()
+    })?;
     report["applied"] = json!(true);
     report["actions"] = json!(outcome.plans);
     Ok((root, report))
@@ -2008,6 +2288,8 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         min_age_days,
         cold_only,
         in_place,
+        in_place_fast,
+        include_target,
         background: true,
         slot_id,
         if_enabled,
@@ -2026,6 +2308,12 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         if *in_place {
             args.push("--in-place");
         }
+        if *in_place_fast {
+            args.push("--in-place-fast");
+        }
+        if *include_target {
+            args.push("--include-target");
+        }
         if let Some(id) = slot_id {
             args.push("--slot-id");
             args.push(id);
@@ -2040,6 +2328,8 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     "applied": false,
                     "cold_only": cold_only,
                     "in_place": in_place,
+                    "in_place_fast": in_place_fast,
+                    "include_target": include_target,
                     "slot_id": slot_id,
                 }))?
             );
@@ -2087,6 +2377,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     if let CommandKind::Policy {
         limits,
         background_pack: false,
+        background_pack_in_place: false,
         sync_pack: false,
         disable: false,
         reset: false,
@@ -2109,6 +2400,8 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         min_age_days,
         cold_only,
         in_place,
+        in_place_fast,
+        include_target,
         background: false,
         slot_id,
         if_enabled,
@@ -2116,13 +2409,15 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         ..
     } = &command
     {
-        let (root, report) = execute_pack_apply(
-            *min_age_days,
-            *cold_only,
-            *in_place,
-            slot_id.as_deref(),
-            *if_enabled,
-        )?;
+        let (root, report) = execute_pack_apply(PackApplyOpts {
+            min_age_days: *min_age_days,
+            cold_only: *cold_only,
+            in_place: *in_place,
+            in_place_fast: *in_place_fast,
+            include_target: *include_target,
+            only_slot: slot_id.as_deref(),
+            require_enabled: *if_enabled,
+        })?;
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -2181,6 +2476,8 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             min_age_days,
             cold_only,
             in_place,
+            in_place_fast,
+            include_target,
             slot_id,
             if_enabled,
             json,
@@ -2203,6 +2500,8 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     pack_days: Some(min_age_days),
                     cold_only,
                     in_place,
+                    in_place_fast,
+                    include_target,
                     only_slot: slot_id.as_deref(),
                     ..Default::default()
                 })?,
@@ -2215,16 +2514,24 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             cargo_cache,
             all,
             if_enabled,
+            protect_slot,
             json,
             ..
         } => {
+            if let Some(ref id) = protect_slot {
+                ensure!(valid_key(id), "invalid slot id");
+            }
+            let protected_path = protect_slot.as_deref().map(|id| store.slots.join(id));
             if all {
                 store.policy = Policy {
                     enabled: true,
                     inactive_days: Some(0),
                     ..Policy::default()
                 };
-            } else if limits.any_retention_limit_set() || limits.pool_max_size.is_some() {
+            } else if limits.any_retention_limit_set()
+                || limits.pool_max_size.is_some()
+                || limits.hot_max_size.is_some()
+            {
                 store.policy = Policy::default();
                 store.policy.merge(limits)?;
             } else if limits.host_volume.is_some() {
@@ -2240,6 +2547,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     prune: true,
                     clear_pool: all,
                     gc_exclusive: true,
+                    protected: protected_path.as_deref(),
                     ..Default::default()
                 })?;
                 let pack_days = if all { None } else { store.policy.cold_days };
@@ -2260,7 +2568,10 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                         min_age_days: days,
                         cold_only: false,
                         in_place: false,
+                        in_place_fast: false,
+                        include_target: false,
                         only_slot: None,
+                        skip_slot: protect_slot.as_deref(),
                         host_volume_override: host_volume,
                         pool_max_size_override: Some(pool_max_size),
                         require_enabled: if_enabled,
@@ -2300,6 +2611,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 pack_days: store.policy.cold_days,
                 prune: true,
                 clear_pool: all,
+                protected: protected_path.as_deref(),
                 ..Default::default()
             })?;
             if cargo_cache {
@@ -2310,15 +2622,18 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         CommandKind::Policy {
             limits,
             background_pack,
+            background_pack_in_place,
             sync_pack,
             disable,
             reset,
             json,
         } => {
-            let bg_mode = if background_pack {
-                Some(true)
+            let bg_mode = if background_pack_in_place {
+                Some(BackgroundPackMode::InPlace)
+            } else if background_pack {
+                Some(BackgroundPackMode::Pack)
             } else if sync_pack {
-                Some(false)
+                Some(BackgroundPackMode::Sync)
             } else {
                 None
             };

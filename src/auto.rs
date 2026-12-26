@@ -658,9 +658,12 @@ fn execute(
         eprintln!("dyrust: cannot register child, crash recovery disabled: {err:#}");
     }
     let status = child.wait()?;
+    let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
+    let is_clean = parse_cargo_invocation(&raw).is_some_and(|p| p.op == "clean");
+    let in_place_eligible = status.success() && !is_clean;
     let pack =
         status.success() && settings.is_some_and(|s| s.pack_after_test) && test_intermediates(cmd);
-    lease.finish(pack, lean_active)?;
+    lease.finish(pack, in_place_eligible, lean_active)?;
     Ok(status)
 }
 

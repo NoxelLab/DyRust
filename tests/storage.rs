@@ -1918,3 +1918,477 @@ fn hot_layer_accelerates_pool_seed_and_clears_on_prune_all() {
     assert_eq!(after_all["managed"]["hot_bytes"], 0, "{after_all}");
     assert_eq!(after_all["managed"]["objects_bytes"], 0, "{after_all}");
 }
+
+#[test]
+fn single_slot_restore_skips_hot_by_default_and_respects_hot_max_size() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let shared = holder.path().join("shared_dep");
+    fs::create_dir_all(shared.join("src")).unwrap();
+    fs::write(
+        shared.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        shared.join("src/lib.rs"),
+        "pub static TABLE: [u8; 131_072] = [0x44u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 1 }\n",
+    )
+    .unwrap();
+    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub fn run() -> u32 { shared_dep::answer() }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&app, &["build", "--offline"]).status.success());
+    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    assert!(run_dy(&app, &["build", "--offline"]).status.success());
+    let default_status: Value =
+        serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(
+        default_status["managed"]["hot_bytes"], 0,
+        "{default_status}"
+    );
+
+    assert!(
+        run_dy(&app, &["policy", "--hot-max-size", "64MiB"])
+            .status
+            .success()
+    );
+    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    assert!(run_dy(&app, &["build", "--offline"]).status.success());
+    let explicit_status: Value =
+        serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
+    assert!(
+        explicit_status["managed"]["hot_bytes"].as_u64().unwrap() > 0,
+        "{explicit_status}"
+    );
+    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    let packed_status: Value =
+        serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
+    let hot_logical = packed_status["managed"]["hot_bytes"].as_u64().unwrap();
+    let hot_disk = packed_status["managed"]["hot_disk_bytes"].as_u64().unwrap();
+    #[cfg(any(windows, target_os = "macos"))]
+    assert!(hot_disk < hot_logical, "{packed_status}");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    assert!(hot_disk <= hot_logical, "{packed_status}");
+
+    let pruned: Value = serde_json::from_slice(
+        &run_dy(
+            holder.path(),
+            &["prune", "--hot-max-size", "0", "--apply", "--json"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(pruned["hot_bytes"], 0, "{pruned}");
+    assert!(pruned["pool_crates"].as_u64().unwrap() > 0, "{pruned}");
+}
+
+#[test]
+fn pack_in_place_fast_and_include_target_compress_final_target() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\n#[test] fn ok() { assert_eq!(PAD[0], 0x5A); }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        "fn main() { println!(\"{}\", app::PAD[0]); }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+
+    let run_dy = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&app)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&["build", "--offline"]).status.success());
+    assert!(run_dy(&["test", "--lib", "--offline"]).status.success());
+    assert!(run_dy(&["pack", "--apply"]).status.success());
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(
+            app.join("Cargo.toml"),
+            app.join("target/debug/symlink-test"),
+        );
+    }
+    let fresh_skip = run_dy(&[
+        "pack",
+        "--in-place",
+        "--in-place-fast",
+        "--include-target",
+        "--min-age-days",
+        "1",
+        "--apply",
+        "--json",
+    ]);
+    assert!(
+        fresh_skip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh_skip.stderr)
+    );
+    let fresh_report: Value = serde_json::from_slice(&fresh_skip.stdout).unwrap();
+    assert!(
+        fresh_report["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["scope"] != "target"),
+        "{fresh_report}"
+    );
+    let pack_out = run_dy(&[
+        "pack",
+        "--in-place",
+        "--in-place-fast",
+        "--include-target",
+        "--apply",
+        "--json",
+    ]);
+    assert!(
+        pack_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    let actions = report["actions"].as_array().unwrap();
+    let target_action = actions
+        .iter()
+        .find(|a| a["scope"] == "target")
+        .unwrap_or_else(|| panic!("missing target scope action: {report}"));
+    if report["in_place_supported"] == true {
+        assert_eq!(target_action["action"], "compress_in_place", "{report}");
+        #[cfg(windows)]
+        assert_eq!(report["in_place_backend"], "windows-wof-xpress16k");
+        assert!(
+            target_action["files_compressed"].as_u64().unwrap() > 0,
+            "{report}"
+        );
+        assert!(
+            target_action["disk_after_bytes"].as_u64().unwrap()
+                < target_action["disk_before_bytes"].as_u64().unwrap(),
+            "{report}"
+        );
+    } else {
+        assert_eq!(
+            target_action["action"], "skip_unsupported_in_place",
+            "{report}"
+        );
+    }
+    assert!(run_dy(&["test", "--lib", "--offline"]).status.success());
+}
+
+#[test]
+fn policy_background_pack_in_place_persists_and_runs_in_auto_mode() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "#[test] fn ok() { assert!(true); }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+
+    let run_dy = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&app)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let pol_out = run_dy(&["policy", "--background-pack-in-place", "--json"]);
+    assert!(
+        pol_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pol_out.stderr)
+    );
+    let pol: Value = serde_json::from_slice(&pol_out.stdout).unwrap();
+    assert_eq!(pol["policy"]["background_pack_in_place"], true, "{pol}");
+    assert_eq!(pol["policy"]["background_pack"], false, "{pol}");
+    let test_out = run_dy(&["test", "--lib", "--offline"]);
+    assert!(
+        test_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    let status: Value = serde_json::from_slice(&run_dy(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(
+        status["managed"]["policy"]["background_pack_in_place"], true,
+        "{status}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let slots_dir = store.join("managed-v1/slots");
+        let busy = fs::read_dir(&slots_dir).ok().is_some_and(|it| {
+            it.flatten().any(|e| {
+                let lock = e.path().join("lease.lock");
+                lock.exists()
+                    && fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&lock)
+                        .ok()
+                        .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err())
+            })
+        });
+        if !busy {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn pack_apply_rejects_corrupt_cached_blob_when_verify_pack_is_enabled() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let _ = fs::remove_file(root.join("build.rs"));
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn v() -> u8 { PAD[0] }\n",
+    )
+    .unwrap();
+    ok(root, &["build", "--offline"]);
+    ok(root, &["pack", "--apply"]);
+
+    let slots_dir = root.join("store/managed-v1/slots");
+    let slot_dir = fs::read_dir(&slots_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archive: Value =
+        serde_json::from_slice(&fs::read(slot_dir.join("archive.json")).unwrap()).unwrap();
+    let mut target_hash = None;
+    for manifest in archive["buckets"].as_object().unwrap().values() {
+        for (name, entry) in manifest["entries"].as_object().unwrap() {
+            let size = entry["size"].as_u64().unwrap_or(0);
+            if name.ends_with(".rlib") && size >= 64 * 1024 {
+                target_hash = entry["hash"].as_str().map(str::to_owned);
+                break;
+            }
+        }
+        if target_hash.is_some() {
+            break;
+        }
+    }
+    let hash = target_hash.expect("expected large rlib blob in archive");
+    let obj_path = root.join("store/managed-v1/objects").join(&hash);
+    let saved_blob = fs::read(&obj_path).unwrap();
+    let saved_index = fs::read(slot_dir.join("index.json")).unwrap();
+
+    ok(root, &["build", "--offline"]);
+
+    let mut corrupt = saved_blob;
+    let mid = corrupt.len() / 2;
+    corrupt[mid] ^= 0xFF;
+    fs::write(&obj_path, &corrupt).unwrap();
+    let mut index: Value = serde_json::from_slice(&saved_index).unwrap();
+    index["saved_at"] = serde_json::json!({ "secs": u64::MAX / 2, "nanos": 0 });
+    fs::write(
+        slot_dir.join("index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+
+    let out = cmd(root)
+        .env("DYRUST_VERIFY_PACK", "1")
+        .args(["pack", "--apply"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected pack --apply to fail with DYRUST_VERIFY_PACK=1 on corrupt blob\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&obj_path).unwrap(), corrupt);
+}
+
+#[test]
+fn prune_protect_slot_skips_eviction_and_packing_for_target_slot() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    let slots_dir = root.join("store/managed-v1/slots");
+    let slot_path = fs::read_dir(&slots_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let slot_id = slot_path.file_name().unwrap().to_str().unwrap().to_owned();
+
+    let pruned = report(
+        root,
+        &[
+            "prune",
+            "--max-size",
+            "1",
+            "--cold-days",
+            "0",
+            "--protect-slot",
+            &slot_id,
+            "--apply",
+            "--json",
+        ],
+    );
+    let slot_str = slot_path.to_string_lossy().into_owned();
+    assert!(
+        pruned["actions"].as_array().unwrap().iter().all(|a| {
+            let act = a["action"].as_str().unwrap_or_default();
+            let path = a["path"].as_str().unwrap_or_default();
+            !((act == "evict" || act == "pack") && path == slot_str)
+        }),
+        "{pruned}"
+    );
+    assert!(slot_path.exists());
+    let after = report(root, &["status", "--json"])["managed"].clone();
+    assert_eq!(after["slots"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["slots"][0]["archived"], false, "{after}");
+}
+
+#[test]
+fn background_pack_in_place_skips_failed_builds() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn ok() -> u8 { PAD[0] }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+
+    let run_dy = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&app)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&["build", "--offline"]).status.success());
+    let before_status: Value =
+        serde_json::from_slice(&run_dy(&["status", "--json"]).stdout).unwrap();
+    let logical_before = before_status["managed"]["slots"][0]["bytes"]
+        .as_u64()
+        .unwrap();
+    let disk_before = before_status["managed"]["slots"][0]["disk_bytes"]
+        .as_u64()
+        .unwrap();
+    let saved_before = logical_before.saturating_sub(disk_before);
+    assert!(
+        run_dy(&[
+            "policy",
+            "--max-size",
+            "20GiB",
+            "--cold-days",
+            "30",
+            "--background-pack-in-place"
+        ])
+        .status
+        .success()
+    );
+
+    fs::create_dir_all(app.join("src/bin")).unwrap();
+    fs::write(app.join("src/bin/broken.rs"), "fn main() { let x: = ; }\n").unwrap();
+    let failed = run_dy(&["build", "--bin", "broken", "--offline"]);
+    assert!(!failed.status.success());
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    let status: Value = serde_json::from_slice(&run_dy(&["status", "--json"]).stdout).unwrap();
+    let logical_after = status["managed"]["slots"][0]["bytes"].as_u64().unwrap();
+    let disk_after = status["managed"]["slots"][0]["disk_bytes"]
+        .as_u64()
+        .unwrap();
+    let saved_after = logical_after.saturating_sub(disk_after);
+    assert!(
+        saved_after <= saved_before,
+        "saved_before={saved_before} saved_after={saved_after} status={status}"
+    );
+    #[cfg(windows)]
+    assert_eq!(disk_after, logical_after, "{status}");
+}

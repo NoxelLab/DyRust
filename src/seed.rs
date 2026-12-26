@@ -831,7 +831,7 @@ fn seed_from_pool(ctx: &mut SeedCtx<'_>) -> u64 {
     };
     let norm_members = hot::normalized_members(ctx.workspace_members);
     let backend = crate::os_compress::detect_backend(&ctx.store.hot);
-    let allow_promote = ctx.store.policy.effective_hot_max_size() > 0;
+    let allow_promote = ctx.store.allow_hot_promote().unwrap_or(false);
     let hot_ctx = pack::HotRestoreCtx {
         hot_dir: &ctx.store.hot,
         workspace_members: &norm_members,
@@ -926,7 +926,7 @@ fn seed_from_packed_siblings(ctx: &mut SeedCtx<'_>, packed_candidates: Vec<Candi
         }
         let norm_members = hot::normalized_members(&members);
         let backend = crate::os_compress::detect_backend(&ctx.store.hot);
-        let allow_promote = ctx.store.policy.effective_hot_max_size() > 0;
+        let allow_promote = ctx.store.allow_hot_promote().unwrap_or(false);
         let hot_ctx = pack::HotRestoreCtx {
             hot_dir: &ctx.store.hot,
             workspace_members: &norm_members,

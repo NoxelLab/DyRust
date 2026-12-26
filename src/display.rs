@@ -36,7 +36,12 @@ fn format_policy(policy: &Value) -> String {
     if let Some(n) = policy["pool_max_size"].as_u64() {
         parts.push(format!("pool {}", format_bytes(n)));
     }
-    if policy["background_pack"] == true {
+    if let Some(n) = policy["hot_max_size"].as_u64() {
+        parts.push(format!("hot {}", format_bytes(n)));
+    }
+    if policy["background_pack_in_place"] == true {
+        parts.push("background (in-place)".to_owned());
+    } else if policy["background_pack"] == true {
         parts.push("background".to_owned());
     }
     if parts.is_empty() {
@@ -698,5 +703,17 @@ mod tests {
         let applied_text = render(ReportKind::Pack, Path::new("/store"), &zero_saved);
         assert!(applied_text.contains("In-place compressed: 0 B saved on disk"));
         assert!(!applied_text.contains("Packed: 0 B"));
+    }
+
+    #[test]
+    fn policy_renders_hot_max_size_and_background_in_place() {
+        let policy = json!({
+            "enabled": true,
+            "hot_max_size": 64 << 20,
+            "background_pack_in_place": true
+        });
+        let text = format_policy(&policy);
+        assert!(text.contains("hot 64.00 MiB"), "{text}");
+        assert!(text.contains("background (in-place)"), "{text}");
     }
 }

@@ -1,4 +1,4 @@
-use crate::fs_util::{file_disk_bytes, file_link_count, is_plain_path};
+use crate::fs_util::{file_disk_bytes, file_link_count, is_plain_dir, is_plain_path};
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -66,6 +66,10 @@ fn volume_root_for(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn detect_backend(path: &Path) -> CompressionBackend {
+    detect_backend_with_mode(path, false)
+}
+
+pub(crate) fn detect_backend_with_mode(path: &Path, fast: bool) -> CompressionBackend {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -97,7 +101,11 @@ pub(crate) fn detect_backend(path: &Path) -> CompressionBackend {
             .unwrap_or(fs_name.len());
         let name = String::from_utf16_lossy(&fs_name[..end]);
         if name.eq_ignore_ascii_case("NTFS") {
-            CompressionBackend::WindowsWofLzx
+            if fast {
+                CompressionBackend::WindowsWofXpress16k
+            } else {
+                CompressionBackend::WindowsWofLzx
+            }
         } else {
             CompressionBackend::None
         }
@@ -106,6 +114,7 @@ pub(crate) fn detect_backend(path: &Path) -> CompressionBackend {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        let _ = fast;
         let Some(existing) = path.ancestors().find(|p| p.exists()) else {
             return CompressionBackend::None;
         };
@@ -129,6 +138,7 @@ pub(crate) fn detect_backend(path: &Path) -> CompressionBackend {
     {
         use std::ffi::{CStr, CString};
         use std::os::unix::ffi::OsStrExt;
+        let _ = fast;
         let Some(existing) = path.ancestors().find(|p| p.exists()) else {
             return CompressionBackend::None;
         };
@@ -154,7 +164,7 @@ pub(crate) fn detect_backend(path: &Path) -> CompressionBackend {
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = path;
+        let _ = (path, fast);
         CompressionBackend::None
     }
 }
@@ -479,6 +489,8 @@ fn compress_file_in_place_with_links(
             {
                 return Ok(false);
             }
+            let opened_mtime = opened_meta.modified().ok();
+            let opened_len = opened_meta.len();
             drop(opened);
             let Some(parent) = path.parent() else {
                 return Ok(false);
@@ -512,7 +524,7 @@ fn compress_file_in_place_with_links(
             };
             if !is_plain_path(&tmp_path, &new_meta)
                 || !new_meta.is_file()
-                || new_meta.len() != meta.len()
+                || new_meta.len() != opened_len
             {
                 return Ok(false);
             }
@@ -524,11 +536,149 @@ fn compress_file_in_place_with_links(
             if new_meta.permissions().mode() & 0o777 != want_mode {
                 let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(want_mode));
             }
-            tmp_path.persist(path)?;
-            Ok(true)
+            let Ok(current) = open_regular_read(path) else {
+                return Ok(false);
+            };
+            let Ok(cur_meta) = current.metadata() else {
+                return Ok(false);
+            };
+            if cur_meta.dev() != opened_meta.dev()
+                || cur_meta.ino() != opened_meta.ino()
+                || cur_meta.len() != opened_len
+                || cur_meta.modified().ok() != opened_mtime
+                || !file_link_count(&current).is_ok_and(|n| n == 1)
+            {
+                return Ok(false);
+            }
+            drop(current);
+            match tmp_path.persist(path) {
+                Ok(_) => Ok(true),
+                Err(err)
+                    if matches!(
+                        err.error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(err.error.into()),
+            }
         }
         CompressionBackend::None => Ok(false),
     }
+}
+
+pub(crate) fn is_already_compressed(
+    path: &Path,
+    meta: &fs::Metadata,
+    backend: CompressionBackend,
+) -> bool {
+    match backend {
+        #[cfg(windows)]
+        CompressionBackend::WindowsWofLzx | CompressionBackend::WindowsWofXpress16k => {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let _ = meta;
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            else {
+                return false;
+            };
+            is_wof_backed(&file)
+        }
+        #[cfg(target_os = "macos")]
+        CompressionBackend::MacosApfs => {
+            use std::os::macos::fs::MetadataExt as _;
+            let _ = path;
+            const UF_COMPRESSED: u32 = 0x20;
+            meta.st_flags() & UF_COMPRESSED != 0
+        }
+        #[cfg(target_os = "linux")]
+        CompressionBackend::LinuxBtrfsZstd => {
+            meta.len() >= 4096 && file_disk_bytes(path, meta) < meta.len()
+        }
+        CompressionBackend::None => {
+            let _ = (path, meta);
+            false
+        }
+    }
+}
+
+fn is_transient_io(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn walk_plain_files(
+    root: &Path,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+) -> Result<()> {
+    if !is_plain_dir(root) {
+        return Ok(());
+    }
+    let mut pending = vec![root.to_owned()];
+    while let Some(base) = pending.pop() {
+        let entries = match fs::read_dir(&base) {
+            Ok(it) => it,
+            Err(e) if is_transient_io(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if is_transient_io(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| {
+                s.starts_with(".dyrust-")
+                    || s == ".lock"
+                    || crate::layout::CARGO_LOCK_FILES.contains(&s)
+            }) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match path.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if is_transient_io(&e) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !is_plain_path(&path, &meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() {
+                visit(&path, &meta)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn tree_logical_bytes(root: &Path) -> u64 {
+    let mut seen: HashSet<crate::scan::Id> = HashSet::new();
+    let mut total = 0u64;
+    let _ = walk_plain_files(root, |path, meta| {
+        if let Ok(id) = crate::scan::identity(path, meta)
+            && seen.insert(id)
+        {
+            total = total.saturating_add(meta.len());
+        }
+        Ok(())
+    });
+    total
 }
 
 pub(crate) fn compress_tree_in_place(
@@ -540,16 +690,18 @@ pub(crate) fn compress_tree_in_place(
     }
     let mut seen: HashMap<crate::scan::Id, (PathBuf, usize)> = HashMap::new();
     let mut before_disk = 0u64;
-    crate::pack::walk(root, |path, meta| {
-        if meta.is_file() {
-            let id = crate::scan::identity(path, meta)?;
-            if let Some((_, links)) = seen.get_mut(&id) {
-                *links = links.saturating_add(1);
-            } else {
-                let disk = file_disk_bytes(path, meta);
-                before_disk = before_disk.saturating_add(disk);
-                seen.insert(id, (path.to_owned(), 1));
-            }
+    walk_plain_files(root, |path, meta| {
+        let id = match crate::scan::identity(path, meta) {
+            Ok(id) => id,
+            Err(e) if is_transient_io(&e) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if let Some((_, links)) = seen.get_mut(&id) {
+            *links = links.saturating_add(1);
+        } else {
+            let disk = file_disk_bytes(path, meta);
+            before_disk = before_disk.saturating_add(disk);
+            seen.insert(id, (path.to_owned(), 1));
         }
         Ok(())
     })?;
@@ -584,12 +736,14 @@ pub(crate) fn compress_tree_in_place(
     })?;
     let mut after_seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut after_disk = 0u64;
-    crate::pack::walk(root, |path, meta| {
-        if meta.is_file() {
-            let id = crate::scan::identity(path, meta)?;
-            if after_seen.insert(id) {
-                after_disk = after_disk.saturating_add(file_disk_bytes(path, meta));
-            }
+    walk_plain_files(root, |path, meta| {
+        let id = match crate::scan::identity(path, meta) {
+            Ok(id) => id,
+            Err(e) if is_transient_io(&e) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if after_seen.insert(id) {
+            after_disk = after_disk.saturating_add(file_disk_bytes(path, meta));
         }
         Ok(())
     })?;

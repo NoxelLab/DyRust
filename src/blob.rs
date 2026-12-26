@@ -1,13 +1,13 @@
 use crate::fs_util::{
     ensure_regular, open_blob_read, open_regular_read, persist_noclobber_with_retry,
-    preallocate_file, single_link, sync_parent_dir, valid_key,
+    preallocate_file, single_link, valid_key,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
-use zstd::stream::raw::{DParameter, InBuffer, Operation, OutBuffer};
+use zstd::stream::raw::{CParameter, DParameter, InBuffer, Operation, OutBuffer};
 
 const RAW: &[u8] = b"DyRaw01\0";
 const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
@@ -30,6 +30,26 @@ impl RestoreScratch {
             decoder,
             in_buf: vec![0u8; LARGE_IO_BUF],
             out_buf: vec![0u8; LARGE_IO_BUF],
+        })
+    }
+}
+
+pub(crate) struct PackScratch {
+    encoder: zstd::stream::raw::Encoder<'static>,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    zstd_buf: Vec<u8>,
+}
+
+impl PackScratch {
+    pub(crate) fn new() -> Result<Self> {
+        let mut encoder = zstd::stream::raw::Encoder::new(1)?;
+        encoder.set_parameter(CParameter::ChecksumFlag(true))?;
+        Ok(Self {
+            encoder,
+            in_buf: vec![0u8; LARGE_IO_BUF],
+            out_buf: vec![0u8; LARGE_IO_BUF],
+            zstd_buf: Vec::with_capacity(LARGE_IO_BUF),
         })
     }
 }
@@ -61,42 +81,185 @@ pub(crate) fn store(dir: &Path, source: &Path) -> Result<String> {
     publish_file(dir, source, size)
 }
 
+#[cfg(test)]
 pub(crate) fn publish_file(dir: &Path, source: &Path, size: u64) -> Result<String> {
+    let mut scratch = PackScratch::new()?;
+    publish_file_with_scratch(dir, source, size, &mut scratch, true)
+}
+
+pub(crate) fn verify_existing_blob(
+    dir: &Path,
+    key: &str,
+    size: u64,
+    full_verify: bool,
+) -> Result<()> {
+    let force = std::env::var_os("DYRUST_VERIFY_RESTORE").is_some_and(|v| v == "1")
+        || std::env::var_os("DYRUST_VERIFY_PACK").is_some_and(|v| v == "1");
+    if full_verify || force {
+        verify(dir, key, size)
+    } else {
+        quick_verify_sized(dir, key, size)
+    }
+}
+
+fn compress_bytes_into(
+    encoder: &mut zstd::stream::raw::Encoder<'static>,
+    data: &[u8],
+    out_buf: &mut [u8],
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    dst.clear();
+    encoder.reinit()?;
+    encoder.set_pledged_src_size(Some(data.len() as u64))?;
+    let mut in_pos = 0usize;
+    while in_pos < data.len() {
+        let mut in_wrap = InBuffer::around(&data[in_pos..]);
+        let mut out_wrap = OutBuffer::around(out_buf);
+        encoder.run(&mut in_wrap, &mut out_wrap)?;
+        let read_now = in_wrap.pos();
+        let written = out_wrap.pos();
+        in_pos += read_now;
+        if written > 0 {
+            dst.extend_from_slice(&out_wrap.as_slice()[..written]);
+        }
+        ensure!(read_now > 0 || written > 0, "zstd encoder made no progress");
+    }
+    loop {
+        let mut out_wrap = OutBuffer::around(out_buf);
+        let remaining = encoder.finish(&mut out_wrap, true)?;
+        let written = out_wrap.pos();
+        if written > 0 {
+            dst.extend_from_slice(&out_wrap.as_slice()[..written]);
+        }
+        if remaining == 0 {
+            break;
+        }
+        ensure!(written > 0, "zstd finish made no progress");
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_file_with_scratch(
+    dir: &Path,
+    source: &Path,
+    size: u64,
+    scratch: &mut PackScratch,
+    verify_existing: bool,
+) -> Result<String> {
     let mut input = open_regular_read(source)?;
+    if size <= LARGE_IO_BUF as u64 {
+        let len = size as usize;
+        input.read_exact(&mut scratch.in_buf[..len])?;
+        ensure!(
+            input.read(&mut scratch.out_buf[..1])? == 0,
+            "source changed while packing {source:?}"
+        );
+        let data = &scratch.in_buf[..len];
+        let key = hex::encode(Sha256::digest(data));
+        ensure!(valid_key(&key), "invalid blob key");
+        let path = dir.join(&key);
+        if path.try_exists()? {
+            verify_existing_blob(dir, &key, size, verify_existing)?;
+            return Ok(key);
+        }
+        let use_zstd = if size > 0 {
+            compress_bytes_into(
+                &mut scratch.encoder,
+                data,
+                &mut scratch.out_buf,
+                &mut scratch.zstd_buf,
+            )?;
+            (scratch.zstd_buf.len() as u64) < size.saturating_sub(size / 20)
+        } else {
+            false
+        };
+        let mut temp = tempfile::Builder::new()
+            .prefix(TEMP)
+            .rand_bytes(12)
+            .tempfile_in(dir)?;
+        let out = temp.as_file_mut();
+        if use_zstd {
+            out.write_all(&scratch.zstd_buf)?;
+        } else {
+            out.write_all(RAW)?;
+            out.write_all(data)?;
+        }
+        if !persist_noclobber_with_retry(temp, &path)
+            .with_context(|| format!("publish {path:?}"))?
+        {
+            verify_existing_blob(dir, &key, size, verify_existing)?;
+        }
+        return Ok(key);
+    }
+
     let mut temp = tempfile::Builder::new()
         .prefix(TEMP)
         .rand_bytes(12)
         .tempfile_in(dir)?;
     let out = temp.as_file_mut();
-    let mut encoder = zstd::stream::write::Encoder::new(&mut *out, 1)?;
-    encoder.set_pledged_src_size(Some(size))?;
-    encoder.include_checksum(true)?;
-    let key = copy_hashed(&mut input, &mut encoder, size)?;
-    encoder.finish()?;
+    scratch.encoder.reinit()?;
+    scratch.encoder.set_pledged_src_size(Some(size))?;
+    let mut hasher = Sha256::new();
+    let mut left = size;
+    let mut written = 0u64;
+    while left != 0 {
+        let want = left.min(scratch.in_buf.len() as u64) as usize;
+        input.read_exact(&mut scratch.in_buf[..want])?;
+        hasher.update(&scratch.in_buf[..want]);
+        left -= want as u64;
+        let mut in_pos = 0usize;
+        while in_pos < want {
+            let mut in_wrap = InBuffer::around(&scratch.in_buf[in_pos..want]);
+            let mut out_wrap = OutBuffer::around(&mut scratch.out_buf);
+            scratch.encoder.run(&mut in_wrap, &mut out_wrap)?;
+            let read_now = in_wrap.pos();
+            let out_n = out_wrap.pos();
+            in_pos += read_now;
+            if out_n > 0 {
+                out.write_all(&scratch.out_buf[..out_n])?;
+                written = written.saturating_add(out_n as u64);
+            }
+            ensure!(read_now > 0 || out_n > 0, "zstd encoder made no progress");
+        }
+    }
+    ensure!(
+        input.read(&mut scratch.in_buf[..1])? == 0,
+        "source changed while packing {source:?}"
+    );
+    loop {
+        let mut out_wrap = OutBuffer::around(&mut scratch.out_buf);
+        let remaining = scratch.encoder.finish(&mut out_wrap, true)?;
+        let out_n = out_wrap.pos();
+        if out_n > 0 {
+            out.write_all(&scratch.out_buf[..out_n])?;
+            written = written.saturating_add(out_n as u64);
+        }
+        if remaining == 0 {
+            break;
+        }
+        ensure!(out_n > 0, "zstd finish made no progress");
+    }
+    let key = hex::encode(hasher.finalize());
     ensure!(valid_key(&key), "invalid blob key");
     let path = dir.join(&key);
     if path.try_exists()? {
-        verify(dir, &key, size)?;
+        verify_existing_blob(dir, &key, size, verify_existing)?;
         return Ok(key);
     }
-    if out.metadata()?.len() >= size - size / 20 {
+    if written >= size - size / 20 {
         input.rewind()?;
         out.rewind()?;
         out.set_len(0)?;
         out.write_all(RAW)?;
         ensure!(
-            copy_hashed(&mut input, out, size)? == key,
+            copy_hashed_with_buf(&mut input, out, size, &mut scratch.in_buf)? == key,
             "source changed while packing {source:?}"
         );
     }
-    out.sync_all()?;
-    if persist_noclobber_with_retry(temp, &path).with_context(|| format!("publish {path:?}"))? {
-        sync_parent_dir(&path);
-        Ok(key)
-    } else {
-        verify(dir, &key, size)?;
-        Ok(key)
+    if !persist_noclobber_with_retry(temp, &path).with_context(|| format!("publish {path:?}"))? {
+        verify_existing_blob(dir, &key, size, verify_existing)?;
     }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -247,24 +410,75 @@ fn decode_with_scratch(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn quick_verify(dir: &Path, key: &str) -> Result<()> {
     ensure!(valid_key(key), "invalid blob key");
     let mut file = open_regular_read(&dir.join(key))?;
     ensure!(single_link(&file)?, "hard-linked blob {key}");
     let mut header = [0u8; 8];
-    let mut read = 0usize;
-    while read < header.len() {
-        let n = file.read(&mut header[read..])?;
-        if n == 0 {
-            break;
-        }
-        read += n;
-    }
+    let read = fill_header(&mut file, &mut header, RAW.len())?;
     let slice = &header[..read];
     ensure!(read >= RAW.len(), "truncated blob {key}");
     ensure!(
         slice.starts_with(RAW) || slice.starts_with(ZSTD_MAGIC),
         "unknown blob format {key}"
+    );
+    Ok(())
+}
+
+pub(crate) fn quick_verify_sized(dir: &Path, key: &str, expected_size: u64) -> Result<()> {
+    ensure!(valid_key(key), "invalid blob key");
+    let mut file = open_regular_read(&dir.join(key))?;
+    ensure!(single_link(&file)?, "hard-linked blob {key}");
+    let mut header = [0u8; 18];
+    let read = fill_header(&mut file, &mut header, 18)?;
+    let slice = &header[..read];
+    ensure!(read >= RAW.len(), "truncated blob {key}");
+    if slice.starts_with(RAW) {
+        let expected_len = (RAW.len() as u64)
+            .checked_add(expected_size)
+            .context("size overflow")?;
+        ensure!(
+            file.metadata()?.len() == expected_len,
+            "size mismatch for raw blob {key}"
+        );
+        return Ok(());
+    }
+    ensure!(slice.starts_with(ZSTD_MAGIC), "unknown blob format {key}");
+    let content_size = zstd::zstd_safe::get_frame_content_size(slice)
+        .map_err(|_| anyhow::anyhow!("corrupt or truncated zstd header in blob {key}"))?;
+    if let Some(actual) = content_size {
+        ensure!(actual == expected_size, "size mismatch for zstd blob {key}");
+    }
+    let fhd = slice[4];
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let has_checksum = (fhd & ZSTD_CONTENT_CHECKSUM_FLAG) != 0;
+    let dict_flag = fhd & 0x03;
+    let fcs_bytes = match (fcs_flag, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let win_bytes = usize::from(!single_segment);
+    let dict_bytes = match dict_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let min_frame_bytes = 5
+        + win_bytes
+        + dict_bytes
+        + fcs_bytes
+        + 3
+        + usize::from(expected_size > 0)
+        + if has_checksum { 4 } else { 0 };
+    ensure!(
+        file.metadata()?.len() >= min_frame_bytes as u64,
+        "truncated zstd blob {key}"
     );
     Ok(())
 }
@@ -759,6 +973,74 @@ mod tests {
             restore_with_scratch(dir, &rkey, small.len() as u64, &dest, &mut scratch, false)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_scratch_reuses_encoder_for_small_large_raw_and_checks_sized_quick_verify() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let source = dir.join("source");
+        let dest = dir.join("dest");
+        let mut pack_scratch = PackScratch::new()?;
+        let mut restore_scratch = RestoreScratch::new()?;
+
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+        let incompressible: Vec<u8> = (0..(192 * 1024))
+            .map(|_| {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                (rng_state & 0xFF) as u8
+            })
+            .collect();
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            b"tiny-raw".to_vec(),
+            vec![0x5Au8; 100 * 1024],
+            vec![0x3Cu8; 256 * 1024],
+            incompressible,
+        ];
+        for data in &cases {
+            fs::write(&source, data)?;
+            let size = data.len() as u64;
+            let key = publish_file_with_scratch(dir, &source, size, &mut pack_scratch, false)?;
+            assert_eq!(key, hex::encode(Sha256::digest(data)));
+            quick_verify_sized(dir, &key, size)?;
+            let dup = publish_file_with_scratch(dir, &source, size, &mut pack_scratch, false)?;
+            assert_eq!(dup, key);
+            restore_with_scratch(dir, &key, size, &dest, &mut restore_scratch, false)?;
+            assert_eq!(fs::read(&dest)?, *data);
+            fs::remove_file(&dest)?;
+        }
+
+        let small = b"size-check".to_vec();
+        fs::write(&source, &small)?;
+        let rkey =
+            publish_file_with_scratch(dir, &source, small.len() as u64, &mut pack_scratch, false)?;
+        assert!(quick_verify_sized(dir, &rkey, small.len() as u64).is_ok());
+        assert!(quick_verify_sized(dir, &rkey, small.len() as u64 + 1).is_err());
+
+        let zstd_data = vec![0x5Au8; 100 * 1024];
+        fs::write(&source, &zstd_data)?;
+        let zkey = publish_file_with_scratch(
+            dir,
+            &source,
+            zstd_data.len() as u64,
+            &mut pack_scratch,
+            false,
+        )?;
+        let raw_blob = fs::read(dir.join(&zkey))?;
+        assert!(raw_blob.starts_with(ZSTD_MAGIC));
+        assert_ne!(raw_blob[4] & ZSTD_CONTENT_CHECKSUM_FLAG, 0);
+        assert!(quick_verify_sized(dir, &zkey, zstd_data.len() as u64 + 1).is_err());
+        let trunc_key = hex::encode(Sha256::digest(b"trunc-zstd-header"));
+        fs::write(dir.join(&trunc_key), &raw_blob[..8])?;
+        assert!(quick_verify_sized(dir, &trunc_key, zstd_data.len() as u64).is_err());
+        let header_only_key = hex::encode(Sha256::digest(b"header-only-zstd"));
+        fs::write(dir.join(&header_only_key), &raw_blob[..14])?;
+        assert!(quick_verify_sized(dir, &header_only_key, zstd_data.len() as u64).is_err());
         Ok(())
     }
 }

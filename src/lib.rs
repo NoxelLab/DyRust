@@ -85,6 +85,12 @@ enum CommandKind {
         /// Compress idle managed targets in place using OS transparent compression (zero-copy restore)
         #[arg(long, conflicts_with = "cold_only")]
         in_place: bool,
+        /// Prefer faster OS transparent compression algorithm (XPRESS16K on Windows NTFS)
+        #[arg(long, requires = "in_place")]
+        in_place_fast: bool,
+        /// Also compress idle final Cargo target directories referenced by managed slots
+        #[arg(long, requires = "in_place")]
+        include_target: bool,
         /// Spawn a detached low-priority worker instead of waiting for packing to finish
         #[arg(long, requires = "apply")]
         background: bool,
@@ -115,6 +121,7 @@ enum CommandKind {
                 "cold_days",
                 "host_volume",
                 "pool_max_size",
+                "hot_max_size",
             ]
         )]
         all: bool,
@@ -124,6 +131,8 @@ enum CommandKind {
         /// Exit without creating or changing storage when management is disabled
         #[arg(long)]
         if_enabled: bool,
+        #[arg(long, hide = true)]
+        protect_slot: Option<String>,
         #[arg(long, hide = true)]
         storage_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "apply")]
@@ -138,10 +147,13 @@ enum CommandKind {
         #[command(flatten)]
         limits: Limits,
         /// Run post-test packing and non-urgent maintenance in a detached worker
-        #[arg(long, conflicts_with = "sync_pack")]
+        #[arg(long, conflicts_with_all = ["sync_pack", "background_pack_in_place"])]
         background_pack: bool,
+        /// Run in-place OS transparent compression in a detached worker after builds/tests
+        #[arg(long, conflicts_with_all = ["sync_pack", "background_pack"])]
+        background_pack_in_place: bool,
         /// Run post-test packing synchronously before Cargo exits
-        #[arg(long, conflicts_with = "background_pack")]
+        #[arg(long, conflicts_with_all = ["background_pack", "background_pack_in_place"])]
         sync_pack: bool,
         /// Disable automatic maintenance without removing artifacts
         #[arg(
@@ -149,6 +161,7 @@ enum CommandKind {
             conflicts_with_all = [
                 "reset",
                 "background_pack",
+                "background_pack_in_place",
                 "sync_pack",
                 "max_size",
                 "min_free_space",
@@ -157,6 +170,7 @@ enum CommandKind {
                 "cold_days",
                 "host_volume",
                 "pool_max_size",
+                "hot_max_size",
             ]
         )]
         disable: bool,
@@ -166,6 +180,7 @@ enum CommandKind {
             conflicts_with_all = [
                 "disable",
                 "background_pack",
+                "background_pack_in_place",
                 "sync_pack",
                 "max_size",
                 "min_free_space",
@@ -174,6 +189,7 @@ enum CommandKind {
                 "cold_days",
                 "host_volume",
                 "pool_max_size",
+                "hot_max_size",
             ]
         )]
         reset: bool,
@@ -214,6 +230,9 @@ pub(crate) struct Limits {
     /// Cap the shared cross-project crate pool size (0 disables harvesting)
     #[arg(long, value_parser = parse_bytes)]
     pub(crate) pool_max_size: Option<u64>,
+    /// Cap the hot shared artifact layer size (0 disables hot-layer promotion)
+    #[arg(long, value_parser = parse_bytes)]
+    pub(crate) hot_max_size: Option<u64>,
 }
 
 impl Limits {
@@ -226,7 +245,10 @@ impl Limits {
     }
 
     pub(crate) fn any_limit_set(&self) -> bool {
-        self.any_retention_limit_set() || self.pool_max_size.is_some() || self.host_volume.is_some()
+        self.any_retention_limit_set()
+            || self.pool_max_size.is_some()
+            || self.hot_max_size.is_some()
+            || self.host_volume.is_some()
     }
 }
 
@@ -506,5 +528,46 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["dyrust", "policy", "--reset", "--background-pack"]).is_err());
         assert!(Cli::try_parse_from(["dyrust", "prune", "--all", "--max-size", "1GiB"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "prune", "--all", "--hot-max-size", "0"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--hot-max-size", "64MiB"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--background-pack-in-place"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "dyrust",
+                "policy",
+                "--background-pack",
+                "--background-pack-in-place"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dyrust",
+                "policy",
+                "--sync-pack",
+                "--background-pack-in-place"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["dyrust", "policy", "--disable", "--hot-max-size", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["dyrust", "policy", "--reset", "--background-pack-in-place"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--in-place-fast"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--include-target"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "dyrust",
+                "pack",
+                "--in-place",
+                "--in-place-fast",
+                "--include-target",
+                "--apply"
+            ])
+            .is_ok()
+        );
     }
 }
