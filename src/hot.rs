@@ -319,49 +319,45 @@ pub(crate) fn dedup_live_slots(
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp = parent.join(format!("{DEDUP_TEMP}{pid}-{seq}"));
             let mut guard = TempFileGuard(Some(tmp.clone()));
-            match try_reflink(&canonical.path, &tmp) {
-                Ok(true) => {
-                    let meta_ok = set_file_metadata_no_write(
-                        &tmp,
-                        other.mtime,
-                        #[cfg(unix)]
-                        other.mode,
-                    )
-                    .is_ok();
-                    if meta_ok && replace_file_with_retry(&tmp, &other.path).is_ok() {
-                        guard.0 = None;
-                        stats.files_deduplicated += 1;
-                        stats.reflinked += 1;
-                        if replaced_ids.insert(copy_id(&other.id)) {
-                            stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
-                        }
+            #[cfg(any(unix, windows))]
+            let same_vol = canonical.id.0 == other.id.0;
+            #[cfg(not(any(unix, windows)))]
+            let same_vol = true;
+            #[cfg(unix)]
+            let same_mode = canonical.mode == other.mode;
+            #[cfg(not(unix))]
+            let same_mode = true;
+            if same_vol && same_mode && canonical.mtime <= other.mtime {
+                if fs::hard_link(&canonical.path, &tmp).is_ok()
+                    && replace_file_with_retry(&tmp, &other.path).is_ok()
+                {
+                    guard.0 = None;
+                    stats.files_deduplicated += 1;
+                    stats.hardlinked += 1;
+                    touched_slots.insert(canonical.slot_path.clone());
+                    touched_slots.insert(other.slot_path.clone());
+                    if replaced_ids.insert(copy_id(&other.id)) {
+                        stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
                     }
                     continue;
                 }
-                Ok(false) => {}
-                Err(_) => continue,
+                let _ = fs::remove_file(&tmp);
             }
-            #[cfg(any(unix, windows))]
-            if canonical.id.0 != other.id.0 {
-                continue;
-            }
-            #[cfg(unix)]
-            if canonical.mode != other.mode {
-                continue;
-            }
-            if canonical.mtime > other.mtime {
-                continue;
-            }
-            if fs::hard_link(&canonical.path, &tmp).is_ok()
-                && replace_file_with_retry(&tmp, &other.path).is_ok()
-            {
-                guard.0 = None;
-                stats.files_deduplicated += 1;
-                stats.hardlinked += 1;
-                touched_slots.insert(canonical.slot_path.clone());
-                touched_slots.insert(other.slot_path.clone());
-                if replaced_ids.insert(copy_id(&other.id)) {
-                    stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
+            if matches!(try_reflink(&canonical.path, &tmp), Ok(true)) {
+                let meta_ok = set_file_metadata_no_write(
+                    &tmp,
+                    other.mtime,
+                    #[cfg(unix)]
+                    other.mode,
+                )
+                .is_ok();
+                if meta_ok && replace_file_with_retry(&tmp, &other.path).is_ok() {
+                    guard.0 = None;
+                    stats.files_deduplicated += 1;
+                    stats.reflinked += 1;
+                    if replaced_ids.insert(copy_id(&other.id)) {
+                        stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
+                    }
                 }
             }
         }
