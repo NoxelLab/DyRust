@@ -27,7 +27,7 @@ Only three environment variables configure DyRust:
 - `DYRUST_STORAGE_MODE`: `auto`, `lean`, `compact`, or `off`.
 - `DYRUST_STORAGE_SLOT`: slot name separating concurrent tools on the same checkout (default: `default`).
 
-Standard `CARGO_HOME`, `CARGO_BUILD_BUILD_DIR`, and `CI` are also respected.
+Standard `CARGO_HOME`, `CARGO_BUILD_BUILD_DIR`, and `CI` are also respected. Optional verification overrides `DYRUST_VERIFY_RESTORE=1` and `DYRUST_VERIFY_PACK=1` force full SHA-256 verification on restore and pack cache/collision checks.
 
 ## Cargo forwarding
 
@@ -71,6 +71,7 @@ Archives use version 2 (`archive.json`), storing separate buckets for `debug`, `
 ## Shared crate pool, CoW projection, and worktree seeding
 
 - **Global crate pool & delta re-seeding**: Safe external crates (excluding workspace members, crates with `build/` output directories, and any package with `build-script-*` or `run-build-script-*` fingerprints) are harvested into `managed-v1/pool/index.json` (default cap `2 GiB`, configurable via `--pool-max-size`; `0` disables harvesting) tagged with a `rustc` / environment fingerprint (`toolchain_key`). Both new slots and existing slots whose `Cargo.lock` changed can reuse matching crates from idle live slots (across unrelated projects), the global pool, or packed sibling slots without overwriting existing files or unpacking mismatched toolchains.
+- **Hot shared layer (`managed-v1/hot/`)**: Immutable dependency artifacts are promoted into the bounded hot layer (default derived from `pool_max_size`, or set independently via `--hot-max-size`; `0` disables promotion). Single-slot setups skip auto-promotion unless `--hot-max-size` is explicitly configured. Idle (`nlink == 1`) `hot/` entries are transparently compressed during `pack --apply` under `.dyrust-hot.lock` and brief `store_lock` coordination.
 - **CoW Reflink projection**: When seeding from live slots, DyRust attempts zero-copy clones via `fclonefileat` on macOS APFS and `FICLONE` on Linux Btrfs/XFS, falling back to regular copies on filesystems that do not support reflinks. Failures or low disk space skip seeding without blocking Cargo.
 - **Orphan eviction**: Slots whose `project` directory no longer exists (and whose filesystem root is still mounted) are marked `orphaned: true` in `dyrust status`. Running `dyrust prune` evicts orphaned slots first regardless of `inactive_days`.
 
@@ -92,7 +93,7 @@ Shell hooks use `# >>> dyrust setup >>>` / `# <<< dyrust setup <<<` markers and 
 
 ## Background packing
 
-Pass `--background` to `dyrust pack --apply` to launch a detached low-priority worker instead of blocking the terminal, or persist `--background-pack` in policy (`--sync-pack` restores synchronous packing) so post-test packing under `compact` and non-urgent maintenance run asynchronously. Compression executes outside the global storage lock while holding a shared GC lock (`.dyrust-gc.lock`) and per-slot `lease.lock`, so other workspaces can build or run `dyrust status` concurrently while `prune --apply` stays synchronized with object reclamation. Urgent low-free-space maintenance still runs synchronously.
+Pass `--background` to `dyrust pack --apply` to launch a detached low-priority worker instead of blocking the terminal, or persist `--background-pack` in policy (`--sync-pack` restores synchronous packing) so post-test packing under `compact` and non-urgent maintenance run asynchronously. Alternatively, `--background-pack-in-place` runs OS transparent in-place compression in a detached worker after successful non-`clean` builds/tests while keeping artifacts immediately usable. Background maintenance passes `--protect-slot` so the just-finished slot is not evicted or packed prematurely. Compression executes outside the global storage lock while holding a shared GC lock (`.dyrust-gc.lock`) and per-slot `lease.lock`, so other workspaces can build or run `dyrust status` concurrently while `prune --apply` stays synchronized with object reclamation. Urgent low-free-space maintenance still runs synchronously.
 
 ## Packing after passing tests (`compact`)
 
@@ -123,7 +124,7 @@ dyrust prune --cargo-cache --apply
 
 ## Policy and reclamation
 
-Without a saved `policy.json`, DyRust applies built-in defaults: `20 GiB` max size, `2 GiB` minimum free space, `3` days for incremental caches, `7` days for packing, and `30` days for full eviction.
+Without a saved `policy.json`, DyRust applies built-in defaults: `20 GiB` max size, `2 GiB` minimum free space, `3` days for incremental caches, `7` days for packing, and `30` days for full eviction. `--hot-max-size` caps `managed-v1/hot/` independently of `--pool-max-size`.
 
 ```sh
 dyrust policy
@@ -157,9 +158,15 @@ Files are keyed by uncompressed SHA-256 and shared across slots inside `objects/
 - Blobs are compressed with zstd level 1. Files that save less than 5% are stored uncompressed with the `DyRaw01\0` header.
 - Restore verifies file sizes and SHA-256 digests in a temporary staging directory before publishing. Corrupted blobs are quarantined under `quarantine/` and only the affected bucket falls back to a rebuild.
 
-## Windows NTFS compression
+## OS transparent in-place compression
 
-On Windows, newly created managed target and restore staging directories request transparent NTFS compression (`FSCTL_SET_COMPRESSION`). Filesystems that do not support it ignore the request. Existing files and unmanaged targets are untouched.
+Run `dyrust pack --in-place --apply` to compress idle managed targets transparently with zero unpack wait (also applied automatically to live profiles during `pack --cold-only --apply`):
+
+- **Windows (NTFS)**: Uses WOF external backing (`LZX` by default, or faster `XPRESS16K` with `--in-place-fast`).
+- **Linux (Btrfs)**: Uses `BTRFS_IOC_DEFRAG_RANGE` with `zstd`.
+- **macOS (APFS)**: Uses `/usr/bin/ditto --hfsCompression` with post-compression identity/link re-verification before atomic replace.
+
+Pass `--include-target` together with `--in-place` to also compress idle final Cargo `target/` directories referenced by managed slots. DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`), skips symlinks/shared external hardlinks, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems are skipped safely.
 
 ## Build-dir layouts and incremental handling
 

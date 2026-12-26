@@ -109,11 +109,13 @@ dyrust pack --min-age-days 7 --dry-run
 dyrust pack --min-age-days 7 --apply
 dyrust pack --cold-only --apply
 dyrust pack --in-place --apply
+dyrust pack --in-place --in-place-fast --include-target --apply
 dyrust pack --apply --background
 
 dyrust prune --max-size 20GiB --dry-run
 dyrust prune --cargo-cache --dry-run
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --background-pack
+dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --hot-max-size 512MiB --background-pack
+dyrust policy --background-pack-in-place
 dyrust policy
 ```
 

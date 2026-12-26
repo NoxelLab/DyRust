@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 - 2026-12-26
+
+- Accelerate packing with per-worker reusable `PackScratch` (`zstd` encoder and I/O buffers), an in-memory fast path for small files (`<= 128 KiB`), largest-first parallel scheduling, `quick_verify_sized` header/minimum-frame validation (with `DYRUST_VERIFY_PACK=1` forcing full verification), and removal of per-file `sync_all()`.
+- Optimize the hot shared layer (`managed-v1/hot/`) by skipping auto-promotion on single-slot setups unless `--hot-max-size` is explicitly set, adding an independent `--hot-max-size` policy/prune cap, transparently compressing idle (`nlink == 1`) `hot/` entries during `pack --apply`, and synchronizing temp cleanup and replacement via `.dyrust-hot.lock` and a brief `store_lock`.
+- Add `policy --background-pack-in-place` for detached OS transparent compression after successful builds/tests (skipping failed builds and `clean`, and protecting the current slot via `prune --protect-slot`), plus `pack --in-place --in-place-fast` (`XPRESS16K` on Windows NTFS).
+- Add optional `pack --in-place --include-target` to transparently compress idle final Cargo `target/` directories referenced by managed slots, with custom-profile/Cargo 1.91+ lock coordination, symlink/permission tolerance, store containment guards, and `min_age_days` protection for shared `CARGO_TARGET_DIR` paths.
+- Harden macOS APFS `ditto` re-verification, `os_compress` transient I/O handling (skipping Cargo v2 `.lock`), `quick_verify_sized` checks in `hot` restore, and non-Windows Clippy compliance (`needless_bool`).
+
 ## 0.2.0 - 2026-12-26
 
 - Accelerate restore across all platforms with reusable `zstd` decoder/buffer scratch (`RestoreScratch`), RFC 8878 checksum fast path (with SHA-256 fallback for raw/unchecksummed blobs or `DYRUST_VERIFY_RESTORE=1`), removal of per-file `sync_all()` and synchronous NTFS LZNT1 compression, multi-bucket parallel restore, and detached GC overlapped with Cargo execution.
