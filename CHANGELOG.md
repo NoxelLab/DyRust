@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 - 2026-12-27
+
+- Minimize public CLI options across `status` (4), `scan` (4), `pack` (5), `prune` (6), `policy` (8), and `setup`, while keeping legacy and advanced flags as hidden compatibility options (`#[arg(hide = true)]`, with `--sync-pack` aliased to `--sync`).
+- Change default `dyrust pack [--apply]` to automatically run OS transparent in-place compression (NTFS LZX / APFS HFS / Btrfs zstd) including referenced final `target/` directories on supported filesystems, falling back to CAS zstd archiving on unsupported filesystems (e.g. ext4); add `--archive` to explicitly force CAS archiving.
+- Unify background compression settings under `dyrust policy --background` and `--sync` (default off; runs in-place + `target/` compression on supported filesystems with automatic CAS fallback on unsupported filesystems).
+- Make `dyrust setup [TARGET]` optional with automatic shell detection (`NU_VERSION`, `FISH_VERSION`, `ZSH_VERSION`, `SHELL`, and OS default).
+- Display a `Saved on disk:` summary in `dyrust status` when space savings come from in-place transparent compression.
+
 ## 0.2.2 - 2026-12-27
 
 - Fix `pack --in-place --include-target` skipping Cargo's same-volume hardlinked binaries and `.pdb` files (`nlink >= 2`) by locking the final `target/` directory together with all matching idle slots and counting hardlinks across those locked roots (preserving hardlinks on Windows NTFS WOF, Linux Btrfs, and macOS APFS via staged multi-peer atomic replacement).
