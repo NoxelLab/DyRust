@@ -607,17 +607,18 @@ pub(crate) fn is_already_compressed(
 }
 
 fn is_transient_io(err: &std::io::Error) -> bool {
-    if matches!(
+    let by_kind = matches!(
         err.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
-        return true;
+    {
+        by_kind || matches!(err.raw_os_error(), Some(5 | 32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        by_kind
+    }
 }
 
 fn walk_plain_files(

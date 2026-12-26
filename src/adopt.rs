@@ -631,25 +631,26 @@ fn tolerant_lock_candidate_dirs(target: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn is_skip_lock_error(err: &anyhow::Error) -> bool {
-    if err.chain().any(|c| {
-        c.downcast_ref::<io::Error>().is_some_and(|e| {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-            ) {
-                return true;
-            }
-            #[cfg(windows)]
-            if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
-                return true;
-            }
-            false
-        })
-    }) {
-        return true;
+fn is_skip_lock_io_error(err: &io::Error) -> bool {
+    let by_kind = matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    );
+    #[cfg(windows)]
+    {
+        by_kind || matches!(err.raw_os_error(), Some(5 | 32 | 33))
     }
-    err.to_string().contains("unsafe lock")
+    #[cfg(not(windows))]
+    {
+        by_kind
+    }
+}
+
+fn is_skip_lock_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<io::Error>()
+            .is_some_and(is_skip_lock_io_error)
+    }) || err.to_string().contains("unsafe lock")
 }
 
 pub(crate) fn target_is_locked_tolerant(target: &Path) -> Result<bool> {

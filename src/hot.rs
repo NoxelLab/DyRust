@@ -233,21 +233,22 @@ pub(crate) fn promote_to_hot(
 }
 
 fn is_transient_fs_err(err: &io::Error) -> bool {
-    if matches!(
+    let by_kind = matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::StorageFull
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 112)) {
-        return true;
+    {
+        by_kind || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 112))
     }
     #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
-        return true;
+    {
+        by_kind || matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
     }
-    false
+    #[cfg(not(any(windows, unix)))]
+    {
+        by_kind
+    }
 }
 
 pub(crate) fn compress_idle_entries(
