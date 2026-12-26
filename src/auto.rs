@@ -273,7 +273,7 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             let mut chars = cluster.chars();
             while let Some(ch) = chars.next() {
                 match ch {
-                    'r' => {
+                    'r' if !is_nextest => {
                         profile = Some("release".to_owned());
                         clean_scoped = true;
                     }
@@ -822,6 +822,11 @@ mod tests {
         assert!(!f.matches("debug"));
 
         let (f, clean) = requested_restore(&cargo(&["nextest", "run", "--cargo-profile=dev"]));
+        assert_eq!(clean, CleanAction::None);
+        assert!(f.matches("debug"));
+        assert!(!f.matches("release"));
+
+        let (f, clean) = requested_restore(&cargo(&["nextest", "run", "-r", "2"]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("debug"));
         assert!(!f.matches("release"));

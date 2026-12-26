@@ -1,7 +1,8 @@
 use crate::{
     cargo_home,
     fs_util::{
-        ensure_dir_create, ensure_regular, is_plain, is_plain_dir, read_json, write_json_atomic,
+        ensure_dir_create, ensure_regular, is_plain_dir, is_plain_path, read_json,
+        write_json_atomic,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -231,10 +232,10 @@ pub(crate) fn meta_cache_key(
 fn snapshot_watched(path: PathBuf) -> WatchedFile {
     match path.symlink_metadata() {
         Ok(meta) => WatchedFile {
+            is_dir: meta.is_dir(),
+            is_symlink: !is_plain_path(&path, &meta),
             path,
             exists: true,
-            is_dir: meta.is_dir(),
-            is_symlink: !is_plain(&meta),
             len: meta.len(),
             mtime_nanos: meta
                 .modified()
@@ -335,7 +336,7 @@ fn collect_watched_files(
                         let entry = entry.ok()?;
                         let path = entry.path();
                         let meta = path.symlink_metadata().ok()?;
-                        if !is_plain(&meta) {
+                        if !is_plain_path(&path, &meta) {
                             return None;
                         }
                         if meta.is_dir() {
@@ -372,7 +373,7 @@ fn collect_watched_files(
                     let entry = entry.ok()?;
                     let path = entry.path();
                     let meta = path.symlink_metadata().ok()?;
-                    if !is_plain(&meta) {
+                    if !is_plain_path(&path, &meta) {
                         return None;
                     }
                     if meta.is_dir() {
@@ -432,7 +433,7 @@ fn watched_valid(watched: &[WatchedFile]) -> bool {
         match entry.path.symlink_metadata() {
             Ok(meta) => {
                 if !entry.exists
-                    || !is_plain(&meta)
+                    || !is_plain_path(&entry.path, &meta)
                     || entry.is_dir != meta.is_dir()
                     || (!entry.is_dir && meta.len() != entry.len)
                 {
@@ -494,7 +495,7 @@ pub(crate) fn save_cached(
                     return None;
                 }
                 let meta = p.symlink_metadata().ok()?;
-                if !is_plain(&meta) || !meta.is_file() {
+                if !is_plain_path(&p, &meta) || !meta.is_file() {
                     return None;
                 }
                 let mtime = meta.modified().ok()?;
@@ -788,6 +789,37 @@ mod tests {
             member_manifests: vec![deep_manifest],
         };
         assert!(collect_watched_files(&ws, None, &deep_resolved).is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn meta_cache_accepts_wof_compressed_manifest() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ws = temp.path().join("ws");
+        let cache = temp.path().join("meta-cache");
+        fs::create_dir_all(&ws)?;
+        let manifest = ws.join("Cargo.toml");
+        let mut content = "[package]\nname='demo'\n".to_owned();
+        content.push_str(&" ".repeat(8192));
+        fs::write(&manifest, content)?;
+        let backend = crate::os_compress::detect_backend(&ws);
+        assert!(crate::os_compress::compress_file_in_place(
+            &manifest, backend
+        )?);
+        let old = SystemTime::now() - std::time::Duration::from_secs(10);
+        set_test_mtime(&manifest, old)?;
+        set_test_mtime(&ws, old)?;
+
+        let resolved = ResolvedMetadata {
+            workspace_root: ws.canonicalize()?,
+            target_directory: ws.join("target").to_string_lossy().into_owned(),
+            workspace_members: ["demo".to_owned()].into_iter().collect(),
+            member_manifests: Vec::new(),
+        };
+        let key = meta_cache_key(&ws, None, None);
+        save_cached(&cache, &key, &ws, None, &resolved);
+        assert!(load_cached(&cache, &key).is_some());
         Ok(())
     }
 }

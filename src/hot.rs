@@ -402,6 +402,7 @@ pub(crate) fn compress_idle_entries(
     Ok(os_compress::InPlaceCompressStats {
         files_scanned,
         files_compressed: files_compressed.into_inner(),
+        skipped_external_links: 0,
         before_disk_bytes: before_disk_total.into_inner(),
         after_disk_bytes: after_disk_total.into_inner(),
     })

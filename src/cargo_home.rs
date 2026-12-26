@@ -1,5 +1,5 @@
 use crate::fs_util::{
-    ensure_dir, is_plain, is_plain_dir, remove_dir_all_safe, try_open_lock_exclusive,
+    ensure_dir, is_plain, is_plain_dir, is_plain_path, remove_dir_all_safe, try_open_lock_exclusive,
 };
 use crate::scan;
 use anyhow::Result;
@@ -52,7 +52,7 @@ fn dir_size_readonly(root: &Path) -> u64 {
             let Ok(m) = path.symlink_metadata() else {
                 continue;
             };
-            if !is_plain(&m) {
+            if !is_plain_path(&path, &m) {
                 continue;
             }
             if m.is_dir() {
@@ -200,6 +200,19 @@ mod tests {
         assert_eq!(applied["planned_removal_bytes"], 128);
         assert!(!home.join("git/checkouts").exists());
         assert_eq!(fs::read(outside.join("keep.txt"))?, b"safe");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dir_size_readonly_counts_wof_compressed_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("cached.crate");
+        let payload = vec![0x5Au8; 64 * 1024];
+        fs::write(&file, &payload)?;
+        let backend = crate::os_compress::detect_backend(temp.path());
+        assert!(crate::os_compress::compress_file_in_place(&file, backend)?);
+        assert_eq!(dir_size_readonly(temp.path()), payload.len() as u64);
         Ok(())
     }
 }

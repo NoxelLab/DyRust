@@ -1,4 +1,4 @@
-use crate::fs_util::{is_plain, is_plain_dir};
+use crate::fs_util::{is_plain, is_plain_dir, is_plain_path};
 use std::{collections::HashSet, fs, path::Path};
 
 pub(crate) const PROFILE_NAMES: [&str; 5] = ["debug", "release", "doc", "package", "tmp"];
@@ -40,9 +40,9 @@ pub(crate) fn is_cargo_target_dir(dir: &Path) -> bool {
     ]
     .iter()
     .any(|m| {
-        dir.join(m)
-            .symlink_metadata()
-            .is_ok_and(|meta| is_plain(&meta))
+        let p = dir.join(m);
+        p.symlink_metadata()
+            .is_ok_and(|meta| is_plain_path(&p, &meta))
     })
 }
 
@@ -336,5 +336,17 @@ mod tests {
             classify_relative_path(Path::new("debug/v3-units/pkg/blob.bin")),
             ("cargo.other", None)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_cargo_target_dir_accepts_wof_compressed_rustc_info() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let info = temp.path().join(".rustc_info.json");
+        fs::write(&info, vec![b' '; 8192])?;
+        let backend = crate::os_compress::detect_backend(temp.path());
+        assert!(crate::os_compress::compress_file_in_place(&info, backend)?);
+        assert!(is_cargo_target_dir(temp.path()));
+        Ok(())
     }
 }

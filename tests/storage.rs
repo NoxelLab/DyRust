@@ -2392,3 +2392,192 @@ fn background_pack_in_place_skips_failed_builds() {
     #[cfg(windows)]
     assert_eq!(disk_after, logical_after, "{status}");
 }
+
+#[test]
+fn pack_in_place_include_target_compresses_live_hardlinked_binaries() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let app = holder.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\n#[test] fn ok() { assert_eq!(PAD[0], 0x5A); }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        "fn main() { println!(\"{}\", app::PAD[0]); }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&app) {
+        return;
+    }
+
+    let run_dy = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&app)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&["build", "--offline"]).status.success());
+    let pack_out = run_dy(&[
+        "pack",
+        "--in-place",
+        "--include-target",
+        "--apply",
+        "--json",
+    ]);
+    assert!(
+        pack_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    let actions = report["actions"].as_array().unwrap();
+    let target_action = actions
+        .iter()
+        .find(|a| a["scope"] == "target")
+        .unwrap_or_else(|| panic!("missing target scope action: {report}"));
+    if report["in_place_supported"] == true {
+        assert_eq!(target_action["action"], "compress_in_place", "{report}");
+        assert!(
+            target_action["files_compressed"].as_u64().unwrap() > 0,
+            "{report}"
+        );
+        assert!(
+            target_action["disk_after_bytes"].as_u64().unwrap()
+                < target_action["disk_before_bytes"].as_u64().unwrap(),
+            "{report}"
+        );
+    } else {
+        assert_eq!(
+            target_action["action"], "skip_unsupported_in_place",
+            "{report}"
+        );
+    }
+
+    let bin = app
+        .join("target/debug")
+        .join(if cfg!(windows) { "app.exe" } else { "app" });
+    let run_bin = Command::new(&bin).output().unwrap();
+    assert!(run_bin.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "90");
+    assert!(run_dy(&["test", "--lib", "--offline"]).status.success());
+}
+
+#[test]
+fn pack_in_place_compresses_seeded_cross_slot_hardlinks() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let dep = holder.path().join("shared_dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.rs"),
+        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn answer() -> u8 { PAD[0] }\n",
+    )
+    .unwrap();
+
+    let make_wt = |name: &str| {
+        let wt = holder.path().join(name);
+        fs::create_dir_all(wt.join("src")).unwrap();
+        let dep_path = dep.to_string_lossy().replace('\\', "/");
+        fs::write(
+            wt.join("Cargo.toml"),
+            format!(
+                "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{dep_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            wt.join("src/lib.rs"),
+            "pub fn run() -> u8 { shared_dep::answer() }\n#[test] fn ok() { assert_eq!(run(), 0x5A); }\n",
+        )
+        .unwrap();
+        wt
+    };
+
+    let wt1 = make_wt("wt1");
+    if !cargo_supports_build_dir(&wt1) {
+        return;
+    }
+    let wt2 = make_wt("wt2");
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&wt1, &["build", "--offline"]).status.success());
+    let lock_bytes = fs::read(wt1.join("Cargo.lock")).unwrap();
+    fs::write(wt2.join("Cargo.lock"), &lock_bytes).unwrap();
+    assert!(run_dy(&wt2, &["build", "--offline"]).status.success());
+
+    let pack_out = run_dy(&wt1, &["pack", "--in-place", "--apply", "--json"]);
+    assert!(
+        pack_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    #[cfg(windows)]
+    {
+        let shared = report["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["scope"] == "shared")
+            .unwrap_or_else(|| panic!("missing shared scope action: {report}"));
+        assert_eq!(shared["action"], "compress_in_place", "{report}");
+        assert!(shared["files_compressed"].as_u64().unwrap() > 0, "{report}");
+        assert!(
+            shared["disk_after_bytes"].as_u64().unwrap()
+                < shared["disk_before_bytes"].as_u64().unwrap(),
+            "{report}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        if report["in_place_supported"] == true {
+            assert!(
+                report["before_disk_bytes"].as_u64().unwrap()
+                    < report["total_logical_bytes"].as_u64().unwrap(),
+                "{report}"
+            );
+        }
+    }
+    assert!(
+        run_dy(&wt1, &["test", "--lib", "--offline"])
+            .status
+            .success()
+    );
+    assert!(
+        run_dy(&wt2, &["test", "--lib", "--offline"])
+            .status
+            .success()
+    );
+}
