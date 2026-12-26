@@ -164,9 +164,9 @@ Run `dyrust pack --in-place --apply` to compress idle managed targets transparen
 
 - **Windows (NTFS)**: Uses WOF external backing (`LZX` by default, or faster `XPRESS16K` with `--in-place-fast`).
 - **Linux (Btrfs)**: Uses `BTRFS_IOC_DEFRAG_RANGE` with `zstd`.
-- **macOS (APFS)**: Uses `/usr/bin/ditto --hfsCompression` with post-compression identity/link re-verification before atomic replace.
+- **macOS (APFS)**: Uses `/usr/bin/ditto --hfsCompression` with post-compression identity/link re-verification and `mtime` restoration before atomic replace (including staged replacement for hardlinks shared within the locked set).
 
-Pass `--include-target` together with `--in-place` to also compress idle final Cargo `target/` directories referenced by managed slots. DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`), skips symlinks/shared external hardlinks, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems are skipped safely.
+Pass `--include-target` together with `--in-place` to also compress idle final Cargo `target/` directories referenced by managed slots. DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`) together with matching idle slot leases so same-volume hardlinked binaries/PDBs and cross-slot seeded crates compress without breaking links, skips symlinks and files still linked to unlocked roots, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems are skipped safely.
 
 ## Build-dir layouts and incremental handling
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 - 2026-12-27
+
+- Fix `pack --in-place --include-target` skipping Cargo's same-volume hardlinked binaries and `.pdb` files (`nlink >= 2`) by locking the final `target/` directory together with all matching idle slots and counting hardlinks across those locked roots (preserving hardlinks on Windows NTFS WOF, Linux Btrfs, and macOS APFS via staged multi-peer atomic replacement).
+- Compress `.rlib`/`.rmeta` hardlinks shared across idle slots via live seeding during `pack --in-place --apply` while keeping files linked to unlocked roots (`hot/`, active slots, external files) safely untouched.
+- Use `is_plain_path` across `layout::is_cargo_target_dir`, `cargo_home::dir_size_readonly`, and `metadata` cache watching so WOF-backed files are recognized consistently.
+- Skip redundant Btrfs `BTRFS_IOC_DEFRAG_RANGE` calls on already-compressed files, preserve sub-second `mtime` after macOS APFS `ditto --hfsCompression`, record remaining live size instead of removed cold size in `pack --cold-only --apply` in-place actions, honor `--skip-slot` when excluding shared `CARGO_TARGET_DIR` paths, re-check slot size/state under `lease.lock` during `Store::collect` packing, and avoid treating `cargo nextest run -r <N>` as `--release`.
+
 ## 0.2.1 - 2026-12-26
 
 - Accelerate packing with per-worker reusable `PackScratch` (`zstd` encoder and I/O buffers), an in-memory fast path for small files (`<= 128 KiB`), largest-first parallel scheduling, `quick_verify_sized` header/minimum-frame validation (with `DYRUST_VERIFY_PACK=1` forcing full verification), and removal of per-file `sync_all()`.
