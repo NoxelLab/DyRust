@@ -2923,7 +2923,7 @@ fn live_cross_repo_dedup_deduplicates_external_rlibs_and_keeps_builds_fresh() {
         }
     }
     find_shared_rlibs(&store, &mut rlib_paths);
-    rlib_paths.sort();
+    rlib_paths.sort_by_key(|p| (fs::metadata(p).and_then(|m| m.modified()).ok(), p.clone()));
     assert_eq!(rlib_paths.len(), 2, "{rlib_paths:?}");
     let bytes = fs::read(&rlib_paths[0]).unwrap();
     fs::remove_file(&rlib_paths[1]).unwrap();
@@ -2959,7 +2959,7 @@ fn live_cross_repo_dedup_deduplicates_external_rlibs_and_keeps_builds_fresh() {
     assert_eq!(slots.len(), 2, "{status_val}");
 
     for repo in &repos {
-        let build = run_in(repo, &["build", "--offline", "-v"]);
+        let build = run_in(repo, &["build", "--offline", "-v", "--color", "never"]);
         let stderr = String::from_utf8_lossy(&build.stderr);
         assert!(stderr.contains("Fresh shared_dep"), "{stderr}");
         run_in(repo, &["run", "--offline"]);
