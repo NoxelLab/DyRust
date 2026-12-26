@@ -35,6 +35,20 @@
 - **单仓库恢复＋测试**：Linux/WSL2 约 `0.1 秒` / Windows 11 透明压缩 `0.31 秒` · 热共享层 `0.53 秒` · 冷 CAS `1.17 秒` / macOS CI 透明压缩 `0.31 秒` · 热 CoW `0.67 秒` · 冷 CAS `3.24 秒`。
 - **共享预热缩短 5 项目冷构建总耗时**：Windows `71.6 s → 69.3 s` / WSL2 `30.3 s → 29.1 s` / macOS CI `190.7 s → 178.8 s`。
 
+### 开发者环境的 Rust 项目实测（Windows 11 / NTFS，`v0.3.0`）
+
+基于开发者实际维护的多 crate Rust 工作区，按去重后的 NTFS 实际磁盘占用测得：
+
+| 配置 | 磁盘占用 | 缩减率 | 随后测试 |
+| :--- | ---: | ---: | ---: |
+| 压缩前（`auto`，未压缩） | 2.25 GiB | — | — |
+| `auto` ＋ 默认 `pack --apply`（透明压缩） | **480 MiB** | **-79.2%** | **2.6 s** |
+| `auto` ＋ `pack --archive --apply`（CAS） | 492 MiB | -78.7% | 33.1 s |
+| `lean` ＋ 默认 `pack --apply`（透明压缩） | **247 MiB** | **-89.3%** | **2.0 s** |
+
+- 默认透明压缩在保持硬链接的前提下，也将最终 `target/` 产物从 `139 MiB` 压缩至 `29 MiB`（`-78.8%`），随后测试零解压等待。
+- `lean` 压缩前即将体积降至 `796 MiB`（`-65.5%`），执行默认 `pack --apply` 后进一步降至 `247 MiB`（相对 `lean` 压缩前 `-69.0%`，相对 `auto` `-89.3%`）。
+
 完整数据与复现方式见 [BENCHMARKS.md](BENCHMARKS.md) 和 [docs/storage-real-world.json](docs/storage-real-world.json)。
 
 ## 安装

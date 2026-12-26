@@ -57,6 +57,21 @@ Generated from [`docs/storage-real-world.json`](docs/storage-real-world.json) us
 - **macOS (CI / APFS)**: Measurements ran on GitHub Actions `macos-15-intel` (x86_64) via `.github/workflows/benchmark-macos.yml`; wall-clock times reflect shared CI hardware. Because `usage()` deduplicates by `(st_dev, st_ino)`, APFS CoW clones count as separate inodes, making active `multirepo5` figures conservative (`1,237.8 MiB` logical vs `1,008.7 MiB` plain Cargo).
 - **`@debuginfo` skip on `check`**: Verified `true` on all Windows scenarios (`debug@debuginfo` stays archived on `dyrust check --lib`). On Linux and macOS default profiles, external `.pdb`/`.dSYM` debuginfo files are not emitted.
 
+## Developer environment Rust project (Windows 11 / NTFS, `v0.3.0`)
+
+Measured with `DyRust v0.3.0` on a single multi-crate Rust workspace in a developer environment on Windows 11 (NTFS). Sizes report deduplicated NTFS on-disk usage across managed build directories and final `target/` outputs.
+
+| Setup | On disk | Saved (vs. `auto`) | Next test |
+| :--- | ---: | ---: | ---: |
+| Before pack (`auto`, uncompressed) | 2,308.6 MiB (2.25 GiB) | — | — |
+| `auto` + default `pack --apply` (transparent LZX) | **479.5 MiB** | **-79.2%** | **2.62 s** |
+| `auto` + `pack --archive --apply` (CAS zstd) | 491.5 MiB | -78.7% | 33.08 s |
+| `lean` + default `pack --apply` (transparent LZX) | **246.8 MiB** | **-89.3%** | **2.01 s** |
+
+- **Final `target/` & hardlinks**: Default `pack --apply` shrank `target/` alone from `139.1 MiB` to `29.5 MiB` (`-78.8%`) while preserving all hardlinks (`nlink >= 2`).
+- **`lean` pre-pack baseline**: `lean` omitted test debuginfo and reduced uncompressed usage to `796.5 MiB` (`-65.5%` vs. `auto`), then `pack --apply` shrank it by another `69.0%` (`-549.7 MiB`) to `246.8 MiB`.
+- **Pack duration & zero unpack wait**: Default `pack --apply` took `19.2 s` (`auto`) and `13.4 s` (`lean`), and subsequent tests ran with zero unpack wait (`2.62 s` / `2.01 s` total, `~0.2 s` build).
+
 ---
 
 ## Upstream crate benchmarks (1–3 copies, historical)

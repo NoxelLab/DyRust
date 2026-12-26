@@ -35,6 +35,20 @@ Measured with real crates.io dependency graphs on Windows 11 (NTFS), WSL2 Ubuntu
 - **Single-repo restore + test**: Linux/WSL2 `~0.1 s` / Windows 11 transparent `0.31 s` · Hot layer `0.53 s` · cold CAS `1.17 s` / macOS CI transparent `0.31 s` · Hot CoW `0.67 s` · cold CAS `3.24 s`.
 - **5-repo total cold build speedup via shared seeding**: Windows `71.6 s → 69.3 s` / WSL2 `30.3 s → 29.1 s` / macOS CI `190.7 s → 178.8 s`.
 
+### Developer environment Rust project (Windows 11 / NTFS, `v0.3.0`)
+
+Measured on a real-world multi-crate Rust workspace in a developer environment, using deduplicated NTFS on-disk usage:
+
+| Setup | On disk | Saved | Next test |
+| :--- | ---: | ---: | ---: |
+| Before pack (`auto`, uncompressed) | 2.25 GiB | — | — |
+| `auto` + default `pack --apply` (transparent) | **480 MiB** | **-79.2%** | **2.6 s** |
+| `auto` + `pack --archive --apply` (CAS) | 492 MiB | -78.7% | 33.1 s |
+| `lean` + default `pack --apply` (transparent) | **247 MiB** | **-89.3%** | **2.0 s** |
+
+- Default transparent compression also shrank final `target/` outputs (`139 → 29 MiB`, `-78.8%`) while preserving hardlinks, with zero unpack wait on the next test.
+- `lean` alone reduced uncompressed build size to `796 MiB` (`-65.5%`), and default `pack --apply` brought it down to `247 MiB` (`-69.0%` vs `lean` uncompressed, `-89.3%` vs `auto`).
+
 See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
 
 ## Install
