@@ -3,6 +3,7 @@ mod auto;
 mod blob;
 mod cargo_home;
 mod display;
+mod doctor;
 mod fs_util;
 mod hot;
 mod layout;
@@ -18,6 +19,7 @@ mod seed;
 mod settings;
 mod setup;
 mod store;
+mod workspace_seed;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -230,6 +232,14 @@ enum CommandKind {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Diagnose storage/build bottlenecks, misconfigurations, and apply safe optimizations
+    Doctor {
+        /// Apply safe, non-destructive, reversible optimizations automatically
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -399,7 +409,7 @@ pub(crate) fn ci_env_active() -> bool {
     })
 }
 
-fn inspect_target(
+pub(crate) fn inspect_target(
     mut paths: Vec<PathBuf>,
     manifest_path: Option<PathBuf>,
     duplicates: bool,
@@ -550,6 +560,7 @@ fn execute(command: CommandKind) -> Result<i32> {
             }
             Ok(0)
         }
+        CommandKind::Doctor { apply, json } => doctor::run(apply, json),
         other => store::execute(other),
     }
 }
@@ -634,6 +645,7 @@ mod tests {
             "prune",
             "policy",
             "setup",
+            "doctor",
             "--help",
             "--version",
         ] {
@@ -774,6 +786,7 @@ mod tests {
                 "sync"
             ]
         );
+        assert_eq!(visible_longs("doctor"), vec!["apply", "json"]);
         let setup_sub = cmd.find_subcommand("setup").expect("missing setup");
         let target_arg = setup_sub
             .get_arguments()

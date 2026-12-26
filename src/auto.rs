@@ -543,10 +543,10 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
                     .context("missing workspace")?,
             )
             .canonicalize()?;
-            let packages = data["packages"].as_array().into_iter().flatten();
+            let packages: Vec<&Value> = data["packages"].as_array().into_iter().flatten().collect();
             let mut workspace_members = HashSet::new();
             let mut member_manifests = Vec::new();
-            for p in packages {
+            for p in &packages {
                 if let Some(name) = p["name"].as_str() {
                     workspace_members.insert(name.to_owned());
                 }
@@ -555,12 +555,90 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
                     member_manifests.push(p.canonicalize().unwrap_or(p));
                 }
             }
+            let member_norm_names: HashSet<String> = workspace_members
+                .iter()
+                .map(|m| m.replace('-', "_"))
+                .collect();
+            let mut member_info = Vec::new();
+            for p in &packages {
+                let Some(name) = p["name"].as_str() else {
+                    continue;
+                };
+                let Some(manifest_raw) = p["manifest_path"].as_str() else {
+                    continue;
+                };
+                let manifest_path = Path::new(manifest_raw)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(manifest_raw));
+                let Some(member_dir) = manifest_path.parent() else {
+                    continue;
+                };
+                let Ok(rel) = member_dir.strip_prefix(&workspace_root) else {
+                    continue;
+                };
+                let rel_dir = {
+                    let joined = rel
+                        .iter()
+                        .map(|s| s.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if joined.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        joined
+                    }
+                };
+                let mut has_proc_macro = false;
+                let mut has_build_script = false;
+                for target in p["targets"].as_array().into_iter().flatten() {
+                    let kinds = target["kind"].as_array().into_iter().flatten();
+                    let crate_types = target["crate_types"].as_array().into_iter().flatten();
+                    for item in kinds.chain(crate_types) {
+                        match item.as_str() {
+                            Some("proc-macro") => has_proc_macro = true,
+                            Some("custom-build") => has_build_script = true,
+                            _ => {}
+                        }
+                    }
+                }
+                let mut workspace_deps = Vec::new();
+                let mut has_external_path_dep = false;
+                for dep in p["dependencies"].as_array().into_iter().flatten() {
+                    let dep_name = dep["name"].as_str().unwrap_or_default();
+                    let dep_norm = dep_name.replace('-', "_");
+                    let is_ws_dep = workspace_members.contains(dep_name)
+                        || member_norm_names.contains(&dep_norm);
+                    if let Some(dep_path_raw) = dep["path"].as_str() {
+                        let dep_path = Path::new(dep_path_raw)
+                            .canonicalize()
+                            .unwrap_or_else(|_| std::path::PathBuf::from(dep_path_raw));
+                        if !is_ws_dep || !dep_path.starts_with(&workspace_root) {
+                            has_external_path_dep = true;
+                        }
+                    }
+                    if is_ws_dep && !dep_name.is_empty() {
+                        workspace_deps.push(dep_name.to_owned());
+                    }
+                }
+                workspace_deps.sort();
+                workspace_deps.dedup();
+                member_info.push(crate::metadata::WorkspaceMemberInfo {
+                    name: name.to_owned(),
+                    rel_dir,
+                    has_proc_macro,
+                    has_build_script,
+                    has_external_path_dep,
+                    workspace_deps,
+                });
+            }
+            member_info.sort_by(|a, b| a.name.cmp(&b.name));
             (
                 crate::metadata::ResolvedMetadata {
                     workspace_root,
                     target_directory,
                     workspace_members,
                     member_manifests,
+                    member_info,
                 },
                 false,
             )
@@ -617,6 +695,7 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
         restore_filter,
         clean_action,
         workspace_members: resolved.workspace_members,
+        workspace_member_info: resolved.member_info,
         toolchain_arg: parsed.toolchain,
         lean_test: lean_active,
     })?;

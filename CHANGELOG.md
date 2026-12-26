@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add unchanged workspace crate instant seeding across sibling Git worktrees sharing repository lineage, `toolchain_key`, root manifests, and external `Cargo.lock` fingerprints (layout v1 and v2), using strict `.d`/`dep-*`/`CheckDepInfo` validation, Git tree hash fast path with a 2-second racy-clean margin and SHA-256 fallback, transitive dependency closure checks, and CoW/copy-only projection (no cross-slot hardlinks for mutable member outputs).
+- Add non-destructive `CARGO_HOME` transparent compression (`registry/src`, `git/checkouts`, and uncompressed files in `registry/cache`, skipping precompressed archives and `bin/`) under non-blocking exclusive `.package-cache` / `.package-cache-mutate` locks during default auto-optimal `pack --apply`.
+- Add live cross-repo deduplication of immutable external artifacts (`size >= HOT_MIN_FILE_BYTES`, matching `(size, SHA-256)`) across idle slots using CoW reflinks or verified same-volume hardlink replacement during `pack --apply` and maintenance.
+- Report file-ID-deduplicated actual `on disk` bytes alongside logical bytes across `target/`, `CARGO_HOME`, and `managed-v1` in `dyrust status` (text and `--json`).
+- Add `dyrust doctor [--apply] [--json]` providing read-only diagnostics across debuginfo bloat, volume placement, compression/automation health, stale state, and Cargo/environment compatibility, with non-destructive, reversible `--apply` optimizations.
+- Extend `benches/bench_real_world.py` with the `workspace_worktrees` scenario plus `live_dedup_*` and `doctor_ms` metrics.
+
 ## 0.3.0 - 2026-12-27
 
 - Minimize public CLI options across `status` (4), `scan` (4), `pack` (5), `prune` (6), `policy` (8), and `setup`, while keeping legacy and advanced flags as hidden compatibility options (`#[arg(hide = true)]`, with `--sync-pack` aliased to `--sync`).

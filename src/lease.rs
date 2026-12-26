@@ -35,6 +35,7 @@ pub(crate) struct LeaseRequest {
     pub restore_filter: RestoreFilter,
     pub clean_action: auto::CleanAction,
     pub workspace_members: HashSet<String>,
+    pub workspace_member_info: Vec<crate::metadata::WorkspaceMemberInfo>,
     pub toolchain_arg: Option<std::ffi::OsString>,
     pub lean_test: bool,
 }
@@ -49,6 +50,7 @@ impl Lease {
             restore_filter,
             clean_action,
             workspace_members,
+            workspace_member_info,
             toolchain_arg,
             lean_test,
         } = req;
@@ -122,6 +124,8 @@ impl Lease {
         let mut members: Vec<String> = workspace_members.iter().cloned().collect();
         members.sort();
         meta.workspace_members = members;
+        meta.workspace_member_info = workspace_member_info;
+        meta.repo_lineage = crate::metadata::repo_lineage(&meta.project);
         let mut prev_lock_state = None;
         let mut prev_toolchain_key = Some(meta.toolchain_key.clone());
         if clean_action == auto::CleanAction::None
@@ -161,6 +165,9 @@ impl Lease {
                 preferred_slot: &meta.slot,
                 workspace_members: &workspace_members,
                 toolchain_key: wanted_toolchain.as_deref(),
+                dest_project: &meta.project,
+                dest_member_info: &meta.workspace_member_info,
+                dest_lineage: meta.repo_lineage.as_deref(),
             }) {
                 meta.seeded_bytes = meta.seeded_bytes.saturating_add(report.bytes);
                 if toolchain_switched {

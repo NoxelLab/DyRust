@@ -71,7 +71,8 @@ Archives use version 2 (`archive.json`), storing separate buckets for `debug`, `
 ## Shared crate pool, CoW projection, and worktree seeding
 
 - **Global crate pool & delta re-seeding**: Safe external crates (excluding workspace members, crates with `build/` output directories, and any package with `build-script-*` or `run-build-script-*` fingerprints) are harvested into `managed-v1/pool/index.json` (default cap `2 GiB`, configurable via `--pool-max-size`; `0` disables harvesting) tagged with a `rustc` / environment fingerprint (`toolchain_key`). Both new slots and existing slots whose `Cargo.lock` changed can reuse matching crates from idle live slots (across unrelated projects), the global pool, or packed sibling slots without overwriting existing files or unpacking mismatched toolchains.
-- **Hot shared layer (`managed-v1/hot/`)**: Immutable dependency artifacts are promoted into the bounded hot layer (default derived from `pool_max_size`, or set independently via `--hot-max-size`; `0` disables promotion). Single-slot setups skip auto-promotion unless `--hot-max-size` is explicitly configured. Idle (`nlink == 1`) `hot/` entries are transparently compressed during `pack --apply` under `.dyrust-hot.lock` and brief `store_lock` coordination.
+- **Unchanged workspace crate instant seeding**: For sibling Git worktrees sharing the same repository lineage (`repo_lineage`), `toolchain_key`, workspace root manifests/lockfile, and external `Cargo.lock` fingerprints, DyRust also reuses unchanged workspace member crates across both Cargo layout v1 and v2. Eligibility strictly excludes `proc-macro` targets, build scripts, external path dependencies, non-`CheckDepInfo` fingerprints, `.d` entries outside the package boundary, unsupported `env-dep` entries, and binary `dep-*` entries with non-relative paths or unknown headers. Clean worktrees validate tracked inputs via Git tree hashes (with a 2-second `.git/index` racy-clean margin), falling back to parallel SHA-256 hashing for dirty inputs, across the full transitive workspace dependency closure. Projected artifacts use CoW reflinks or regular copies (never cross-slot hardlinks for mutable member outputs) with aligned `invoked.timestamp` / `dep-*` / output mtimes while leaving user source mtimes untouched.
+- **Hot shared layer (`managed-v1/hot/`) & live cross-repo deduplication**: Immutable dependency artifacts are promoted into the bounded hot layer (default derived from `pool_max_size`, or set independently via `--hot-max-size`; `0` disables promotion). Single-slot setups skip auto-promotion unless `--hot-max-size` is explicitly configured. Idle (`nlink == 1`) `hot/` entries are transparently compressed during `pack --apply` under `.dyrust-hot.lock` and brief `store_lock` coordination. During `pack --apply` and maintenance, live immutable external artifacts (`size >= HOT_MIN_FILE_BYTES`, matching `(size, SHA-256)`) are also deduplicated across idle slots via CoW reflink (preserving mtime/mode) or strictly verified same-volume hardlink replacement, saving space even on filesystems without transparent compression such as `ext4`.
 - **CoW Reflink projection**: When seeding from live slots, DyRust attempts zero-copy clones via `fclonefileat` on macOS APFS and `FICLONE` on Linux Btrfs/XFS, falling back to regular copies on filesystems that do not support reflinks. Failures or low disk space skip seeding without blocking Cargo.
 - **Orphan eviction**: Slots whose `project` directory no longer exists (and whose filesystem root is still mounted) are marked `orphaned: true` in `dyrust status`. Running `dyrust prune` evicts orphaned slots first regardless of `inactive_days`.
 
@@ -109,7 +110,25 @@ dyrust status --duplicates
 dyrust status --target-dir ../a/target --target-dir ../b/target --json
 ```
 
-`status` reports Cargo target usage, `CARGO_HOME` cache sizes (`registry/cache`, `registry/src`, `registry/index`, `git/checkouts`, `git/db`, `bin`), and managed storage savings without creating or modifying files. With `--duplicates`, same-sized files are hashed with SHA-256 to report redundant content.
+`status` reports Cargo target usage, `CARGO_HOME` cache sizes (`registry/cache`, `registry/src`, `registry/index`, `git/checkouts`, `git/db`, `bin`), and managed storage savings without creating or modifying files. On all 3 OSes, both text and `--json` outputs report logical bytes alongside file-ID-deduplicated actual `on disk` usage across `target/`, `CARGO_HOME`, and `managed-v1`. With `--duplicates`, same-sized files are hashed with SHA-256 to report redundant content.
+
+## Diagnostics (`dyrust doctor`)
+
+```sh
+dyrust doctor
+dyrust doctor --json
+dyrust doctor --apply
+```
+
+`dyrust doctor` inspects five categories without creating or modifying the managed store by default:
+
+1. **Debuginfo & crate bloat**: highlights large `.pdb`/DWARF/`incremental`/`doc` usage and recommends `DYRUST_STORAGE_MODE=lean` when appropriate.
+2. **Volume placement**: detects cross-volume `DYRUST_STORAGE_DIR` / `CARGO_TARGET_DIR` / `CARGO_HOME` setups (which disable hardlinks/reflinks) and low free space.
+3. **Compression & automation health**: reports transparent compression backend support, uncompressed idle slots or `CARGO_HOME`, and `policy --background`, shell hook, and scheduler state.
+4. **Orphaned & stale state**: flags orphaned slots, expired `@incremental` buckets, and over-budget or quarantined storage.
+5. **Environment & Cargo compatibility**: checks Cargo 1.91+, `CARGO_BUILD_BUILD_DIR`, `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, WSL `host_volume`, and Windows Defender exclusion tips.
+
+Pass `--apply` to run only non-destructive, reversible optimizations: enable `policy --background` (unless explicitly disabled), reclaim orphaned slots / expired `@incremental` caches / unreferenced CAS blobs, and transparently compress idle slots, referenced `target/` directories, and `CARGO_HOME` (or run live cross-repo deduplication on unsupported filesystems). Active slots, destructive budget prunes, and user project files are never modified.
 
 To reclaim regenerable `CARGO_HOME` caches (`registry/cache`, `registry/src`, `git/checkouts` only; `bin/` and `config.toml` are untouched):
 
@@ -165,6 +184,8 @@ Files are keyed by uncompressed SHA-256 and shared across slots inside `objects/
 - **macOS (APFS)**: Uses `/usr/bin/ditto --hfsCompression` with post-compression identity/link re-verification and `mtime` restoration before atomic replace (including staged replacement for hardlinks shared within the locked set).
 
 When compressing referenced final Cargo `target/` directories, DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`) together with matching idle slot leases so same-volume hardlinked binaries/PDBs and cross-slot seeded crates compress without breaking links, skips symlinks and files still linked to unlocked roots, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems fall back safely.
+
+On supported filesystems, the default auto-optimal `dyrust pack --apply` path also transparently compresses unpacked `CARGO_HOME` directories (`registry/src`, `git/checkouts`, and uncompressed files in `registry/cache`, skipping already-compressed archives such as `.crate`/`.gz`/`.zst`/`.zip` and `bin/`) while holding non-blocking exclusive locks on `.package-cache` and `.package-cache-mutate`. If Cargo holds those locks, compression is skipped cleanly with zero re-downloads or disruption to offline builds.
 
 ## Advanced / legacy compatibility flags (hidden)
 

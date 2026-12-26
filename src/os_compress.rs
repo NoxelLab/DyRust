@@ -860,6 +860,34 @@ fn dedup_roots(primary: &[&Path], extra: &[&Path]) -> (Vec<PathBuf>, Vec<PathBuf
     (out_primary, out_extra)
 }
 
+pub(crate) fn count_uncompressed_tree(
+    root: &Path,
+    backend: CompressionBackend,
+    skip_file: impl Fn(&Path) -> bool,
+) -> (u64, u64, usize) {
+    if !backend.is_supported() || !is_plain_dir(root) {
+        return (0, 0, 0);
+    }
+    let mut seen: HashSet<crate::scan::Id> = HashSet::new();
+    let mut logical = 0u64;
+    let mut disk = 0u64;
+    let mut count = 0usize;
+    let _ = walk_plain_files(root, |path, meta| {
+        if meta.len() < 4096 || skip_file(path) || is_already_compressed(path, meta, backend) {
+            return Ok(());
+        }
+        if let Ok(id) = crate::scan::identity(path, meta)
+            && seen.insert(id)
+        {
+            logical = logical.saturating_add(meta.len());
+            disk = disk.saturating_add(file_disk_bytes(path, meta));
+            count = count.saturating_add(1);
+        }
+        Ok(())
+    });
+    (logical, disk, count)
+}
+
 pub(crate) fn compress_tree_in_place(
     root: &Path,
     backend: CompressionBackend,
@@ -872,6 +900,15 @@ pub(crate) fn compress_tree_in_place_with_extra_roots(
     extra_roots: &[&Path],
     backend: CompressionBackend,
 ) -> Result<InPlaceCompressStats> {
+    compress_tree_in_place_filtered(root, extra_roots, backend, |_| false)
+}
+
+pub(crate) fn compress_tree_in_place_filtered(
+    root: &Path,
+    extra_roots: &[&Path],
+    backend: CompressionBackend,
+    skip_file: impl Fn(&Path) -> bool,
+) -> Result<InPlaceCompressStats> {
     if !backend.is_supported() || !root.try_exists()? {
         return Ok(InPlaceCompressStats::default());
     }
@@ -879,6 +916,9 @@ pub(crate) fn compress_tree_in_place_with_extra_roots(
     let mut seen: HashMap<crate::scan::Id, (Vec<PathBuf>, u64)> = HashMap::new();
     let mut before_disk = 0u64;
     walk_plain_files(root, |path, meta| {
+        if skip_file(path) {
+            return Ok(());
+        }
         let id = match crate::scan::identity(path, meta) {
             Ok(id) => id,
             Err(e) if is_transient_io(&e) => return Ok(()),
@@ -927,6 +967,9 @@ pub(crate) fn compress_tree_in_place_with_extra_roots(
     let mut after_seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut after_disk = 0u64;
     walk_plain_files(root, |path, meta| {
+        if skip_file(path) {
+            return Ok(());
+        }
         let id = match crate::scan::identity(path, meta) {
             Ok(id) => id,
             Err(e) if is_transient_io(&e) => return Ok(()),

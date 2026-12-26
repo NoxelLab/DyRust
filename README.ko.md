@@ -135,12 +135,16 @@ dyrust nextest run --profile ci
 - **자동 최적 압축**: `dyrust pack --apply`는 파일시스템에 따라 가장 빠르고 최적의 방식을 자동 선택합니다(NTFS=LZX / APFS=HFS / Btrfs=zstd 투명 제자리 압축 및 하드링크를 유지한 참조 `target/` 압축, ext4 등은 CAS zstd 아카이브로 자동 폴백).
 - **명시적 CAS 아카이브**: `--archive`를 지정하면 CAS 아카이브를 수행합니다(단일 패스 SHA-256 + zstd level 1). CAS 블롭이 남아 있는 경우(다른 슬롯·공유 풀 참조 중) `index.json`이 빠른 헤더 검증으로 재해싱과 재압축을 생략합니다.
 - **프로파일 분리와 최소 복원**: `<profile>@incremental`과 `<profile>@debuginfo`를 분리해 복원 시 필요한 프로파일만 해제하며, 만료된 증분 캐시, `check` / `clippy` / `doc` / `lean` 실행 시 외부 디버그 정보, `CARGO_INCREMENTAL=0`일 때의 증분 캐시를 자동으로 건너뜁니다.
-- **공유 크레이트 풀과 CoW 시딩**: 안전한 외부 의존성(워크스페이스 멤버 및 빌드 스크립트 포함 크레이트 제외)을 `rustc` / 환경 핑거프린트와 함께 용량 제한 전역 공유 풀에 수집해 다른 프로젝트나 `Cargo.lock` 변경 후 기존 슬롯에서 재사용합니다(APFS / Btrfs / XFS에서는 제로 카피 CoW Reflink).
+- **공유 크레이트 풀, 워크스페이스 시딩 & 라이브 중복 제거**: 안전한 외부 의존성을 `rustc` / 환경 핑거프린트와 함께 용량 제한 전역 공유 풀에 수집해 다른 프로젝트나 `Cargo.lock` 변경 후 기존 슬롯에서 재사용하며(APFS / Btrfs / XFS에서는 제로 카피 CoW Reflink), 동일 저장소의 Git worktree 간 미변경 워크스페이스 크레이트를 교차 슬롯 하드링크 없이 시딩하고 `ext4`를 포함한 파일시스템에서 유휴 슬롯 간 불변 외부 산출물을 라이브 중복 제거합니다.
+- **비파괴 `CARGO_HOME` 투명 압축 & 전체 `on disk` 가시성**: 기본 `pack --apply`는 비차단 Cargo 캐시 락 아래에서 미압축 `CARGO_HOME` 소스도 투명 압축(기압축 아카이브 및 `bin/` 제외)하며, `status`는 `target/`, `CARGO_HOME`, `managed-v1` 전역의 논리 크기와 실제 `on disk` 점유량을 함께 표시합니다.
 - **비차단 & 고아 슬롯 회수**: 압축 단계는 전역 락 밖에서 실행되어 다른 작업 공간을 막지 않습니다. 삭제된 작업 공간은 고아 슬롯으로 표시되어 `prune` 시 우선 회수됩니다.
 
 유휴 슬롯 압축, 용량 제한 설정, `CARGO_HOME` 캐시 정리, 정책 확인·변경:
 
 ```sh
+dyrust doctor
+dyrust doctor --apply
+
 dyrust pack --apply
 dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
@@ -211,7 +215,7 @@ cargo uninstall dyrust
 ## 문서
 
 - [스토리지 가이드](docs/storage.md) (모드, 프로파일 분리, 공유 풀, 백그라운드 압축, 스케줄러, 정책, OS 투명 압축 (NTFS / APFS / Btrfs))
-- [로드맵](docs/roadmap.md) (`v0.4.0` 계획: 미변경 워크스페이스 크레이트 시딩, `CARGO_HOME` 투명 압축, `dyrust doctor` / 향후 계획: 원격 CAS 동기화 및 CI 양방향 시딩)
+- [로드맵](docs/roadmap.md) (`v0.4.0` 구현 완료: 미변경 워크스페이스 크레이트 시딩, `CARGO_HOME` 투명 압축, 라이브 교차 저장소 중복 제거, `dyrust doctor` / 향후 계획: 원격 CAS 동기화 및 CI 양방향 시딩)
 - [벤치마크](BENCHMARKS.md)
 - [기여 안내](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 기록](CHANGELOG.md)
 

@@ -135,12 +135,16 @@ dyrust nextest run --profile ci
 - **自動最適圧縮**: `dyrust pack --apply` はファイルシステムに応じて最速・最適な方式を自動選択します（NTFS=LZX / APFS=HFS / Btrfs=zstd の透過インプレース圧縮＋ハードリンクを維持した参照先 `target/` 圧縮、ext4 等は CAS zstd アーカイブ）。
 - **明示 CAS アーカイブ**: `--archive` を指定すると CAS 圧縮を実行します（シングルパス SHA-256 + zstd level 1）。`index.json` は CAS ブロブが残っている場合（他スロットや共有プール参照中）に高速ヘッダ確認で再ハッシュ・再圧縮をスキップします。
 - **プロファイル分離と最小復元**: `<profile>@incremental` と `<profile>@debuginfo` を分離し、復元時は必要なプロファイルだけを展開します。期限切れの増分キャッシュ、`check` / `clippy` / `doc` / `lean` 実行時の外部デバッグ情報、`CARGO_INCREMENTAL=0` 時の増分キャッシュは自動でスキップします。
-- **共有クレートプールと CoW シード**: 安全な外部クレート（ワークスペース本体とビルドスクリプト付きクレートを除外）を `rustc` / 環境フィンガープリント付きで上限付き共有プールへ収集し、別リポジトリや `Cargo.lock` 更新後の既存スロットから再利用します（APFS / Btrfs / XFS ではゼロコピー CoW Reflink）。
+- **共有クレートプール・ワークスペースシード・ライブ重複排除**: 安全な外部クレートを `rustc` / 環境フィンガープリント付きで上限付き共有プールへ収集し別リポジトリや `Cargo.lock` 更新後に再利用（APFS / Btrfs / XFS ではゼロコピー CoW Reflink）。同一リポジトリの兄弟 Git worktree 間では未変更ワークスペースクレートもクロススロットハードリンクなしで即時シードし、`ext4` を含む環境で休眠スロット間の不変外部アーティファクトをライブ重複排除します。
+- **`CARGO_HOME` の非破壊透過圧縮と全体 `on disk` 可視化**: 既定の `pack --apply` は非ブロッキングの Cargo キャッシュロック下で未圧縮の `CARGO_HOME` ソースも透過圧縮（圧縮済みアーカイブ・`bin/` は除外）し、`status` は `target/`・`CARGO_HOME`・`managed-v1` 横断の論理サイズと実占有 `on disk` サイズを表示します。
 - **非ブロッキング＆孤立回収**: 圧縮処理はグローバルロック外で実行されるため、別ワークスペースのビルドや `status` をブロックしません。削除済みワークスペースは孤立スロットとして `prune` 時に優先回収されます。
 
 休眠スロットの圧縮、容量上限の設定、`CARGO_HOME` キャッシュ整理、ポリシーの確認・変更:
 
 ```sh
+dyrust doctor
+dyrust doctor --apply
+
 dyrust pack --apply
 dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
@@ -211,7 +215,7 @@ cargo uninstall dyrust
 ## ドキュメント
 
 - [ストレージ管理ガイド](docs/storage.md)（モード、プロファイル分離、共有プール、非同期パック、定期実行、ポリシー、OS 透過圧縮（NTFS / APFS / Btrfs））
-- [ロードマップ](docs/roadmap.md)（`v0.4.0` 計画: ワークスペース未変更クレートシード・`CARGO_HOME` 透過圧縮・`dyrust doctor` / 将来案: リモート CAS 同期・CI 双方向シード）
+- [ロードマップ](docs/roadmap.md)（`v0.4.0` 実装済み: ワークスペース未変更クレートシード・`CARGO_HOME` 透過圧縮・ライブ重複排除・`dyrust doctor` / 将来案: リモート CAS 同期・CI 双方向シード）
 - [ベンチマーク](BENCHMARKS.md)
 - [コントリビューション](CONTRIBUTING.md) · [セキュリティ](SECURITY.md) · [変更履歴](CHANGELOG.md)
 

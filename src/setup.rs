@@ -923,6 +923,77 @@ fn detect_shell_from_env(
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct SetupState {
+    pub shell_target: &'static str,
+    pub shell_profile: Option<PathBuf>,
+    pub shell_hook_installed: bool,
+    pub schedule_installed: bool,
+}
+
+fn schedule_is_installed() -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", SCHEDULE_TASK_NAME])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::home_dir() else {
+            return false;
+        };
+        let plist = home.join("Library/LaunchAgents/dev.noxellab.dyrust.maintenance.plist");
+        read_existing_text(&plist)
+            .ok()
+            .flatten()
+            .is_some_and(|(s, _)| s.contains("dev.noxellab.dyrust.maintenance"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if let Some(xdg) =
+            std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
+        {
+            PathBuf::from(xdg).join("systemd/user")
+        } else {
+            let Some(home) = std::env::home_dir() else {
+                return false;
+            };
+            home.join(".config/systemd/user")
+        };
+        let timer = dir.join("dyrust-maintenance.timer");
+        read_existing_text(&timer)
+            .ok()
+            .flatten()
+            .is_some_and(|(s, _)| s.contains("DyRust"))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub(crate) fn inspect_setup_state() -> SetupState {
+    let shell_target = detect_shell_target();
+    let shell_profile = default_shell_path(shell_target).ok();
+    let shell_hook_installed = shell_profile.as_deref().is_some_and(|path| {
+        read_existing_text(path)
+            .ok()
+            .flatten()
+            .is_some_and(|(text, _)| text.contains(START_MARKER) && text.contains(END_MARKER))
+    });
+    SetupState {
+        shell_target,
+        shell_profile,
+        shell_hook_installed,
+        schedule_installed: schedule_is_installed(),
+    }
+}
+
 pub(crate) fn detect_shell_target() -> &'static str {
     let shell_env = std::env::var("SHELL").ok();
     let nu_ver = std::env::var_os("NU_VERSION").is_some_and(|v| !v.is_empty());

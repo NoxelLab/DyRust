@@ -842,6 +842,30 @@ pub(crate) fn persist_noclobber_with_retry(
     }
 }
 
+pub(crate) fn replace_file_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..10u64 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 9
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 5));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
 #[cfg(windows)]
 fn clear_readonly_tree(root: &Path) {
     use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};

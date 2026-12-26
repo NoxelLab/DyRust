@@ -135,12 +135,16 @@ How optimization works:
 - **Auto-optimal compression**: `dyrust pack --apply` selects the fastest optimal strategy for the filesystem—transparent in-place compression (NTFS=LZX / APFS=HFS / Btrfs=zstd) including referenced `target/` directories while preserving hardlinks, or CAS zstd archiving on other filesystems (such as ext4).
 - **Explicit CAS archiving**: Pass `--archive` to force CAS archiving (single-pass SHA-256 + zstd level 1). `index.json` skips re-hashing and re-compressing via a fast header check when the cached CAS blob is still present (such as when shared across slots or the global pool).
 - **Profile partitioning & minimal restore**: Splits `<profile>@incremental` and `<profile>@debuginfo` buckets so restores unpack only the requested profile and automatically skip expired incremental caches, external debuginfo for `check` / `clippy` / `doc` / `lean`, and incremental caches when `CARGO_INCREMENTAL=0`.
-- **Shared crate pool & CoW seeding**: Harvests safe external crates (excluding workspace members and build-script crates) tagged by `rustc` / environment fingerprint into a bounded pool so unrelated projects and existing slots after `Cargo.lock` updates reuse matching artifacts (via zero-copy CoW reflinks on APFS / Btrfs / XFS).
+- **Shared crate pool, workspace seeding & live dedup**: Harvests safe external crates tagged by `rustc` / environment fingerprint into a bounded pool for reuse across projects and `Cargo.lock` updates (via zero-copy CoW reflinks on APFS / Btrfs / XFS), seeds unchanged workspace crates across sibling Git worktrees without cross-slot hardlinks, and deduplicates live immutable external artifacts across idle slots even on `ext4`.
+- **Non-destructive `CARGO_HOME` compression & full `on disk` visibility**: Default `pack --apply` also transparently compresses unpacked `CARGO_HOME` sources under non-blocking Cargo cache locks (skipping precompressed archives and `bin/`), while `status` reports logical vs. actual `on disk` usage across `target/`, `CARGO_HOME`, and `managed-v1`.
 - **Non-blocking & orphan eviction**: Packing runs outside the global storage lock so background compression never blocks other workspaces. Deleted workspaces are flagged as orphaned for immediate eviction on `prune`.
 
 Pack idle slots, enforce limits, clean `CARGO_HOME` caches, or view and change the policy:
 
 ```sh
+dyrust doctor
+dyrust doctor --apply
+
 dyrust pack --apply
 dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
@@ -211,7 +215,7 @@ cargo uninstall dyrust
 ## Documentation
 
 - [Storage guide](docs/storage.md) (modes, profiles, shared pool, background pack, scheduler, policies, OS transparent compression (NTFS / APFS / Btrfs))
-- [Roadmap](docs/roadmap.md) (`v0.4.0` plan: unchanged workspace crate seeding, `CARGO_HOME` transparent compression, `dyrust doctor` / future: remote CAS sync & bidirectional CI seeding)
+- [Roadmap](docs/roadmap.md) (`v0.4.0` implemented: unchanged workspace crate seeding, `CARGO_HOME` transparent compression, live cross-repo dedup, `dyrust doctor` / future: remote CAS sync & bidirectional CI seeding)
 - [Benchmarks](BENCHMARKS.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 

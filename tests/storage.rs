@@ -42,6 +42,7 @@ fn cmd(root: &Path) -> Command {
     c.current_dir(root)
         .env("DYRUST_STORAGE_DIR", root.join("store"))
         .env("DYRUST_STORAGE_MODE", "auto")
+        .env("CARGO_HOME", root.join("cargo-home"))
         .env_remove("DYRUST_STORAGE_SLOT")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_BUILD_DIR")
@@ -2712,4 +2713,834 @@ fn setup_omitted_target_auto_detects_shell() {
         .unwrap();
     assert!(detected_fish.status.success(), "{detected_fish:?}");
     assert_eq!(detected_fish.stdout, expected_fish);
+}
+
+#[test]
+fn status_reports_on_disk_bytes_for_target_and_cargo_home() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir_all(cargo_home.join("registry/src/idx")).unwrap();
+    fs::write(
+        cargo_home.join("registry/src/idx/lib.rs"),
+        vec![0x5Au8; 64 * 1024],
+    )
+    .unwrap();
+    ok(root, &["build", "--offline"]);
+    let packed = report(root, &["pack", "--apply", "--json"]);
+    assert_eq!(packed["applied"], true, "{packed}");
+
+    let status_val = report(root, &["status", "--json"]);
+    assert!(status_val["target"]["disk_bytes"].is_u64(), "{status_val}");
+    assert!(
+        status_val["target"]["unique_disk_bytes"].is_u64(),
+        "{status_val}"
+    );
+    assert!(
+        status_val["cargo_home"]["total_disk_bytes"].is_u64(),
+        "{status_val}"
+    );
+    assert!(
+        status_val["cargo_home"]["disk_saved_bytes"].is_u64(),
+        "{status_val}"
+    );
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
+        assert!(text.contains("on disk"), "{text}");
+    }
+}
+
+#[test]
+fn pack_compresses_cargo_home_non_destructively_and_skips_when_locked() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir_all(cargo_home.join("registry/src/idx")).unwrap();
+    fs::create_dir_all(cargo_home.join("registry/cache/idx")).unwrap();
+    fs::create_dir_all(cargo_home.join("git/checkouts/repo")).unwrap();
+    fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    let payload = vec![0x5Au8; 64 * 1024];
+    fs::write(cargo_home.join("registry/src/idx/lib.rs"), &payload).unwrap();
+    fs::write(cargo_home.join("registry/cache/idx/pkg.crate"), &payload).unwrap();
+    fs::write(cargo_home.join("git/checkouts/repo/main.rs"), &payload).unwrap();
+    fs::write(cargo_home.join("bin/tool"), &payload).unwrap();
+
+    ok(root, &["build", "--offline"]);
+    let status_val = report(root, &["status", "--json"]);
+    if status_val["managed"]["in_place_supported"] != true {
+        return;
+    }
+
+    let pc_existed_before = cargo_home.join(".package-cache").exists();
+    let pcm_existed_before = cargo_home.join(".package-cache-mutate").exists();
+    let preview = report(root, &["pack", "--json"]);
+    assert!(
+        preview["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "compress_in_place" && a["scope"] == "cargo_home"),
+        "{preview}"
+    );
+    assert_eq!(
+        cargo_home.join(".package-cache").exists(),
+        pc_existed_before
+    );
+    assert_eq!(
+        cargo_home.join(".package-cache-mutate").exists(),
+        pcm_existed_before
+    );
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cargo_home.join(".package-cache"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+    let locked_pack = report(root, &["pack", "--apply", "--json"]);
+    assert!(
+        locked_pack["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "skip_busy_cargo_home"),
+        "{locked_pack}"
+    );
+    drop(lock_file);
+
+    let applied = report(root, &["pack", "--apply", "--json"]);
+    assert!(
+        applied["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "compress_in_place" && a["scope"] == "cargo_home"),
+        "{applied}"
+    );
+    assert_eq!(
+        fs::read(cargo_home.join("registry/src/idx/lib.rs")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read(cargo_home.join("git/checkouts/repo/main.rs")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read(cargo_home.join("registry/cache/idx/pkg.crate")).unwrap(),
+        payload
+    );
+    assert_eq!(fs::read(cargo_home.join("bin/tool")).unwrap(), payload);
+}
+
+#[test]
+fn live_cross_repo_dedup_deduplicates_external_rlibs_and_keeps_builds_fresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let store = base.join("store");
+    let cargo_home = base.join("cargo-home");
+    let shared_dep = base.join("shared_dep");
+    fs::create_dir_all(shared_dep.join("src")).unwrap();
+    fs::write(
+        shared_dep.join("Cargo.toml"),
+        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    let big_src = "pub static DATA: [u8; 128 * 1024] = [0x5Au8; 128 * 1024];\npub fn val() -> usize { DATA[0] as usize + 3909 }\n";
+    fs::write(shared_dep.join("src/lib.rs"), big_src).unwrap();
+
+    let dep_path = shared_dep.to_string_lossy().replace('\\', "/");
+    let mut repos = Vec::new();
+    for name in ["repo_one", "repo_two"] {
+        let repo = base.join(name);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{dep_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/main.rs"),
+            "fn main() { assert_eq!(shared_dep::val(), 3999); }\n",
+        )
+        .unwrap();
+        repos.push(repo);
+    }
+    if !cargo_supports_build_dir(&repos[0]) {
+        return;
+    }
+
+    let run_in = |cwd: &Path, args: &[&str]| -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    for repo in &repos {
+        run_in(repo, &["build", "--offline"]);
+    }
+    // Break any link created during seeding so live cross-repo dedup handles distinct inodes.
+    let mut rlib_paths = Vec::new();
+    fn find_shared_rlibs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    find_shared_rlibs(&p, out);
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libshared_dep-") && n.ends_with(".rlib"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    find_shared_rlibs(&store, &mut rlib_paths);
+    rlib_paths.sort();
+    assert_eq!(rlib_paths.len(), 2, "{rlib_paths:?}");
+    let bytes = fs::read(&rlib_paths[0]).unwrap();
+    fs::remove_file(&rlib_paths[1]).unwrap();
+    fs::write(&rlib_paths[1], &bytes).unwrap();
+    let newer = std::time::SystemTime::now();
+    fs::File::options()
+        .write(true)
+        .open(&rlib_paths[1])
+        .unwrap()
+        .set_modified(newer)
+        .unwrap();
+
+    let packed_out = run_in(
+        &repos[0],
+        &["pack", "--min-age-days", "7", "--apply", "--json"],
+    );
+    let packed: Value = serde_json::from_slice(&packed_out.stdout).unwrap();
+    assert_eq!(packed["applied"], true, "{packed}");
+    let dedup = packed["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["action"] == "dedup_live")
+        .unwrap_or_else(|| panic!("missing dedup_live action: {packed}"));
+    assert!(
+        dedup["files_deduplicated"].as_u64().unwrap() >= 1,
+        "{dedup}"
+    );
+
+    let status_out = run_in(&repos[0], &["status", "--json"]);
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let slots = status_val["managed"]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{status_val}");
+
+    for repo in &repos {
+        let build = run_in(repo, &["build", "--offline", "-v"]);
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(stderr.contains("Fresh shared_dep"), "{stderr}");
+        run_in(repo, &["run", "--offline"]);
+    }
+}
+
+#[cfg(unix)]
+fn file_inode_id(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path).unwrap();
+    (m.dev(), m.ino())
+}
+
+#[cfg(windows)]
+fn file_inode_id(path: &Path) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = fs::File::open(path).unwrap();
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file owns a live handle and info is writable for the call.
+    assert_ne!(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: call succeeded and initialized info.
+    let info = unsafe { info.assume_init() };
+    (
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    )
+}
+
+fn collect_crate_artifacts(dir: &Path, prefix: &str, out: &mut Vec<std::path::PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_crate_artifacts(&p, prefix, out);
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(prefix) && (n.ends_with(".rlib") || n.ends_with(".rmeta"))
+            }) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn json_msg_fresh(stdout: &[u8], pkg_name: &str) -> Option<bool> {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val["reason"] == "compiler-artifact" && val["target"]["name"] == pkg_name {
+            return val["fresh"].as_bool();
+        }
+    }
+    None
+}
+
+fn create_workspace_fixture(root: &Path) {
+    fs::create_dir_all(root.join("crates/core_lib/src")).unwrap();
+    fs::create_dir_all(root.join("crates/mid_lib/src")).unwrap();
+    fs::create_dir_all(root.join("crates/leaf_lib/src")).unwrap();
+    fs::create_dir_all(root.join("crates/app_bin/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/mid_lib\", \"crates/leaf_lib\", \"crates/app_bin\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/core_lib/src/lib.rs"),
+        "pub fn val() -> u32 { if cfg!(feature = \"extra\") || cfg!(dyrust_seed_flag) { 99 } else { 42 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/mid_lib/src/lib.rs"),
+        "pub fn doubled() -> u32 { core_lib::val() * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/leaf_lib/Cargo.toml"),
+        "[package]\nname = \"leaf_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("crates/leaf_lib/src/data.txt"), "leaf-v1").unwrap();
+    fs::write(
+        root.join("crates/leaf_lib/src/lib.rs"),
+        "pub fn tag() -> &'static str { include_str!(\"data.txt\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid_lib = { path = \"../mid_lib\" }\nleaf_lib = { path = \"../leaf_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app_bin/src/main.rs"),
+        "fn main() { println!(\"{}|{}\", mid_lib::doubled(), leaf_lib::tag()); }\n#[test] fn ok() { assert_eq!(mid_lib::doubled(), 84); }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn workspace_seeding_reuses_unchanged_crates_without_hardlinks() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let cargo_home = holder.path().join("cargo-home");
+    let wt1 = holder.path().join("wt1");
+    create_workspace_fixture(&wt1);
+    if !cargo_supports_build_dir(&wt1) {
+        return;
+    }
+
+    let has_git = Command::new("git")
+        .args(["--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let wt2 = holder.path().join("wt2");
+    if has_git {
+        let init = Command::new("git")
+            .args(["init"])
+            .current_dir(&wt1)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        let cfg = Command::new("git")
+            .args(["config", "core.autocrlf", "false"])
+            .current_dir(&wt1)
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "{cfg:?}");
+        let add = Command::new("git")
+            .args(["add", "."])
+            .current_dir(&wt1)
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{add:?}");
+        let commit = Command::new("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "base",
+            ])
+            .current_dir(&wt1)
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "{commit:?}");
+        let wt_add = Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt2)
+            .current_dir(&wt1)
+            .output()
+            .unwrap();
+        assert!(wt_add.status.success(), "{wt_add:?}");
+    } else {
+        fn copy_dir(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for e in fs::read_dir(src).unwrap().flatten() {
+                let sp = e.path();
+                let dp = dst.join(e.file_name());
+                if sp.is_dir() {
+                    copy_dir(&sp, &dp);
+                } else {
+                    fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+        copy_dir(&wt1, &wt2);
+    }
+
+    let run_dy = |cwd: &Path, args: &[&str]| -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("RUSTFLAGS")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_dy(&wt1, &["check", "--offline"]);
+    run_dy(&wt1, &["test", "--offline"]);
+    let lock = fs::read(wt1.join("Cargo.lock")).unwrap();
+    fs::write(wt2.join("Cargo.lock"), &lock).unwrap();
+    fs::write(
+        wt2.join("crates/app_bin/src/main.rs"),
+        "fn main() { println!(\"wt2|{}|{}\", mid_lib::doubled(), leaf_lib::tag()); }\n#[test] fn ok() { assert_eq!(mid_lib::doubled(), 84); }\n",
+    )
+    .unwrap();
+
+    let check2 = run_dy(&wt2, &["check", "--offline", "--message-format=json"]);
+    assert_eq!(json_msg_fresh(&check2.stdout, "core_lib"), Some(true));
+    assert_eq!(json_msg_fresh(&check2.stdout, "mid_lib"), Some(true));
+    assert_eq!(json_msg_fresh(&check2.stdout, "leaf_lib"), Some(true));
+    assert_eq!(json_msg_fresh(&check2.stdout, "app_bin"), Some(false));
+    run_dy(&wt2, &["test", "--offline"]);
+
+    let status_out = run_dy(&wt2, &["status", "--json"]);
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let slots = status_val["managed"]["slots"].as_array().unwrap();
+    let wt2_slot = slots
+        .iter()
+        .find(|s| s["project"].as_str().unwrap().ends_with("wt2"))
+        .unwrap();
+    assert!(wt2_slot["seeded_bytes"].as_u64().unwrap() > 0, "{wt2_slot}");
+
+    let mut core_arts = Vec::new();
+    collect_crate_artifacts(
+        &store.join("managed-v1/slots"),
+        "libcore_lib-",
+        &mut core_arts,
+    );
+    let mut ids = std::collections::HashSet::new();
+    let mut by_name: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+        std::collections::HashMap::new();
+    for p in core_arts {
+        by_name
+            .entry(p.file_name().unwrap().to_string_lossy().into_owned())
+            .or_default()
+            .push(p);
+    }
+    assert!(!by_name.is_empty());
+    for (name, paths) in by_name {
+        if paths.len() == 2 {
+            let a = file_inode_id(&paths[0]);
+            let b = file_inode_id(&paths[1]);
+            assert_ne!(a, b, "workspace artifact {name} must not be hardlinked");
+            ids.insert(a);
+            ids.insert(b);
+        }
+    }
+    assert!(ids.len() >= 2, "expected independent copies for core_lib");
+}
+
+#[test]
+fn workspace_seeding_zero_false_hits_gauntlet() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let cargo_home = holder.path().join("cargo-home");
+    let base_wt = holder.path().join("wt_base");
+    create_workspace_fixture(&base_wt);
+    if !cargo_supports_build_dir(&base_wt) {
+        return;
+    }
+
+    let run_dy = |cwd: &Path, extra_env: &[(&str, &str)], args: &[&str]| -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dyrust"));
+        c.current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("RUSTFLAGS")
+            .args(args);
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    fn clone_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for e in fs::read_dir(src).unwrap().flatten() {
+            let sp = e.path();
+            let dp = dst.join(e.file_name());
+            if sp.is_dir() {
+                clone_tree(&sp, &dp);
+            } else {
+                fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+
+    // Add outside include, manifest dir, build.rs, and proc-macro crates to base fixture.
+    fs::write(holder.path().join("outside.txt"), "base-outside").unwrap();
+    fs::create_dir_all(base_wt.join("crates/ext_inc/src")).unwrap();
+    fs::write(
+        base_wt.join("crates/ext_inc/Cargo.toml"),
+        "[package]\nname = \"ext_inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/ext_inc/src/lib.rs"),
+        "pub fn outside() -> &'static str { include_str!(\"../../../../outside.txt\") }\npub fn manifest() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(base_wt.join("crates/bs_crate/src")).unwrap();
+    fs::write(
+        base_wt.join("crates/bs_crate/Cargo.toml"),
+        "[package]\nname = \"bs_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/bs_crate/build.rs"),
+        "fn main() { println!(\"cargo:rustc-env=BS_VAL={}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()); }\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/bs_crate/src/lib.rs"),
+        "pub fn bs_dir() -> &'static str { env!(\"BS_VAL\") }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(base_wt.join("crates/pm_crate/src")).unwrap();
+    fs::write(
+        base_wt.join("crates/pm_crate/Cargo.toml"),
+        "[package]\nname = \"pm_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/pm_crate/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn pm_tag(_: TokenStream) -> TokenStream { \"\\\"base-pm\\\"\".parse().unwrap() }\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/mid_lib\", \"crates/leaf_lib\", \"crates/ext_inc\", \"crates/bs_crate\", \"crates/pm_crate\", \"crates/app_bin\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid_lib = { path = \"../mid_lib\" }\nleaf_lib = { path = \"../leaf_lib\" }\next_inc = { path = \"../ext_inc\" }\nbs_crate = { path = \"../bs_crate\" }\npm_crate = { path = \"../pm_crate\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        base_wt.join("crates/app_bin/src/main.rs"),
+        "fn main() { println!(\"{}|{}|{}|{}|{}|{}\", mid_lib::doubled(), leaf_lib::tag(), ext_inc::outside(), ext_inc::manifest(), bs_crate::bs_dir(), pm_crate::pm_tag!()); }\n",
+    )
+    .unwrap();
+
+    run_dy(&base_wt, &[], &["check", "--offline"]);
+    run_dy(&base_wt, &[], &["run", "--offline"]);
+
+    // 1. 1-byte edit in core_lib invalidates core_lib and transitive dependent mid_lib.
+    let wt_edit = holder.path().join("wt_edit");
+    clone_tree(&base_wt, &wt_edit);
+    fs::write(
+        wt_edit.join("crates/core_lib/src/lib.rs"),
+        "pub fn val() -> u32 { if cfg!(feature = \"extra\") || cfg!(dyrust_seed_flag) { 99 } else { 43 } }\n",
+    )
+    .unwrap();
+    let out_edit = run_dy(
+        &wt_edit,
+        &[],
+        &["check", "--offline", "--message-format=json"],
+    );
+    assert_eq!(json_msg_fresh(&out_edit.stdout, "core_lib"), Some(false));
+    assert_eq!(json_msg_fresh(&out_edit.stdout, "mid_lib"), Some(false));
+    assert_eq!(json_msg_fresh(&out_edit.stdout, "leaf_lib"), Some(true));
+    let run_edit = run_dy(&wt_edit, &[], &["run", "--offline"]);
+    let edit_stdout = String::from_utf8_lossy(&run_edit.stdout);
+    assert!(edit_stdout.starts_with("86|leaf-v1|"), "{edit_stdout}");
+
+    // 2. Feature toggle rebuilds core_lib and mid_lib.
+    let wt_feat = holder.path().join("wt_feat");
+    clone_tree(&base_wt, &wt_feat);
+    let out_feat = run_dy(
+        &wt_feat,
+        &[],
+        &[
+            "check",
+            "--offline",
+            "--features",
+            "core_lib/extra",
+            "--message-format=json",
+        ],
+    );
+    assert_eq!(json_msg_fresh(&out_feat.stdout, "core_lib"), Some(false));
+    assert_eq!(json_msg_fresh(&out_feat.stdout, "mid_lib"), Some(false));
+
+    // 3. RUSTFLAGS change rebuilds core_lib and mid_lib.
+    let wt_flags = holder.path().join("wt_flags");
+    clone_tree(&base_wt, &wt_flags);
+    let out_flags = run_dy(
+        &wt_flags,
+        &[("RUSTFLAGS", "--cfg dyrust_seed_flag")],
+        &["check", "--offline", "--message-format=json"],
+    );
+    assert_eq!(json_msg_fresh(&out_flags.stdout, "core_lib"), Some(false));
+    assert_eq!(json_msg_fresh(&out_flags.stdout, "mid_lib"), Some(false));
+
+    // 4. In-package include_str! edit invalidates leaf_lib.
+    let wt_inc = holder.path().join("wt_inc");
+    clone_tree(&base_wt, &wt_inc);
+    fs::write(wt_inc.join("crates/leaf_lib/src/data.txt"), "leaf-v2").unwrap();
+    let out_inc = run_dy(
+        &wt_inc,
+        &[],
+        &["check", "--offline", "--message-format=json"],
+    );
+    assert_eq!(json_msg_fresh(&out_inc.stdout, "leaf_lib"), Some(false));
+    let run_inc = run_dy(&wt_inc, &[], &["run", "--offline"]);
+    assert!(
+        String::from_utf8_lossy(&run_inc.stdout).contains("|leaf-v2|"),
+        "{}",
+        String::from_utf8_lossy(&run_inc.stdout)
+    );
+
+    // 5-8. Sibling checkout verifies outside include_str!, CARGO_MANIFEST_DIR, build.rs, proc-macro are never cross-seeded.
+    let wt_iso = holder.path().join("wt_iso");
+    clone_tree(&base_wt, &wt_iso);
+    fs::write(holder.path().join("outside.txt"), "changed-outside").unwrap();
+    fs::write(
+        wt_iso.join("crates/pm_crate/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn pm_tag(_: TokenStream) -> TokenStream { \"\\\"iso-pm\\\"\".parse().unwrap() }\n",
+    )
+    .unwrap();
+    let out_iso = run_dy(
+        &wt_iso,
+        &[],
+        &["check", "--offline", "--message-format=json"],
+    );
+    assert_eq!(json_msg_fresh(&out_iso.stdout, "ext_inc"), Some(false));
+    assert_eq!(json_msg_fresh(&out_iso.stdout, "bs_crate"), Some(false));
+    assert_eq!(json_msg_fresh(&out_iso.stdout, "pm_crate"), Some(false));
+    let run_iso = run_dy(&wt_iso, &[], &["run", "--offline"]);
+    let iso_stdout = String::from_utf8_lossy(&run_iso.stdout);
+    assert!(iso_stdout.contains("|changed-outside|"), "{iso_stdout}");
+    assert!(iso_stdout.contains("wt_iso"), "{iso_stdout}");
+    assert!(iso_stdout.contains("|iso-pm"), "{iso_stdout}");
+    assert!(!iso_stdout.contains("wt_base"), "{iso_stdout}");
+}
+
+#[test]
+fn doctor_readonly_does_not_initialize_store_and_reports_findings_fast() {
+    let project = project();
+    let root = project.path();
+    let store_dir = root.join("store");
+    let out = cmd(root)
+        .env("CARGO_BUILD_BUILD_DIR", root.join("custom-bd"))
+        .env("DYRUST_STORAGE_MODE", "off")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!store_dir.exists(), "readonly doctor must not create store");
+
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["applied"], false, "{val}");
+    assert!(val["findings"].is_array(), "{val}");
+    assert!(val["summary"].is_object(), "{val}");
+    assert!(val["cargo_version"].is_string(), "{val}");
+    assert!(val["in_place_backend"].is_string(), "{val}");
+    assert!(val["elapsed_ms"].as_u64().unwrap() < 5000, "{val}");
+
+    let ids: Vec<&str> = val["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"build_dir_override"), "{ids:?}");
+    assert!(ids.contains(&"mode_off"), "{ids:?}");
+}
+
+#[test]
+fn doctor_apply_reclaims_orphans_enables_background_and_preserves_healthy_slots() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let cargo_home = holder.path().join("cargo-home");
+    let healthy = holder.path().join("healthy");
+    let doomed = holder.path().join("doomed");
+    for proj in [&healthy, &doomed] {
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"doc_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("src/lib.rs"),
+            "#[test] fn works() { assert_eq!(2 + 2, 4); }\n",
+        )
+        .unwrap();
+    }
+    if !cargo_supports_build_dir(&healthy) {
+        return;
+    }
+
+    fs::create_dir_all(cargo_home.join("registry/src/idx")).unwrap();
+    fs::write(
+        cargo_home.join("registry/src/idx/lib.rs"),
+        vec![0x5Au8; 64 * 1024],
+    )
+    .unwrap();
+
+    let run_in = |cwd: &Path, args: &[&str]| -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    let healthy_toml = fs::read_to_string(healthy.join("Cargo.toml")).unwrap();
+    let healthy_lib = fs::read_to_string(healthy.join("src/lib.rs")).unwrap();
+    run_in(&healthy, &["build", "--offline"]);
+    run_in(&doomed, &["build", "--offline"]);
+    fs::remove_dir_all(&doomed).unwrap();
+
+    let applied_out = run_in(&healthy, &["doctor", "--apply", "--json"]);
+    let applied: Value = serde_json::from_slice(&applied_out.stdout).unwrap();
+    assert_eq!(applied["applied"], true, "{applied}");
+    let actions = applied["actions"].as_array().unwrap();
+    assert!(
+        actions.iter().any(|a| a["action"] == "evict_orphan"),
+        "{applied}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["action"] == "enable_background_policy"),
+        "{applied}"
+    );
+
+    let status_out = run_in(&healthy, &["status", "--json"]);
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let slots = status_val["managed"]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 1, "{status_val}");
+    assert!(slots[0]["project"].as_str().unwrap().ends_with("healthy"));
+    assert_eq!(
+        status_val["managed"]["policy"]["background_pack_in_place"],
+        true
+    );
+    assert_eq!(
+        fs::read_to_string(healthy.join("Cargo.toml")).unwrap(),
+        healthy_toml
+    );
+    assert_eq!(
+        fs::read_to_string(healthy.join("src/lib.rs")).unwrap(),
+        healthy_lib
+    );
+    run_in(&healthy, &["test", "--offline"]);
 }

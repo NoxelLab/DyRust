@@ -135,12 +135,16 @@ dyrust nextest run --profile ci
 - **自动最优压缩**：`dyrust pack --apply` 会根据文件系统自动选择最快最优策略（NTFS=LZX / APFS=HFS / Btrfs=zstd 原地透明压缩，并在保持硬链接的前提下压缩被引用的 `target/`；ext4 等自动回退为 CAS zstd 归档）。
 - **显式 CAS 归档**：传入 `--archive` 可强制使用 CAS 归档（单遍 SHA-256 + zstd level 1）。当缓存 CAS blob 仍存在时（例如跨槽位或全局共享池引用），`index.json` 会通过快速头部校验跳过重哈希与重压缩。
 - **profile 拆分与按需恢复**：分离 `<profile>@incremental` 与 `<profile>@debuginfo`，恢复时仅解压所需 profile，并自动跳过过期增量缓存、`check` / `clippy` / `doc` / `lean` 时的外部调试信息，以及 `CARGO_INCREMENTAL=0` 时的增量缓存。
-- **共享 crate 池与 CoW 预热**：将安全的外部依赖（排除工作区成员与含构建脚本的 crate）附带 `rustc` / 环境指纹收入带容量上限的全局共享池，供其他项目及 `Cargo.lock` 更新后的现有槽位复用（APFS / Btrfs / XFS 上优先使用零拷贝 CoW Reflink）。
+- **共享 crate 池、工作区预热与在线去重**：将安全的外部依赖附带 `rustc` / 环境指纹收入带容量上限的全局共享池，供其他项目及 `Cargo.lock` 更新后的现有槽位复用（APFS / Btrfs / XFS 上优先使用零拷贝 CoW Reflink）；在同源 Git worktree 间安全预热未修改的工作区 crate（不使用跨槽位硬链接），并在包括 `ext4` 在内的文件系统上对休眠槽位间不可变的外部产物进行在线去重。
+- **无损 `CARGO_HOME` 透明压缩与完整 `on disk` 统计**：默认 `pack --apply` 会在非阻塞 Cargo 缓存锁保护下透明压缩未解压的 `CARGO_HOME` 源码（跳过已压缩归档和 `bin/`），`status` 则同时展示 `target/`、`CARGO_HOME` 与 `managed-v1` 的逻辑大小和实际 `on disk` 占用。
 - **非阻塞与孤立回收**：压缩阶段在全局锁外执行，不会阻塞其他工作区。已删除的工作区会被标记为孤立槽位，在 `prune` 时优先回收。
 
 压缩闲置槽位、设置容量上限、清理 `CARGO_HOME` 缓存，或查看与修改策略：
 
 ```sh
+dyrust doctor
+dyrust doctor --apply
+
 dyrust pack --apply
 dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
@@ -211,7 +215,7 @@ cargo uninstall dyrust
 ## 文档
 
 - [存储管理指南](docs/storage.md)（模式、profile 拆分、共享池、后台压缩、定时任务、策略、OS 透明压缩（NTFS / APFS / Btrfs））
-- [路线图](docs/roadmap.md)（`v0.4.0` 计划：未修改工作区 crate 预热、`CARGO_HOME` 透明压缩、`dyrust doctor` / 未来规划：远程 CAS 同步与 CI 双向预热）
+- [路线图](docs/roadmap.md)（`v0.4.0` 已实现：未修改工作区 crate 预热、`CARGO_HOME` 透明压缩、在线跨仓库去重、`dyrust doctor` / 未来规划：远程 CAS 同步与 CI 双向预热）
 - [基准测试](BENCHMARKS.md)
 - [参与贡献](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [更新日志](CHANGELOG.md)
 

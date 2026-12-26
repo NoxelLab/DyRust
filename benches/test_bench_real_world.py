@@ -88,7 +88,11 @@ class RealWorldBenchTests(unittest.TestCase):
 
         def fake_run(cmd, cwd, env, expect_tests=False, expected_inv=None):
             if cmd[1] == "pack":
+                if "--min-age-days" in cmd:
+                    return 5.0, json.dumps({"actions": [{"action": "dedup_live", "files_deduplicated": 2, "bytes": 2048}]}), None
                 return 12.5, json.dumps({"in_place_supported": True, "in_place_backend": "windows-wof-lzx"}), None
+            if cmd[1] == "doctor":
+                return 4.0, json.dumps({"elapsed_ms": 42}), None
             if cmd[1] == "prune":
                 return 9.0, json.dumps({"applied": True}), None
             return 10.0, TEST_OUTPUT, ([("tests::smoke", "ok")] if expect_tests else None)
@@ -116,6 +120,38 @@ class RealWorldBenchTests(unittest.TestCase):
         self.assertTrue(res["dyrust_auto"]["debuginfo_skipped_on_check"])
         self.assertIn("packed_7d_bytes", res["dyrust_auto"])
         self.assertIn("packed_7d_bytes", res["dyrust_lean"])
+        self.assertEqual(res["dyrust_auto"]["doctor_ms"], 42)
+
+    def test_workspace_worktrees_scenario_schema_with_mocks(self):
+        def fake_init_pair(root, lib_count=16):
+            wt0 = root / "wt-0"
+            wt1 = root / "wt-1"
+            wt0.mkdir(parents=True, exist_ok=True)
+            wt1.mkdir(parents=True, exist_ok=True)
+            return wt0, wt1
+
+        def fake_run(cmd, cwd, env, expect_tests=False, expected_inv=None):
+            if cmd[1] == "doctor":
+                return 3.0, json.dumps({"elapsed_ms": 37}), None
+            if cmd[0] == "cargo":
+                return 100.0, "", None
+            return 25.0, "", None
+
+        fake_status = {"slots": [{"seeded_bytes": 4096}]}
+        with patch.object(rw, "init_workspace_git_pair", fake_init_pair), \
+             patch.object(rw, "run_cmd", fake_run), \
+             patch.object(rw, "read_status", return_value=fake_status):
+            res = rw.run_scenario("workspace_worktrees", "dyrust", self.base, {}, offline_only=True)
+
+        self.assertEqual(res["scenario"], "workspace_worktrees")
+        self.assertEqual(res["workspaces"], 2)
+        self.assertEqual(res["crates"], 17)
+        ws = res["workspace_worktrees"]
+        self.assertEqual(ws["seeded_bytes"], 4096)
+        self.assertEqual(ws["check_seeded_bytes"], 4096)
+        self.assertEqual(ws["check_speedup_pct"], 75.0)
+        self.assertEqual(ws["test_speedup_pct"], 75.0)
+        self.assertEqual(ws["doctor_ms"], 37)
 
     def test_report_real_world_chart_renders_valid_svg_and_in_place_bar(self):
         def fake_scenario(name, cargo_b, auto_p, in_place_d, lean_7d, supported):

@@ -273,6 +273,26 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                         );
                     }
                 }
+                let dedup_actions: Vec<&Value> = actions
+                    .iter()
+                    .filter(|a| a["action"] == "dedup_live")
+                    .collect();
+                let dedup_files: u64 = dedup_actions
+                    .iter()
+                    .map(|a| a["files_deduplicated"].as_u64().unwrap_or(0))
+                    .sum();
+                if dedup_files > 0 {
+                    let dedup_bytes: u64 = dedup_actions
+                        .iter()
+                        .map(|a| a["bytes"].as_u64().unwrap_or(0))
+                        .sum();
+                    let _ = writeln!(
+                        out,
+                        "Live deduplicated: {} saved ({} file(s))",
+                        format_bytes(dedup_bytes),
+                        dedup_files
+                    );
+                }
             }
             ReportKind::Prune => {
                 let verb = if applied {
@@ -299,26 +319,50 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
     out
 }
 
+fn format_pair(logical: u64, disk: u64) -> String {
+    if disk > 0 && disk < logical {
+        format!("{} ({} on disk)", format_bytes(logical), format_bytes(disk))
+    } else {
+        format_bytes(logical)
+    }
+}
+
 pub(crate) fn render_cargo_home(info: &Value) -> String {
     let mut out = String::new();
+    let total = info["total_bytes"].as_u64().unwrap_or(0);
+    let total_disk = info["total_disk_bytes"].as_u64().unwrap_or(0);
+    let total_desc = if total_disk > 0 && total_disk < total {
+        format!(
+            "{} logical, {} on disk",
+            format_bytes(total),
+            format_bytes(total_disk)
+        )
+    } else {
+        format_bytes(total)
+    };
     let _ = writeln!(
         out,
-        "Cargo home: {} ({}, reclaimable: {})",
+        "Cargo home: {} ({total_desc}, reclaimable: {})",
         info["path"].as_str().unwrap_or_default(),
-        format_bytes(info["total_bytes"].as_u64().unwrap_or(0)),
         format_bytes(info["reclaimable_bytes"].as_u64().unwrap_or(0)),
     );
     let _ = writeln!(
         out,
         "  registry cache: {}, src: {}, index: {}",
         format_bytes(info["registry_cache_bytes"].as_u64().unwrap_or(0)),
-        format_bytes(info["registry_src_bytes"].as_u64().unwrap_or(0)),
+        format_pair(
+            info["registry_src_bytes"].as_u64().unwrap_or(0),
+            info["registry_src_disk_bytes"].as_u64().unwrap_or(0),
+        ),
         format_bytes(info["registry_index_bytes"].as_u64().unwrap_or(0)),
     );
     let _ = writeln!(
         out,
         "  git checkouts: {}, db: {}, bin: {}",
-        format_bytes(info["git_checkouts_bytes"].as_u64().unwrap_or(0)),
+        format_pair(
+            info["git_checkouts_bytes"].as_u64().unwrap_or(0),
+            info["git_checkouts_disk_bytes"].as_u64().unwrap_or(0),
+        ),
         format_bytes(info["git_db_bytes"].as_u64().unwrap_or(0)),
         format_bytes(info["bin_bytes"].as_u64().unwrap_or(0)),
     );
@@ -432,7 +476,7 @@ pub(crate) fn render_scan(report: &Value) -> String {
     out
 }
 
-fn windows_drive_letter(path: &Path) -> Option<char> {
+pub(crate) fn windows_drive_letter(path: &Path) -> Option<char> {
     let text = path.to_string_lossy();
     let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
     let mut chars = trimmed.chars();
@@ -493,6 +537,71 @@ pub(crate) fn storage_hints(
         ));
     }
     hints
+}
+
+pub(crate) fn render_doctor(report: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "DyRust Doctor ({} ms) — Cargo {}, backend {}",
+        report["elapsed_ms"].as_u64().unwrap_or(0),
+        report["cargo_version"].as_str().unwrap_or("unknown"),
+        report["in_place_backend"].as_str().unwrap_or("none"),
+    );
+    if report["applied"] == true {
+        let actions = report["actions"].as_array().cloned().unwrap_or_default();
+        let _ = writeln!(out, "Applied {} optimization action(s):", actions.len());
+        for action in &actions {
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                action["action"].as_str().unwrap_or_default(),
+                action["path"].as_str().unwrap_or_default(),
+            );
+        }
+    }
+    let findings = report["findings"].as_array().cloned().unwrap_or_default();
+    if findings.is_empty() {
+        let _ = writeln!(out, "All checks passed — no issues found.");
+        return out;
+    }
+    for f in &findings {
+        let sev = match f["severity"].as_str().unwrap_or("info") {
+            "warn" => "WARN",
+            "error" => "ERROR",
+            _ => "INFO",
+        };
+        let cat = f["category"].as_str().unwrap_or_default();
+        let msg = f["message"].as_str().unwrap_or_default();
+        let mut suffix = String::new();
+        if let Some(bytes) = f["estimated_reclaim_bytes"].as_u64().filter(|&b| b > 0) {
+            let _ = write!(suffix, " (est. reclaim: {})", format_bytes(bytes));
+        }
+        if f["auto_fixable"] == true {
+            suffix.push_str(" [auto-fixable]");
+        }
+        let _ = writeln!(out, "  [{sev}] {cat}: {msg}{suffix}");
+        if let Some(cmd) = f["suggested_command"].as_str().filter(|s| !s.is_empty()) {
+            let _ = writeln!(out, "         -> {cmd}");
+        }
+    }
+    let summary = &report["summary"];
+    let auto_fixable = summary["auto_fixable"].as_u64().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "Summary: {} warning(s), {} info(s), {} auto-fixable, est. reclaimable: {}",
+        summary["warnings"].as_u64().unwrap_or(0),
+        summary["infos"].as_u64().unwrap_or(0),
+        auto_fixable,
+        format_bytes(summary["estimated_reclaim_bytes"].as_u64().unwrap_or(0)),
+    );
+    if report["applied"] != true && auto_fixable > 0 {
+        let _ = writeln!(
+            out,
+            "Hint: run `dyrust doctor --apply` to apply safe, reversible optimizations."
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -753,5 +862,117 @@ mod tests {
         let text = format_policy(&policy);
         assert!(text.contains("hot 64.00 MiB"), "{text}");
         assert!(text.contains("background (in-place)"), "{text}");
+    }
+
+    #[test]
+    fn render_cargo_home_and_pack_dedup_live_display_on_disk_savings() {
+        let info = json!({
+            "path": "/cargo",
+            "total_bytes": 10 * 1024,
+            "total_disk_bytes": 4 * 1024,
+            "reclaimable_bytes": 8 * 1024,
+            "registry_cache_bytes": 2 * 1024,
+            "registry_src_bytes": 4 * 1024,
+            "registry_src_disk_bytes": 1024,
+            "registry_index_bytes": 1024,
+            "git_checkouts_bytes": 2 * 1024,
+            "git_checkouts_disk_bytes": 512,
+            "git_db_bytes": 512,
+            "bin_bytes": 512
+        });
+        let home_text = render_cargo_home(&info);
+        assert!(
+            home_text.contains("Cargo home: /cargo (10.00 KiB logical, 4.00 KiB on disk"),
+            "{home_text}"
+        );
+        assert!(
+            home_text.contains("src: 4.00 KiB (1.00 KiB on disk)"),
+            "{home_text}"
+        );
+        assert!(
+            home_text.contains("git checkouts: 2.00 KiB (512 B on disk)"),
+            "{home_text}"
+        );
+
+        let pack_report = json!({
+            "policy": { "enabled": true },
+            "slots": [],
+            "before_bytes": 4096,
+            "objects_bytes": 0,
+            "free_before_bytes": 1048576,
+            "active_excluded": 0,
+            "applied": true,
+            "actions": [{
+                "action": "dedup_live",
+                "path": "/store/slots",
+                "files_deduplicated": 3,
+                "reflinked": 1,
+                "hardlinked": 2,
+                "bytes": 2048
+            }]
+        });
+        let pack_text = render(ReportKind::Pack, Path::new("/store"), &pack_report);
+        assert!(
+            pack_text.contains("Live deduplicated: 2.00 KiB saved (3 file(s))"),
+            "{pack_text}"
+        );
+    }
+
+    #[test]
+    fn render_doctor_handles_empty_findings_and_applied_actions() {
+        let clean = json!({
+            "elapsed_ms": 120,
+            "cargo_version": "1.93.0",
+            "in_place_backend": "windows-wof-lzx",
+            "applied": false,
+            "actions": [],
+            "findings": [],
+            "summary": { "findings": 0, "warnings": 0, "infos": 0, "auto_fixable": 0, "estimated_reclaim_bytes": 0 }
+        });
+        let clean_text = render_doctor(&clean);
+        assert!(clean_text.contains("All checks passed"), "{clean_text}");
+
+        let populated = json!({
+            "elapsed_ms": 250,
+            "cargo_version": "1.93.0",
+            "in_place_backend": "windows-wof-lzx",
+            "applied": true,
+            "actions": [{ "action": "enable_background_policy", "path": "" }],
+            "findings": [{
+                "id": "stale_orphan_slots",
+                "severity": "warn",
+                "category": "stale_state",
+                "message": "1 orphaned slot found",
+                "estimated_reclaim_bytes": 4096,
+                "auto_fixable": true,
+                "suggested_command": "dyrust prune --apply"
+            }],
+            "summary": { "findings": 1, "warnings": 1, "infos": 0, "auto_fixable": 1, "estimated_reclaim_bytes": 4096 }
+        });
+        let text = render_doctor(&populated);
+        assert!(text.contains("Applied 1 optimization action(s):"), "{text}");
+        assert!(
+            text.contains("[WARN] stale_state: 1 orphaned slot found"),
+            "{text}"
+        );
+        assert!(text.contains("est. reclaim: 4.00 KiB"), "{text}");
+        assert!(text.contains("[auto-fixable]"), "{text}");
+        assert!(text.contains("-> dyrust prune --apply"), "{text}");
+        assert!(text.contains("1 auto-fixable"), "{text}");
+        assert!(
+            !text.contains("Hint: run `dyrust doctor --apply`"),
+            "{text}"
+        );
+
+        let mut preview = populated;
+        preview["applied"] = json!(false);
+        preview["actions"] = json!([]);
+        let preview_text = render_doctor(&preview);
+        assert!(
+            preview_text.contains(
+                "Hint: run `dyrust doctor --apply` to apply safe, reversible optimizations."
+            ),
+            "{preview_text}"
+        );
     }
 }

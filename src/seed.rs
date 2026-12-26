@@ -31,6 +31,9 @@ pub(crate) struct SeedRequest<'a> {
     pub preferred_slot: &'a str,
     pub workspace_members: &'a HashSet<String>,
     pub toolchain_key: Option<&'a str>,
+    pub dest_project: &'a Path,
+    pub dest_member_info: &'a [crate::metadata::WorkspaceMemberInfo],
+    pub dest_lineage: Option<&'a str>,
 }
 
 struct SeedCtx<'a> {
@@ -592,7 +595,7 @@ fn entry_size(path: &Path) -> u64 {
     }
 }
 
-fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
+pub(crate) fn publish_delta_files(staging: &Path, dest_profile: &Path) -> Result<u64> {
     let mut moved = Vec::new();
     let mut moved_bytes = 0u64;
     let dst_build = dest_profile.join("build");
@@ -684,7 +687,7 @@ fn combined_members(dest_members: &HashSet<String>, src_members: &[String]) -> H
     set
 }
 
-type CandidateSlot = (bool, usize, bool, u64, PathBuf, crate::store::Meta);
+pub(crate) type CandidateSlot = (bool, usize, bool, u64, PathBuf, crate::store::Meta);
 
 fn compare_candidates(a: &CandidateSlot, b: &CandidateSlot) -> std::cmp::Ordering {
     (
@@ -701,7 +704,7 @@ fn compare_candidates(a: &CandidateSlot, b: &CandidateSlot) -> std::cmp::Orderin
         ))
 }
 
-fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta) -> bool {
+pub(crate) fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta) -> bool {
     let Ok(current) = crate::fs_util::read_json::<crate::store::Meta>(&sibling.join("meta.json"))
     else {
         return false;
@@ -712,9 +715,11 @@ fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta) -> bool {
         && current.lock_hash == expected.lock_hash
         && current.toolchain_key == expected.toolchain_key
         && current.workspace_members == expected.workspace_members
+        && current.repo_lineage == expected.repo_lineage
+        && current.workspace_member_info == expected.workspace_member_info
 }
 
-fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: Vec<CandidateSlot>) -> u64 {
+fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]) -> u64 {
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in live_candidates {
         if !matches!(
@@ -726,10 +731,10 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: Vec<CandidateSlo
         let Ok(Some(_sib_lock)) = try_open_lock_exclusive(&sibling.join("lease.lock")) else {
             continue;
         };
-        if !sibling_meta_matches(&sibling, &meta) {
+        if !sibling_meta_matches(sibling, meta) {
             continue;
         }
-        let src_lock_map = if exact_match {
+        let src_lock_map = if *exact_match {
             None
         } else {
             let Some(expected) = meta.lock_hash.as_deref() else {
@@ -1019,10 +1024,28 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
         existing_hashes: &existing_hashes,
         seeded_hashes: HashSet::new(),
     };
-    let mut seeded_bytes = seed_from_live_slots(&mut ctx, live_candidates);
+    let mut seeded_bytes = seed_from_live_slots(&mut ctx, &live_candidates);
     seeded_bytes = seeded_bytes.saturating_add(seed_from_pool(&mut ctx));
     seeded_bytes =
         seeded_bytes.saturating_add(seed_from_packed_siblings(&mut ctx, packed_candidates));
+    seeded_bytes =
+        seeded_bytes.saturating_add(crate::workspace_seed::seed_unchanged_workspace_crates(
+            crate::workspace_seed::WorkspaceSeedRequest {
+                profile: req.profile,
+                slot_dir,
+                staging: staging.path(),
+                min_free,
+                dest_project: req.dest_project,
+                dest_lock_path: req.lock_path,
+                dest_lock_hash: req.lock_hash,
+                dest_member_info: req.dest_member_info,
+                dest_lineage: req.dest_lineage,
+                toolchain_key: req.toolchain_key,
+                existing_hashes: &existing_hashes,
+                seeded_hashes: &mut ctx.seeded_hashes,
+            },
+            &live_candidates,
+        ));
 
     if seeded_bytes == 0 {
         return Ok(None);
@@ -1407,6 +1430,9 @@ mod tests {
                 preferred_slot: "default",
                 workspace_members: &members,
                 toolchain_key: None,
+                dest_project: lock_dst.parent().unwrap(),
+                dest_member_info: &[],
+                dest_lineage: None,
             })?
             .is_none()
         );

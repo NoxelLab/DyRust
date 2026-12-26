@@ -159,12 +159,23 @@ pub(crate) fn toolchain_key_from_cmd(
     Some(hash_toolchain_env(&stdout, lean_test))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WorkspaceMemberInfo {
+    pub name: String,
+    pub rel_dir: String,
+    pub has_proc_macro: bool,
+    pub has_build_script: bool,
+    pub has_external_path_dep: bool,
+    pub workspace_deps: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedMetadata {
     pub workspace_root: PathBuf,
     pub target_directory: String,
     pub workspace_members: HashSet<String>,
     pub member_manifests: Vec<PathBuf>,
+    pub member_info: Vec<WorkspaceMemberInfo>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -184,7 +195,93 @@ struct CachedMetadata {
     workspace_root: PathBuf,
     target_directory: String,
     workspace_members: Vec<String>,
+    #[serde(default)]
+    member_info: Vec<WorkspaceMemberInfo>,
     watched: Vec<WatchedFile>,
+}
+
+fn rel_slash(path: &Path) -> String {
+    let joined = path
+        .iter()
+        .map(|s| s.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    }
+}
+
+pub(crate) fn git_worktree_info(workspace_root: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_owned());
+    let mut git_root = None;
+    for anc in ws_canon.ancestors() {
+        let dot_git = anc.join(".git");
+        if let Ok(meta) = dot_git.symlink_metadata() {
+            if !is_plain_path(&dot_git, &meta) {
+                return None;
+            }
+            git_root = Some((anc.to_owned(), dot_git, meta));
+            break;
+        }
+    }
+    let (root_dir, dot_git, meta) = git_root?;
+    let (worktree_git_dir, common_git_dir) = if meta.is_dir() {
+        let dir = dot_git.canonicalize().unwrap_or(dot_git);
+        (dir.clone(), dir)
+    } else if meta.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let raw = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let raw_path = PathBuf::from(raw);
+        let wt_dir = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            root_dir.join(raw_path)
+        };
+        let wt_canon = wt_dir.canonicalize().ok()?;
+        let commondir_file = wt_canon.join("commondir");
+        let common = if commondir_file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let rel = fs::read_to_string(&commondir_file).ok()?;
+            let trimmed = rel.trim();
+            if trimmed.is_empty() {
+                wt_canon.clone()
+            } else {
+                let p = PathBuf::from(trimmed);
+                let resolved = if p.is_absolute() { p } else { wt_canon.join(p) };
+                resolved.canonicalize().ok()?
+            }
+        } else {
+            wt_canon.clone()
+        };
+        (wt_canon, common)
+    } else {
+        return None;
+    };
+    let rel = ws_canon.strip_prefix(&root_dir).ok()?;
+    Some((worktree_git_dir, common_git_dir, rel_slash(rel)))
+}
+
+pub(crate) fn repo_lineage(workspace_root: &Path) -> Option<String> {
+    let (_, common_git_dir, rel) = git_worktree_info(workspace_root)?;
+    let mut hasher = Sha256::new();
+    hasher.update(common_git_dir.as_os_str().as_encoded_bytes());
+    hasher.update([0u8]);
+    hasher.update(rel.as_bytes());
+    Some(hex::encode(hasher.finalize())[..32].to_owned())
+}
+
+pub(crate) fn git_index_path(workspace_root: &Path) -> Option<PathBuf> {
+    let (worktree_git_dir, _, _) = git_worktree_info(workspace_root)?;
+    Some(worktree_git_dir.join("index"))
 }
 
 fn now_nanos() -> u128 {
@@ -468,11 +565,15 @@ pub(crate) fn load_cached(cache_dir: &Path, key: &str) -> Option<ResolvedMetadat
     if !watched_valid(&cached.watched) {
         return None;
     }
+    if !cached.workspace_members.is_empty() && cached.member_info.is_empty() {
+        return None;
+    }
     Some(ResolvedMetadata {
         workspace_root: cached.workspace_root,
         target_directory: cached.target_directory,
         workspace_members: cached.workspace_members.into_iter().collect(),
         member_manifests: Vec::new(),
+        member_info: cached.member_info,
     })
 }
 
@@ -521,6 +622,7 @@ pub(crate) fn save_cached(
         workspace_root: resolved.workspace_root.clone(),
         target_directory: resolved.target_directory.clone(),
         workspace_members: members,
+        member_info: resolved.member_info.clone(),
         watched,
     };
     let _ = write_json_atomic(&cache_dir.join(format!("{key}.json")), &cached, false);
@@ -627,6 +729,14 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["demo".to_owned()].into_iter().collect(),
             member_manifests: Vec::new(),
+            member_info: vec![WorkspaceMemberInfo {
+                name: "demo".to_owned(),
+                rel_dir: ".".to_owned(),
+                has_proc_macro: false,
+                has_build_script: false,
+                has_external_path_dep: false,
+                workspace_deps: Vec::new(),
+            }],
         };
         let key = meta_cache_key(&ws, None, None);
         save_cached(&cache, &key, &ws, None, &resolved);
@@ -680,6 +790,14 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["alpha".to_owned()].into_iter().collect(),
             member_manifests: vec![member_manifest.clone()],
+            member_info: vec![WorkspaceMemberInfo {
+                name: "alpha".to_owned(),
+                rel_dir: "crates/alpha".to_owned(),
+                has_proc_macro: false,
+                has_build_script: false,
+                has_external_path_dep: false,
+                workspace_deps: Vec::new(),
+            }],
         };
         let key = meta_cache_key(&ws, None, None);
         save_cached(&cache, &key, &ws, None, &resolved);
@@ -737,6 +855,14 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["alpha2".to_owned()].into_iter().collect(),
             member_manifests: vec![nested_manifest],
+            member_info: vec![WorkspaceMemberInfo {
+                name: "alpha2".to_owned(),
+                rel_dir: "crates/group/alpha2".to_owned(),
+                has_proc_macro: false,
+                has_build_script: false,
+                has_external_path_dep: false,
+                workspace_deps: Vec::new(),
+            }],
         };
         save_cached(&cache, &key, &ws, None, &nested_resolved);
         assert!(load_cached(&cache, &key).is_some());
@@ -764,6 +890,14 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["pkg1".to_owned()].into_iter().collect(),
             member_manifests: vec![pkg1_manifest],
+            member_info: vec![WorkspaceMemberInfo {
+                name: "pkg1".to_owned(),
+                rel_dir: "pkg1".to_owned(),
+                has_proc_macro: false,
+                has_build_script: false,
+                has_external_path_dep: false,
+                workspace_deps: Vec::new(),
+            }],
         };
         save_cached(&cache, &key, &ws, None, &star_resolved);
         assert!(load_cached(&cache, &key).is_some());
@@ -787,6 +921,7 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["deep".to_owned()].into_iter().collect(),
             member_manifests: vec![deep_manifest],
+            member_info: Vec::new(),
         };
         assert!(collect_watched_files(&ws, None, &deep_resolved).is_none());
         Ok(())
@@ -816,10 +951,71 @@ mod tests {
             target_directory: ws.join("target").to_string_lossy().into_owned(),
             workspace_members: ["demo".to_owned()].into_iter().collect(),
             member_manifests: Vec::new(),
+            member_info: vec![WorkspaceMemberInfo {
+                name: "demo".to_owned(),
+                rel_dir: ".".to_owned(),
+                has_proc_macro: false,
+                has_build_script: false,
+                has_external_path_dep: false,
+                workspace_deps: Vec::new(),
+            }],
         };
         let key = meta_cache_key(&ws, None, None);
         save_cached(&cache, &key, &ws, None, &resolved);
         assert!(load_cached(&cache, &key).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn repo_lineage_and_cache_invalidation_for_missing_member_info() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain)?;
+        assert!(git_worktree_info(&plain).is_none());
+        assert!(repo_lineage(&plain).is_none());
+        assert!(git_index_path(&plain).is_none());
+
+        let main_repo = temp.path().join("repo");
+        let common_git = main_repo.join(".git");
+        let wt_git = common_git.join("worktrees/wt1");
+        let sub = main_repo.join("sub");
+        let wt = temp.path().join("wt1");
+        let wt_sub = wt.join("sub");
+        fs::create_dir_all(&wt_git)?;
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&wt_sub)?;
+        fs::write(wt_git.join("commondir"), "../..\n")?;
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_git.to_string_lossy()),
+        )?;
+
+        let main_lineage = repo_lineage(&main_repo).unwrap();
+        let wt_lineage = repo_lineage(&wt).unwrap();
+        assert_eq!(main_lineage, wt_lineage);
+        assert_eq!(repo_lineage(&sub).unwrap(), repo_lineage(&wt_sub).unwrap());
+        assert_ne!(main_lineage, repo_lineage(&sub).unwrap());
+        assert_eq!(
+            git_index_path(&wt).unwrap(),
+            wt_git.canonicalize()?.join("index")
+        );
+
+        let cache = temp.path().join("meta-cache");
+        let manifest = plain.join("Cargo.toml");
+        fs::write(&manifest, "[package]\nname='demo'\n")?;
+        let old = SystemTime::now() - std::time::Duration::from_secs(10);
+        set_test_mtime(&manifest, old)?;
+        set_test_mtime(&plain, old)?;
+        let key = meta_cache_key(&plain, None, None);
+        let resolved = ResolvedMetadata {
+            workspace_root: plain.canonicalize()?,
+            target_directory: plain.join("target").to_string_lossy().into_owned(),
+            workspace_members: ["demo".to_owned()].into_iter().collect(),
+            member_manifests: Vec::new(),
+            member_info: Vec::new(),
+        };
+        save_cached(&cache, &key, &plain, None, &resolved);
+        assert!(load_cached(&cache, &key).is_none());
         Ok(())
     }
 }

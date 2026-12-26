@@ -36,7 +36,8 @@ STRIP_ENV_KEYS = (
     "CARGO_BUILD_RUSTFLAGS",
 )
 
-ALL_SCENARIOS = ("single", "worktrees5", "multirepo5")
+DEFAULT_SCENARIOS = ("single", "worktrees5", "multirepo5")
+ALL_SCENARIOS = ("single", "worktrees5", "multirepo5", "workspace_worktrees")
 
 TEMPLATES = {
     "web-api": {
@@ -606,6 +607,27 @@ def measure_dyrust_auto(
         active_disk_bytes = base.usage(data, disk=True)
         active_status = read_status(binary, first_proj, first_env)
 
+        live_dedup_fields = {}
+        if not single_mode:
+            live_dedup_ms, live_dedup_out, _ = run_cmd(
+                [binary, "pack", "--min-age-days", "7", "--apply", "--json"],
+                first_proj,
+                first_env,
+            )
+            live_dedup_report = json.loads(live_dedup_out)
+            dedup_actions = [
+                a for a in live_dedup_report.get("actions", []) if a.get("action") == "dedup_live"
+            ]
+            live_dedup_fields = {
+                "live_dedup_ms": live_dedup_ms,
+                "live_dedup_bytes": sum(int(a.get("bytes") or 0) for a in dedup_actions),
+                "live_dedup_disk_bytes": base.usage(data, disk=True),
+                "live_dedup_files": sum(int(a.get("files_deduplicated") or 0) for a in dedup_actions),
+            }
+
+        _, doctor_out, _ = run_cmd([binary, "doctor", "--json"], first_proj, first_env)
+        doctor_ms = json.loads(doctor_out).get("elapsed_ms")
+
         in_place_ms, in_place_report = pack_cmd(binary, first_proj, first_env, in_place=True)
         in_place_supported = bool(in_place_report.get("in_place_supported"))
         in_place_disk_bytes = base.usage(data, disk=True)
@@ -639,6 +661,8 @@ def measure_dyrust_auto(
             "pack_ms": pack_ms,
             "packed_bytes": packed_bytes,
             "packed_disk_bytes": packed_disk_bytes,
+            "doctor_ms": doctor_ms,
+            **live_dedup_fields,
         }
 
         if single_mode:
@@ -758,7 +782,253 @@ def measure_dyrust_lean(
         }
 
 
+def make_workspace_worktree(dest: Path, app_variant: str, lib_count: int = 16) -> None:
+    crates_dir = dest / "crates"
+    crates_dir.mkdir(parents=True, exist_ok=True)
+    members = [f"crates/mod_{i}" for i in range(lib_count)] + ["crates/app_bin"]
+    members_toml = ", ".join(f'"{m}"' for m in members)
+    (dest / "Cargo.toml").write_text(
+        f"[workspace]\nresolver = \"2\"\nmembers = [{members_toml}]\n",
+        encoding="utf-8",
+    )
+    for i in range(lib_count):
+        cdir = crates_dir / f"mod_{i}" / "src"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (crates_dir / f"mod_{i}" / "Cargo.toml").write_text(
+            f'[package]\nname = "mod_{i}"\nversion = "0.1.0"\nedition = "2021"\n',
+            encoding="utf-8",
+        )
+        lines = [
+            "pub trait Kernel<const N: usize> {\n"
+            "    fn run(&self, input: [u64; N]) -> u64;\n"
+            "}\n"
+            "pub struct Pipe<T, const N: usize>(pub std::marker::PhantomData<T>);\n"
+            "impl<T: Default + Into<u64>, const N: usize> Kernel<N> for Pipe<T, N> {\n"
+            "    fn run(&self, input: [u64; N]) -> u64 {\n"
+            "        let mut acc = T::default().into();\n"
+            "        for (idx, val) in input.into_iter().enumerate() {\n"
+            "            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(val ^ idx as u64);\n"
+            "        }\n"
+            "        acc\n"
+            "    }\n"
+            "}\n"
+            "pub fn mono_kernel<const N: usize>(seed: u64) -> u64 {\n"
+            "    let p = Pipe::<u32, N>(std::marker::PhantomData);\n"
+            "    let mut arr = [seed; N];\n"
+            "    for (idx, slot) in arr.iter_mut().enumerate() {\n"
+            "        *slot = seed.wrapping_add(idx as u64);\n"
+            "    }\n"
+            "    p.run(arr)\n"
+            "}\n"
+        ]
+        for j in range(400):
+            n = 2 + (j % 6)
+            lines.append(
+                f"pub fn fn_{j}(x: u64) -> u64 {{\n"
+                f"    let mut acc = x.wrapping_add({i * 1000 + j});\n"
+                f"    for k in 0..8u64 {{\n"
+                f"        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(k ^ {j});\n"
+                f"    }}\n"
+                f"    acc ^ mono_kernel::<{n}>(acc)\n"
+                f"}}\n"
+            )
+        call_sum = " ^ ".join(f"fn_{j}(seed)" for j in range(400))
+        lines.append(
+            f"pub fn digest(seed: u64) -> u64 {{\n    {call_sum}\n}}\n"
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n"
+            "    #[test]\n    fn digest_runs() { assert_eq!(digest(7), digest(7)); }\n}\n"
+        )
+        (cdir / "lib.rs").write_text("\n".join(lines), encoding="utf-8")
+
+    app_dir = crates_dir / "app_bin" / "src"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    dep_lines = "\n".join(f'mod_{i} = {{ path = "../mod_{i}" }}' for i in range(lib_count))
+    (crates_dir / "app_bin" / "Cargo.toml").write_text(
+        '[package]\nname = "app_bin"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        f"[dependencies]\n{dep_lines}\n",
+        encoding="utf-8",
+    )
+    app_sum = " ^ ".join(f"mod_{i}::digest(x + {i})" for i in range(lib_count))
+    (app_dir / "main.rs").write_text(
+        f'pub const VARIANT: &str = "{app_variant}";\n'
+        f"pub fn combine(x: u64) -> u64 {{\n    {app_sum}\n}}\n"
+        "fn main() { println!(\"{}:{}\", VARIANT, combine(1)); }\n"
+        "#[cfg(test)]\nmod tests {\n    use super::*;\n"
+        f'    #[test]\n    fn variant_matches() {{ assert_eq!(VARIANT, "{app_variant}"); assert_eq!(combine(3), combine(3)); }}\n}}\n',
+        encoding="utf-8",
+    )
+
+
+def init_workspace_git_pair(root: Path, lib_count: int = 16) -> tuple[Path, Path]:
+    wt0 = root / "wt-0"
+    wt1 = root / "wt-1"
+    make_workspace_worktree(wt0, "base", lib_count=lib_count)
+    subprocess.run(
+        ["cargo", "generate-lockfile", "--offline"],
+        cwd=wt0,
+        env=sanitize_env({"CARGO_NET_OFFLINE": "true"}),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(["git", "init"], cwd=wt0, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=wt0, check=True)
+    subprocess.run(["git", "add", "."], cwd=wt0, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "commit", "-m", "base"],
+        cwd=wt0,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt1)],
+        cwd=wt0,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    app_main = wt1 / "crates" / "app_bin" / "src" / "main.rs"
+    app_main.write_text(
+        app_main.read_text(encoding="utf-8").replace('"base"', '"wt-1"'),
+        encoding="utf-8",
+    )
+    return wt0, wt1
+
+
+def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
+    lib_count = 16
+    with tempfile.TemporaryDirectory(prefix="rw-ws-wt-", dir=base_dir) as tmp:
+        root = Path(tmp).resolve()
+        cargo_check_root = root / "cargo-check"
+        wt0_cc, wt1_cc = init_workspace_git_pair(cargo_check_root, lib_count=lib_count)
+        cargo_wt0_check_ms, _, _ = run_cmd(
+            ["cargo", "check", "--workspace", "--offline", "--locked", "--color", "never"],
+            wt0_cc,
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t0"), "CARGO_NET_OFFLINE": "true"}),
+        )
+        cargo_wt1_check_ms, _, _ = run_cmd(
+            ["cargo", "check", "--workspace", "--offline", "--locked", "--color", "never"],
+            wt1_cc,
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t1"), "CARGO_NET_OFFLINE": "true"}),
+        )
+
+        cargo_test_root = root / "cargo-test"
+        wt0_ct, wt1_ct = init_workspace_git_pair(cargo_test_root, lib_count=lib_count)
+        cargo_wt0_test_ms, _, _ = run_cmd(
+            ["cargo", "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
+            wt0_ct,
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t0"), "CARGO_NET_OFFLINE": "true"}),
+        )
+        cargo_wt1_test_ms, _, _ = run_cmd(
+            ["cargo", "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
+            wt1_ct,
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t1"), "CARGO_NET_OFFLINE": "true"}),
+        )
+
+        dy_check_root = root / "dy-check"
+        wt0_dc, wt1_dc = init_workspace_git_pair(dy_check_root, lib_count=lib_count)
+        dy_check_store = dy_check_root / "store"
+        dy_dc_env0 = sanitize_env(
+            {
+                "CARGO_TARGET_DIR": str(dy_check_root / "t0"),
+                "DYRUST_STORAGE_DIR": str(dy_check_store),
+                "DYRUST_STORAGE_MODE": "auto",
+                "CARGO_NET_OFFLINE": "true",
+            }
+        )
+        dy_dc_env1 = sanitize_env(
+            {
+                "CARGO_TARGET_DIR": str(dy_check_root / "t1"),
+                "DYRUST_STORAGE_DIR": str(dy_check_store),
+                "DYRUST_STORAGE_MODE": "auto",
+                "CARGO_NET_OFFLINE": "true",
+            }
+        )
+        dyrust_wt0_check_ms, _, _ = run_cmd(
+            [binary, "check", "--workspace", "--offline", "--locked", "--color", "never"],
+            wt0_dc,
+            dy_dc_env0,
+        )
+        dyrust_wt1_check_ms, _, _ = run_cmd(
+            [binary, "check", "--workspace", "--offline", "--locked", "--color", "never"],
+            wt1_dc,
+            dy_dc_env1,
+        )
+        check_seeded_bytes = total_seeded_bytes(read_status(binary, wt1_dc, dy_dc_env1))
+
+        dy_test_root = root / "dy-test"
+        wt0_dt, wt1_dt = init_workspace_git_pair(dy_test_root, lib_count=lib_count)
+        dy_test_store = dy_test_root / "store"
+        dy_dt_env0 = sanitize_env(
+            {
+                "CARGO_TARGET_DIR": str(dy_test_root / "t0"),
+                "DYRUST_STORAGE_DIR": str(dy_test_store),
+                "DYRUST_STORAGE_MODE": "auto",
+                "CARGO_NET_OFFLINE": "true",
+            }
+        )
+        dy_dt_env1 = sanitize_env(
+            {
+                "CARGO_TARGET_DIR": str(dy_test_root / "t1"),
+                "DYRUST_STORAGE_DIR": str(dy_test_store),
+                "DYRUST_STORAGE_MODE": "auto",
+                "CARGO_NET_OFFLINE": "true",
+            }
+        )
+        dyrust_wt0_test_ms, _, _ = run_cmd(
+            [binary, "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
+            wt0_dt,
+            dy_dt_env0,
+        )
+        dyrust_wt1_test_ms, _, _ = run_cmd(
+            [binary, "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
+            wt1_dt,
+            dy_dt_env1,
+        )
+        seeded_bytes = total_seeded_bytes(read_status(binary, wt1_dt, dy_dt_env1))
+        _, doctor_out, _ = run_cmd([binary, "doctor", "--json"], wt1_dt, dy_dt_env1)
+        doctor_ms = json.loads(doctor_out).get("elapsed_ms")
+
+        check_speedup_pct = (
+            round((1.0 - dyrust_wt1_check_ms / cargo_wt1_check_ms) * 100, 1)
+            if cargo_wt1_check_ms > 0
+            else 0.0
+        )
+        test_speedup_pct = (
+            round((1.0 - dyrust_wt1_test_ms / cargo_wt1_test_ms) * 100, 1)
+            if cargo_wt1_test_ms > 0
+            else 0.0
+        )
+        return {
+            "cargo_wt0_check_ms": cargo_wt0_check_ms,
+            "cargo_wt1_check_ms": cargo_wt1_check_ms,
+            "cargo_wt0_test_ms": cargo_wt0_test_ms,
+            "cargo_wt1_test_ms": cargo_wt1_test_ms,
+            "dyrust_wt0_check_ms": dyrust_wt0_check_ms,
+            "dyrust_wt1_check_ms": dyrust_wt1_check_ms,
+            "dyrust_wt0_test_ms": dyrust_wt0_test_ms,
+            "dyrust_wt1_test_ms": dyrust_wt1_test_ms,
+            "check_seeded_bytes": check_seeded_bytes,
+            "seeded_bytes": seeded_bytes,
+            "check_speedup_pct": check_speedup_pct,
+            "test_speedup_pct": test_speedup_pct,
+            "doctor_ms": doctor_ms,
+        }
+
+
 def run_scenario(name: str, binary: str, base_dir: Path, lock_cache: dict[str, Path], offline_only: bool) -> dict:
+    if name == "workspace_worktrees":
+        t0 = perf_counter()
+        print(f"[bench] scenario={name} start", file=sys.stderr, flush=True)
+        ws_res = measure_workspace_worktrees(binary, base_dir)
+        print(f"[bench] scenario={name} done ({perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
+        return {
+            "scenario": name,
+            "workspaces": 2,
+            "crates": 17,
+            "workspace_worktrees": ws_res,
+        }
     if name == "single":
         specs = [("web-api", "base")]
         single_mode = True
@@ -841,8 +1111,8 @@ def main():
     )
     parser.add_argument(
         "--scenarios",
-        default=",".join(ALL_SCENARIOS),
-        help="comma-separated list from: single,worktrees5,multirepo5",
+        default=",".join(DEFAULT_SCENARIOS),
+        help=f"comma-separated list from: {','.join(ALL_SCENARIOS)}",
     )
     parser.add_argument("--temp-dir", type=Path, help="temporary working directory root")
     parser.add_argument("--offline", action="store_true", help="forbid online Cargo.lock generation")

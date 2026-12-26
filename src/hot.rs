@@ -2,7 +2,8 @@ use crate::{
     blob,
     fs_util::{
         ensure_dir_create, file_disk_bytes, file_link_count, is_plain_path, open_regular_read,
-        set_file_metadata_no_write, try_open_lock_exclusive, try_reflink, valid_key,
+        replace_file_with_retry, set_file_metadata_no_write, try_open_lock_exclusive, try_reflink,
+        valid_key,
     },
     layout, os_compress, pack, scan,
 };
@@ -20,7 +21,353 @@ pub(crate) const HOT_MIN_FILE_BYTES: u64 = 64 * 1024;
 const HOT_TEMP: &str = ".dyrust-hot-";
 const HOT_CMP_TEMP: &str = ".dyrust-hot-cmp-";
 const APFS_TEMP: &str = ".dyrust-apfs-";
+const DEDUP_TEMP: &str = ".dyrust-dedup-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveDedupStats {
+    pub files_scanned: usize,
+    pub files_deduplicated: usize,
+    pub saved_bytes: u64,
+    pub reflinked: usize,
+    pub hardlinked: usize,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct DedupCandidate {
+    slot_idx: usize,
+    slot_path: PathBuf,
+    path: PathBuf,
+    id: scan::Id,
+    size: u64,
+    disk_bytes: u64,
+    compressed: bool,
+    mtime: SystemTime,
+    #[cfg(unix)]
+    mode: u32,
+    readonly: bool,
+}
+
+fn copy_id(id: &scan::Id) -> scan::Id {
+    #[cfg(not(any(unix, windows)))]
+    {
+        id.clone()
+    }
+    #[cfg(any(unix, windows))]
+    {
+        *id
+    }
+}
+
+fn hash_dedup_file(path: &Path, expected_id: &scan::Id, size: u64) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut file = open_regular_read(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let actual_id = scan::identity(path, &meta).ok()?;
+    if !is_plain_path(path, &meta)
+        || !meta.is_file()
+        || &actual_id != expected_id
+        || meta.len() != size
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    if io::copy(&mut file, &mut hasher).ok()? != size {
+        return None;
+    }
+    Some(hasher.finalize().into())
+}
+
+fn walk_dedup_candidates(
+    profile_root: &Path,
+    subdir: &str,
+    slot_idx: usize,
+    slot_path: &Path,
+    norm_members: &HashSet<String>,
+    backend: os_compress::CompressionBackend,
+    out: &mut Vec<DedupCandidate>,
+) {
+    let start = profile_root.join(subdir);
+    if !start.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let mut pending = vec![start];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| {
+                s.starts_with(".dyrust-") || s == ".lock" || layout::CARGO_LOCK_FILES.contains(&s)
+            }) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain_path(&path, &meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() || meta.len() < HOT_MIN_FILE_BYTES {
+                continue;
+            }
+            let Ok(rel_path) = path.strip_prefix(profile_root) else {
+                continue;
+            };
+            let rel = rel_path
+                .iter()
+                .map(|c| c.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !is_hardlink_safe_artifact(&rel, norm_members) {
+                continue;
+            }
+            let Ok(id) = scan::identity(&path, &meta) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            #[cfg(windows)]
+            let readonly = {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+                meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0
+            };
+            #[cfg(not(windows))]
+            let readonly = false;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            out.push(DedupCandidate {
+                slot_idx,
+                slot_path: slot_path.to_owned(),
+                disk_bytes: file_disk_bytes(&path, &meta),
+                compressed: os_compress::is_already_compressed(&path, &meta, backend),
+                path,
+                id,
+                size: meta.len(),
+                mtime,
+                #[cfg(unix)]
+                mode,
+                readonly,
+            });
+        }
+    }
+}
+
+pub(crate) fn dedup_live_slots(
+    slot_paths: &[PathBuf],
+    hot_lock_path: &Path,
+) -> Result<(LiveDedupStats, HashSet<PathBuf>)> {
+    if slot_paths.len() < 2 {
+        return Ok((LiveDedupStats::default(), HashSet::new()));
+    }
+    let Some(_hot_guard) = try_open_lock_exclusive(hot_lock_path)? else {
+        return Ok((LiveDedupStats::default(), HashSet::new()));
+    };
+    let mut sorted = slot_paths.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    if sorted.len() < 2 {
+        return Ok((LiveDedupStats::default(), HashSet::new()));
+    }
+    let mut locked_slots = Vec::new();
+    let mut _lease_guards = Vec::new();
+    for slot_path in sorted {
+        let Ok(Some(guard)) = try_open_lock_exclusive(&slot_path.join("lease.lock")) else {
+            continue;
+        };
+        let Ok(meta) =
+            crate::fs_util::read_json::<crate::store::Meta>(&slot_path.join("meta.json"))
+        else {
+            continue;
+        };
+        if meta.running || meta.workspace_members.is_empty() {
+            continue;
+        }
+        let target = slot_path.join("target");
+        if !crate::fs_util::is_plain_dir(&target) {
+            continue;
+        }
+        let norm = normalized_members(&meta.workspace_members.into_iter().collect());
+        locked_slots.push((slot_path, target, norm));
+        _lease_guards.push(guard);
+    }
+    if locked_slots.len() < 2 {
+        return Ok((LiveDedupStats::default(), HashSet::new()));
+    }
+    let mut candidates = Vec::new();
+    for (slot_idx, (slot_path, target, norm_members)) in locked_slots.iter().enumerate() {
+        let backend = os_compress::detect_backend(target);
+        let Ok(buckets) = pack::discover_live_buckets(target) else {
+            continue;
+        };
+        for (bucket, root, files_only) in buckets {
+            if files_only
+                || bucket == pack::ROOT_BUCKET
+                || bucket == "doc"
+                || bucket.ends_with("/doc")
+            {
+                continue;
+            }
+            for sub in ["deps", "build"] {
+                walk_dedup_candidates(
+                    &root,
+                    sub,
+                    slot_idx,
+                    slot_path,
+                    norm_members,
+                    backend,
+                    &mut candidates,
+                );
+            }
+        }
+    }
+    let files_scanned = candidates.len();
+    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        by_size.entry(cand.size).or_default().push(idx);
+    }
+    let mut hash_targets: HashMap<scan::Id, (PathBuf, u64)> = HashMap::new();
+    let mut candidate_indices_to_hash = Vec::new();
+    for indices in by_size.into_values() {
+        let unique_ids: HashSet<&scan::Id> = indices.iter().map(|&i| &candidates[i].id).collect();
+        if unique_ids.len() < 2 {
+            continue;
+        }
+        for idx in indices {
+            let c = &candidates[idx];
+            hash_targets
+                .entry(copy_id(&c.id))
+                .or_insert_with(|| (c.path.clone(), c.size));
+            candidate_indices_to_hash.push(idx);
+        }
+    }
+    if hash_targets.len() < 2 {
+        return Ok((
+            LiveDedupStats {
+                files_scanned,
+                ..Default::default()
+            },
+            HashSet::new(),
+        ));
+    }
+    let mut hash_items: Vec<(scan::Id, PathBuf, u64, Option<[u8; 32]>)> = hash_targets
+        .into_iter()
+        .map(|(id, (path, size))| (id, path, size, None))
+        .collect();
+    let jobs = pack::jobs().min(4);
+    pack::parallel(&mut hash_items, jobs, |(id, path, size, out)| {
+        *out = hash_dedup_file(path, id, *size);
+        Ok(())
+    })?;
+    let hashes: HashMap<scan::Id, [u8; 32]> = hash_items
+        .into_iter()
+        .filter_map(|(id, _, _, digest)| digest.map(|d| (id, d)))
+        .collect();
+
+    let mut by_content: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
+    for idx in candidate_indices_to_hash {
+        let c = &candidates[idx];
+        if let Some(&digest) = hashes.get(&c.id) {
+            by_content.entry((c.size, digest)).or_default().push(idx);
+        }
+    }
+    let mut stats = LiveDedupStats {
+        files_scanned,
+        ..Default::default()
+    };
+    let mut touched_slots = HashSet::new();
+    let mut replaced_ids = HashSet::new();
+    let pid = std::process::id();
+    for mut indices in by_content.into_values() {
+        let distinct: HashSet<&scan::Id> = indices.iter().map(|&i| &candidates[i].id).collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        indices.sort_by_key(|&i| {
+            let c = &candidates[i];
+            (c.mtime, !c.compressed, c.disk_bytes, c.slot_idx)
+        });
+        let canonical = &candidates[indices[0]];
+        for &other_idx in &indices[1..] {
+            let other = &candidates[other_idx];
+            if other.id == canonical.id || other.readonly {
+                continue;
+            }
+            let Some(parent) = other.path.parent() else {
+                continue;
+            };
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!("{DEDUP_TEMP}{pid}-{seq}"));
+            let mut guard = TempFileGuard(Some(tmp.clone()));
+            match try_reflink(&canonical.path, &tmp) {
+                Ok(true) => {
+                    let meta_ok = set_file_metadata_no_write(
+                        &tmp,
+                        other.mtime,
+                        #[cfg(unix)]
+                        other.mode,
+                    )
+                    .is_ok();
+                    if meta_ok && replace_file_with_retry(&tmp, &other.path).is_ok() {
+                        guard.0 = None;
+                        stats.files_deduplicated += 1;
+                        stats.reflinked += 1;
+                        if replaced_ids.insert(copy_id(&other.id)) {
+                            stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
+                        }
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(_) => continue,
+            }
+            #[cfg(any(unix, windows))]
+            if canonical.id.0 != other.id.0 {
+                continue;
+            }
+            #[cfg(unix)]
+            if canonical.mode != other.mode {
+                continue;
+            }
+            if canonical.mtime > other.mtime {
+                continue;
+            }
+            if fs::hard_link(&canonical.path, &tmp).is_ok()
+                && replace_file_with_retry(&tmp, &other.path).is_ok()
+            {
+                guard.0 = None;
+                stats.files_deduplicated += 1;
+                stats.hardlinked += 1;
+                touched_slots.insert(canonical.slot_path.clone());
+                touched_slots.insert(other.slot_path.clone());
+                if replaced_ids.insert(copy_id(&other.id)) {
+                    stats.saved_bytes = stats.saved_bytes.saturating_add(other.disk_bytes);
+                }
+            }
+        }
+    }
+    Ok((stats, touched_slots))
+}
 
 fn is_immutable_artifact_ext(file: &str) -> bool {
     [".rlib", ".rmeta", ".so", ".dylib", ".dll", ".a", ".lib"]
@@ -724,6 +1071,88 @@ mod tests {
             let _ = st;
         }
         assert!(hot.join(temp_name).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dedup_live_slots_dedups_external_rlibs_skips_members_and_locked_and_is_idempotent()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let hot_lock = temp.path().join(".dyrust-hot.lock");
+        let payload = vec![0x42u8; 128 * 1024];
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let new_time = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+
+        let make_slot = |name: &str, mtime: SystemTime| -> Result<PathBuf> {
+            let slot = temp.path().join(name);
+            let deps = slot.join("target/debug/deps");
+            fs::create_dir_all(&deps)?;
+            let ext = deps.join("libext_dep-0123456789abcdef.rlib");
+            let ws_member = deps.join("libapp-1111111111111111.rlib");
+            fs::write(&ext, &payload)?;
+            fs::write(&ws_member, &payload)?;
+            fs::File::options()
+                .write(true)
+                .open(&ext)?
+                .set_modified(mtime)?;
+            fs::File::options()
+                .write(true)
+                .open(&ws_member)?
+                .set_modified(mtime)?;
+            let mut meta = crate::store::Meta::new(
+                temp.path().join(format!("proj_{name}")),
+                temp.path()
+                    .join(format!("out_{name}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                "default".to_owned(),
+            );
+            meta.workspace_members = vec!["app".to_owned()];
+            crate::fs_util::write_json(&slot.join("meta.json"), &meta)?;
+            Ok(slot)
+        };
+
+        let slot_a = make_slot("slot_a", old_time)?;
+        let slot_b = make_slot("slot_b", new_time)?;
+        let slot_locked = make_slot("slot_locked", new_time)?;
+        let _locked = crate::fs_util::open_lock(&slot_locked.join("lease.lock"))?;
+
+        let (stats, _touched) = dedup_live_slots(
+            &[slot_a.clone(), slot_b.clone(), slot_locked.clone()],
+            &hot_lock,
+        )?;
+        assert_eq!(stats.files_deduplicated, 1);
+        assert_eq!(stats.reflinked + stats.hardlinked, 1);
+        assert!(stats.saved_bytes > 0);
+
+        let ext_a = slot_a.join("target/debug/deps/libext_dep-0123456789abcdef.rlib");
+        let ext_b = slot_b.join("target/debug/deps/libext_dep-0123456789abcdef.rlib");
+        let ext_locked = slot_locked.join("target/debug/deps/libext_dep-0123456789abcdef.rlib");
+        let ws_a = slot_a.join("target/debug/deps/libapp-1111111111111111.rlib");
+        let ws_b = slot_b.join("target/debug/deps/libapp-1111111111111111.rlib");
+
+        assert_eq!(fs::read(&ext_a)?, payload);
+        assert_eq!(fs::read(&ext_b)?, payload);
+        assert_eq!(ext_a.symlink_metadata()?.modified()?, old_time);
+        assert_ne!(
+            scan::identity(&ws_a, &ws_a.symlink_metadata()?)?,
+            scan::identity(&ws_b, &ws_b.symlink_metadata()?)?
+        );
+        assert_ne!(
+            scan::identity(&ext_a, &ext_a.symlink_metadata()?)?,
+            scan::identity(&ext_locked, &ext_locked.symlink_metadata()?)?
+        );
+        if stats.hardlinked == 1 {
+            assert_eq!(
+                scan::identity(&ext_a, &ext_a.symlink_metadata()?)?,
+                scan::identity(&ext_b, &ext_b.symlink_metadata()?)?
+            );
+            assert_eq!(ext_b.symlink_metadata()?.modified()?, old_time);
+        }
+
+        let (second, _) = dedup_live_slots(&[slot_a, slot_b], &hot_lock)?;
+        assert_eq!(second.files_deduplicated, 0);
+        assert_eq!(second.saved_bytes, 0);
         Ok(())
     }
 }

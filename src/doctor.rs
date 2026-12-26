@@ -1,0 +1,770 @@
+use crate::{
+    cargo_home, display,
+    fs_util::{format_bytes, now_secs},
+    os_compress,
+    settings::{Mode, Settings},
+    setup::{self, SetupState},
+    store,
+};
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct Finding {
+    pub id: &'static str,
+    pub severity: &'static str,
+    pub category: &'static str,
+    pub message: String,
+    pub estimated_reclaim_bytes: u64,
+    pub auto_fixable: bool,
+    pub suggested_command: Option<String>,
+}
+
+struct DoctorInput {
+    managed_root: PathBuf,
+    managed: Value,
+    target: Option<Value>,
+    cargo_home: Option<Value>,
+    cargo_home_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+    setup: SetupState,
+    cargo_version: Option<String>,
+    mode: Mode,
+    in_place_backend: &'static str,
+    in_place_supported: bool,
+    build_dir_env_set: bool,
+    rustc_wrapper: Option<String>,
+    cargo_incremental_env: Option<String>,
+    is_wsl: bool,
+    is_windows: bool,
+    now_secs: u64,
+}
+
+fn parse_cargo_version(output: &str) -> Option<(u64, u64)> {
+    let token = output.split_whitespace().nth(1)?;
+    let core = token.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor))
+}
+
+fn detect_cargo_version() -> Option<String> {
+    let out = Command::new("cargo").arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn detect_wsl() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/version")
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn same_volume(a: &Path, b: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let da = display::windows_drive_letter(a)?;
+        let db = display::windows_drive_letter(b)?;
+        Some(da.eq_ignore_ascii_case(&db))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev_a = a.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
+        let dev_b = b.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
+        Some(dev_a == dev_b)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
+fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let policy = &input.managed["policy"];
+    let policy_enabled = policy["enabled"] == true;
+    let managed_exists = input.managed["exists"] == true;
+
+    if let Some(target) = &input.target {
+        let unique = target["unique_bytes"].as_u64().unwrap_or(0);
+        let debuginfo = target["debuginfo_bytes"].as_u64().unwrap_or(0);
+        if input.mode == Mode::Auto
+            && (debuginfo >= 100 * MIB || (unique >= 32 * MIB && debuginfo * 4 >= unique))
+        {
+            let top_crate = target["top_crates"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|c| c["name"].as_str());
+            let extra = top_crate
+                .map(|c| format!(" (largest crate: {c})"))
+                .unwrap_or_default();
+            findings.push(Finding {
+                id: "debuginfo_bloat",
+                severity: "info",
+                category: "debuginfo_bloat",
+                message: format!(
+                    "Debuginfo occupies {} of {} unique build output{extra}.",
+                    format_bytes(debuginfo),
+                    format_bytes(unique),
+                ),
+                estimated_reclaim_bytes: debuginfo / 2,
+                auto_fixable: false,
+                suggested_command: Some("DYRUST_STORAGE_MODE=lean".to_owned()),
+            });
+        }
+        let inc_bytes = target["categories"]["cargo.incremental"]["bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let doc_bytes = target["categories"]["cargo.doc"]["bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        if inc_bytes >= 128 * MIB || doc_bytes >= 64 * MIB {
+            findings.push(Finding {
+                id: "incremental_or_doc_bloat",
+                severity: "info",
+                category: "debuginfo_bloat",
+                message: format!(
+                    "Target holds {} of incremental caches and {} of doc outputs.",
+                    format_bytes(inc_bytes),
+                    format_bytes(doc_bytes),
+                ),
+                estimated_reclaim_bytes: (inc_bytes.saturating_add(doc_bytes)) * 60 / 100,
+                auto_fixable: true,
+                suggested_command: Some("dyrust pack --apply".to_owned()),
+            });
+        }
+    }
+
+    let mut cross_target: Option<PathBuf> = input.cargo_target_dir.clone();
+    if cross_target.is_none() {
+        cross_target = input
+            .target
+            .as_ref()
+            .and_then(|t| t["roots"].as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|r| r["path"].as_str())
+            .map(PathBuf::from);
+    }
+    if let Some(ref td) = cross_target
+        && same_volume(&input.managed_root, td) == Some(false)
+    {
+        findings.push(Finding {
+            id: "cross_volume_storage",
+            severity: "warn",
+            category: "volume_placement",
+            message: format!(
+                "Managed storage ({}) is on a different volume from target ({}); hardlinks and reflinks are disabled.",
+                input.managed_root.display(),
+                td.display(),
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("DYRUST_STORAGE_DIR=<same-volume-path>".to_owned()),
+        });
+    } else if let Some(ref ch) = input.cargo_home_dir
+        && same_volume(&input.managed_root, ch) == Some(false)
+    {
+        findings.push(Finding {
+            id: "cross_volume_cargo_home",
+            severity: "warn",
+            category: "volume_placement",
+            message: format!(
+                "Managed storage ({}) is on a different volume from CARGO_HOME ({}).",
+                input.managed_root.display(),
+                ch.display(),
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("DYRUST_STORAGE_DIR=<same-volume-path>".to_owned()),
+        });
+    }
+    let min_free = policy["min_free_space"].as_u64().unwrap_or(2 * GIB);
+    let low_floor = (10 * GIB).max(min_free.max(2 * GIB).saturating_mul(2));
+    let free = input.managed["free_before_bytes"].as_u64();
+    let host_free = input.managed["host_free_bytes"].as_u64();
+    if free.is_some_and(|f| f < low_floor) || host_free.is_some_and(|f| f < low_floor) {
+        let reported = free.unwrap_or(0).min(host_free.unwrap_or(u64::MAX));
+        findings.push(Finding {
+            id: "low_free_space",
+            severity: "warn",
+            category: "volume_placement",
+            message: format!(
+                "Available disk space is low ({}, recommended floor {}).",
+                format_bytes(reported),
+                format_bytes(low_floor),
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust prune --apply".to_owned()),
+        });
+    }
+
+    let slots = input.managed["slots"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if input.in_place_supported {
+        let uncompressed_idle_bytes: u64 = slots
+            .iter()
+            .filter(|s| {
+                s["active"] != true && s["archived"] != true && {
+                    let b = s["bytes"].as_u64().unwrap_or(0);
+                    let d = s["disk_bytes"].as_u64().unwrap_or(b);
+                    b >= 4 * MIB && d.saturating_mul(10) >= b.saturating_mul(9)
+                }
+            })
+            .map(|s| s["bytes"].as_u64().unwrap_or(0))
+            .sum();
+        if uncompressed_idle_bytes >= 4 * MIB {
+            findings.push(Finding {
+                id: "uncompressed_idle_slots",
+                severity: "info",
+                category: "compression_automation",
+                message: format!(
+                    "Uncompressed idle managed slots total {} on {}.",
+                    format_bytes(uncompressed_idle_bytes),
+                    input.in_place_backend,
+                ),
+                estimated_reclaim_bytes: uncompressed_idle_bytes * 65 / 100,
+                auto_fixable: true,
+                suggested_command: Some("dyrust pack --apply".to_owned()),
+            });
+        }
+        if let Some(ch) = &input.cargo_home {
+            let logical = ch["registry_src_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(ch["git_checkouts_bytes"].as_u64().unwrap_or(0));
+            let disk = ch["registry_src_disk_bytes"]
+                .as_u64()
+                .unwrap_or(ch["registry_src_bytes"].as_u64().unwrap_or(0))
+                .saturating_add(
+                    ch["git_checkouts_disk_bytes"]
+                        .as_u64()
+                        .unwrap_or(ch["git_checkouts_bytes"].as_u64().unwrap_or(0)),
+                );
+            if logical >= 8 * MIB && disk.saturating_mul(10) >= logical.saturating_mul(9) {
+                findings.push(Finding {
+                    id: "uncompressed_cargo_home",
+                    severity: "info",
+                    category: "compression_automation",
+                    message: format!(
+                        "CARGO_HOME unpacked sources (registry/src, git/checkouts) occupy {} uncompressed.",
+                        format_bytes(logical),
+                    ),
+                    estimated_reclaim_bytes: logical * 60 / 100,
+                    auto_fixable: true,
+                    suggested_command: Some("dyrust pack --apply".to_owned()),
+                });
+            }
+        }
+    } else {
+        let live_idle_bytes: u64 = slots
+            .iter()
+            .filter(|s| s["active"] != true && s["archived"] != true)
+            .map(|s| s["bytes"].as_u64().unwrap_or(0))
+            .sum();
+        if live_idle_bytes >= 32 * MIB {
+            findings.push(Finding {
+                id: "live_idle_slots_cas",
+                severity: "info",
+                category: "compression_automation",
+                message: format!(
+                    "Idle managed slots total {} (transparent compression unavailable on this filesystem).",
+                    format_bytes(live_idle_bytes),
+                ),
+                estimated_reclaim_bytes: live_idle_bytes * 65 / 100,
+                auto_fixable: true,
+                suggested_command: Some("dyrust pack --apply".to_owned()),
+            });
+        }
+    }
+
+    if !policy_enabled {
+        findings.push(Finding {
+            id: "policy_disabled",
+            severity: "warn",
+            category: "compression_automation",
+            message: "Automatic storage maintenance policy is disabled.".to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust policy --reset".to_owned()),
+        });
+    } else if policy["background_pack"] != true && policy["background_pack_in_place"] != true {
+        findings.push(Finding {
+            id: "background_pack_disabled",
+            severity: "info",
+            category: "compression_automation",
+            message: "Background post-build compression is not enabled.".to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: true,
+            suggested_command: Some("dyrust policy --background".to_owned()),
+        });
+    }
+    if !input.setup.shell_hook_installed {
+        findings.push(Finding {
+            id: "shell_hook_missing",
+            severity: "info",
+            category: "compression_automation",
+            message: format!(
+                "Shell hook for `{}` is not installed.",
+                input.setup.shell_target
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust setup --install".to_owned()),
+        });
+    }
+    if !input.setup.schedule_installed {
+        findings.push(Finding {
+            id: "schedule_missing",
+            severity: "info",
+            category: "compression_automation",
+            message: "Scheduled maintenance task is not installed.".to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust setup schedule --install".to_owned()),
+        });
+    }
+
+    let orphan_bytes: u64 = slots
+        .iter()
+        .filter(|s| s["active"] != true && s["orphaned"] == true)
+        .map(|s| s["bytes"].as_u64().unwrap_or(0))
+        .sum();
+    let orphan_count = slots
+        .iter()
+        .filter(|s| s["active"] != true && s["orphaned"] == true)
+        .count();
+    if orphan_count > 0 {
+        findings.push(Finding {
+            id: "orphaned_slots",
+            severity: "warn",
+            category: "stale_state",
+            message: format!(
+                "{orphan_count} orphaned managed slot(s) remain from deleted workspaces."
+            ),
+            estimated_reclaim_bytes: orphan_bytes,
+            auto_fixable: true,
+            suggested_command: Some("dyrust prune --apply".to_owned()),
+        });
+    }
+    if let Some(inc_days) = policy["incremental_days"].as_u64() {
+        let cutoff = inc_days.saturating_mul(86_400);
+        let expired_count = slots
+            .iter()
+            .filter(|s| {
+                s["active"] != true
+                    && s["orphaned"] != true
+                    && input
+                        .now_secs
+                        .saturating_sub(s["last_used"].as_u64().unwrap_or(input.now_secs))
+                        >= cutoff
+                    && (s["unpacked_profiles"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                        || s["packed_profiles"].as_array().is_some_and(|a| {
+                            a.iter().any(|p| {
+                                p.as_str()
+                                    .is_some_and(|name| name.ends_with("@incremental"))
+                            })
+                        }))
+            })
+            .count();
+        if expired_count > 0 {
+            findings.push(Finding {
+                id: "expired_incremental_buckets",
+                severity: "info",
+                category: "stale_state",
+                message: format!(
+                    "{expired_count} idle slot(s) have passed incremental_days ({inc_days}d) and may contain expired incremental caches."
+                ),
+                estimated_reclaim_bytes: 0,
+                auto_fixable: true,
+                suggested_command: Some("dyrust prune --apply".to_owned()),
+            });
+        }
+    }
+    let before_bytes = input.managed["before_bytes"].as_u64().unwrap_or(0);
+    let max_size = policy["max_size"].as_u64();
+    let quarantine_bytes = input.managed["quarantine_bytes"].as_u64().unwrap_or(0);
+    if max_size.is_some_and(|m| before_bytes > m) || quarantine_bytes > 0 {
+        let over = max_size.map_or(0, |m| before_bytes.saturating_sub(m));
+        findings.push(Finding {
+            id: "budget_or_quarantine_state",
+            severity: "warn",
+            category: "stale_state",
+            message: format!(
+                "Managed usage is {} (quarantine: {}).",
+                format_bytes(before_bytes),
+                format_bytes(quarantine_bytes),
+            ),
+            estimated_reclaim_bytes: over.saturating_add(quarantine_bytes),
+            auto_fixable: false,
+            suggested_command: Some("dyrust prune --apply".to_owned()),
+        });
+    }
+
+    if let Some(ref ver_text) = input.cargo_version
+        && let Some((major, minor)) = parse_cargo_version(ver_text)
+        && (major, minor) < (1, 91)
+    {
+        findings.push(Finding {
+            id: "cargo_too_old",
+            severity: "warn",
+            category: "environment",
+            message: format!("Cargo {major}.{minor} is older than 1.91; automatic managed build-dir requires Cargo 1.91+."),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("rustup update stable".to_owned()),
+        });
+    }
+    if input.build_dir_env_set {
+        findings.push(Finding {
+            id: "build_dir_override",
+            severity: "warn",
+            category: "environment",
+            message: "CARGO_BUILD_BUILD_DIR is set, overriding DyRust automatic management."
+                .to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some(if input.is_windows {
+                "Remove-Item Env:CARGO_BUILD_BUILD_DIR".to_owned()
+            } else {
+                "unset CARGO_BUILD_BUILD_DIR".to_owned()
+            }),
+        });
+    }
+    if let Some(ref wrapper) = input.rustc_wrapper {
+        findings.push(Finding {
+            id: "rustc_wrapper_present",
+            severity: "info",
+            category: "environment",
+            message: format!(
+                "RUSTC_WRAPPER={wrapper} is active alongside DyRust (complementary for compile caching)."
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: None,
+        });
+    }
+    if input.cargo_incremental_env.as_deref() == Some("0") {
+        findings.push(Finding {
+            id: "incremental_disabled",
+            severity: "info",
+            category: "environment",
+            message: "CARGO_INCREMENTAL=0 is set; DyRust skips incremental buckets on restore."
+                .to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: None,
+        });
+    }
+    if input.mode == Mode::Off {
+        findings.push(Finding {
+            id: "mode_off",
+            severity: "warn",
+            category: "environment",
+            message: "DYRUST_STORAGE_MODE is set to `off` (automatic management paused)."
+                .to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("DYRUST_STORAGE_MODE=auto".to_owned()),
+        });
+    }
+    if input.is_wsl && policy["host_volume"].is_null() {
+        findings.push(Finding {
+            id: "wsl_host_volume_unset",
+            severity: "info",
+            category: "environment",
+            message: "WSL detected without policy.host_volume configured.".to_owned(),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust policy --host-volume /mnt/c".to_owned()),
+        });
+    }
+    if input.is_windows && managed_exists && before_bytes > 0 {
+        findings.push(Finding {
+            id: "windows_defender_exclusion_tip",
+            severity: "info",
+            category: "environment",
+            message: format!(
+                "Excluding {} from Windows Defender real-time scanning can speed up builds and packing.",
+                input.managed_root.display()
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: None,
+        });
+    }
+
+    findings
+}
+
+pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
+    let start = Instant::now();
+    let actions = if apply {
+        store::apply_doctor_optimizations()?
+    } else {
+        Vec::new()
+    };
+    let settings = Settings::load()?;
+    let (managed, target, cargo_home, setup_state, cargo_version) = std::thread::scope(|s| {
+        let managed_h = s.spawn(|| store::inspect_readonly(&settings));
+        let target_h = s.spawn(|| crate::inspect_target(Vec::new(), None, false, 10));
+        let cargo_home_h = s.spawn(cargo_home::inspect);
+        let setup_h = s.spawn(setup::inspect_setup_state);
+        let ver_h = s.spawn(detect_cargo_version);
+        (
+            managed_h.join().expect("doctor store thread panicked"),
+            target_h.join().expect("doctor target thread panicked"),
+            cargo_home_h
+                .join()
+                .expect("doctor cargo_home thread panicked"),
+            setup_h.join().expect("doctor setup thread panicked"),
+            ver_h.join().expect("doctor cargo_version thread panicked"),
+        )
+    });
+    let managed = managed?;
+    let target = target?;
+    let cargo_home = cargo_home?;
+    let managed_root = PathBuf::from(managed["root"].as_str().unwrap_or_default());
+    let cargo_home_dir = cargo_home::cargo_home_dir();
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let backend = os_compress::detect_backend(&managed_root);
+
+    let input = DoctorInput {
+        managed_root: managed_root.clone(),
+        managed,
+        target,
+        cargo_home,
+        cargo_home_dir,
+        cargo_target_dir,
+        setup: setup_state,
+        cargo_version: cargo_version.clone(),
+        mode: settings.mode,
+        in_place_backend: backend.as_str(),
+        in_place_supported: backend.is_supported(),
+        build_dir_env_set: std::env::var_os("CARGO_BUILD_BUILD_DIR").is_some(),
+        rustc_wrapper: std::env::var("RUSTC_WRAPPER")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        cargo_incremental_env: std::env::var("CARGO_INCREMENTAL")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        is_wsl: detect_wsl(),
+        is_windows: cfg!(windows),
+        now_secs: now_secs(),
+    };
+    let findings = evaluate_findings(&input);
+    let warnings = findings.iter().filter(|f| f.severity == "warn").count();
+    let infos = findings.iter().filter(|f| f.severity == "info").count();
+    let auto_fixable_count = findings.iter().filter(|f| f.auto_fixable).count();
+    let est_reclaim: u64 = findings
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.estimated_reclaim_bytes));
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    let report = json!({
+        "applied": apply,
+        "actions": actions,
+        "managed_root": managed_root,
+        "cargo_version": cargo_version.unwrap_or_else(|| "unknown".to_owned()),
+        "in_place_backend": backend.as_str(),
+        "in_place_supported": backend.is_supported(),
+        "elapsed_ms": elapsed_ms,
+        "findings": findings,
+        "summary": {
+            "findings": findings.len(),
+            "warnings": warnings,
+            "infos": infos,
+            "auto_fixable": auto_fixable_count,
+            "estimated_reclaim_bytes": est_reclaim,
+        },
+    });
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", display::render_doctor(&report));
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cargo_version_handles_stable_nightly_and_invalid() {
+        assert_eq!(
+            parse_cargo_version("cargo 1.90.0 (abc 2025-01-01)"),
+            Some((1, 90))
+        );
+        assert_eq!(
+            parse_cargo_version("cargo 1.91.0 (abc 2025-02-01)"),
+            Some((1, 91))
+        );
+        assert_eq!(
+            parse_cargo_version("cargo 1.100.1-nightly (def 2026-11-05)"),
+            Some((1, 100))
+        );
+        assert_eq!(parse_cargo_version("not-cargo"), None);
+        assert_eq!(parse_cargo_version(""), None);
+    }
+
+    #[test]
+    fn same_volume_matches_current_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        assert_eq!(same_volume(&a, &b), Some(true));
+        #[cfg(windows)]
+        assert_eq!(
+            same_volume(Path::new(r"C:\a"), Path::new(r"D:\b")),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn evaluate_findings_covers_all_five_categories() {
+        let now = 1_800_000_000u64;
+        let input = DoctorInput {
+            managed_root: PathBuf::from(if cfg!(windows) {
+                r"C:\store\managed-v1"
+            } else {
+                "/tmp/store/managed-v1"
+            }),
+            managed: json!({
+                "exists": true,
+                "before_bytes": 25 * GIB,
+                "quarantine_bytes": 1024,
+                "free_before_bytes": 3 * GIB,
+                "policy": {
+                    "enabled": true,
+                    "max_size": 20 * GIB,
+                    "min_free_space": 2 * GIB,
+                    "incremental_days": 3,
+                    "background_pack": false,
+                    "background_pack_in_place": false,
+                },
+                "slots": [
+                    {
+                        "active": false,
+                        "archived": false,
+                        "orphaned": true,
+                        "bytes": 6 * MIB,
+                        "disk_bytes": 6 * MIB,
+                        "last_used": now - 10 * 86_400,
+                        "unpacked_profiles": ["debug"],
+                        "packed_profiles": []
+                    },
+                    {
+                        "active": false,
+                        "archived": false,
+                        "orphaned": false,
+                        "bytes": 8 * MIB,
+                        "disk_bytes": 8 * MIB,
+                        "last_used": now - 5 * 86_400,
+                        "unpacked_profiles": ["debug"],
+                        "packed_profiles": []
+                    }
+                ]
+            }),
+            target: Some(json!({
+                "unique_bytes": 200 * MIB,
+                "debuginfo_bytes": 120 * MIB,
+                "top_crates": [{ "name": "huge_crate" }],
+                "categories": {
+                    "cargo.incremental": { "bytes": 150 * MIB },
+                    "cargo.doc": { "bytes": 80 * MIB }
+                },
+                "roots": [{ "path": if cfg!(windows) { r"D:\proj\target" } else { "/tmp/proj/target" } }]
+            })),
+            cargo_home: Some(json!({
+                "registry_src_bytes": 10 * MIB,
+                "registry_src_disk_bytes": 10 * MIB,
+                "git_checkouts_bytes": 0,
+                "git_checkouts_disk_bytes": 0,
+            })),
+            cargo_home_dir: Some(PathBuf::from(if cfg!(windows) {
+                r"D:\cargo"
+            } else {
+                "/tmp/cargo"
+            })),
+            cargo_target_dir: Some(PathBuf::from(if cfg!(windows) {
+                r"D:\proj\target"
+            } else {
+                "/tmp/proj/target"
+            })),
+            setup: SetupState {
+                shell_target: "powershell",
+                shell_profile: None,
+                shell_hook_installed: false,
+                schedule_installed: false,
+            },
+            cargo_version: Some("cargo 1.90.0 (abc 2025-01-01)".to_owned()),
+            mode: Mode::Auto,
+            in_place_backend: "windows-wof-lzx",
+            in_place_supported: true,
+            build_dir_env_set: true,
+            rustc_wrapper: Some("sccache".to_owned()),
+            cargo_incremental_env: Some("0".to_owned()),
+            is_wsl: true,
+            is_windows: true,
+            now_secs: now,
+        };
+        let findings = evaluate_findings(&input);
+        let ids: Vec<&str> = findings.iter().map(|f| f.id).collect();
+        for expected in [
+            "debuginfo_bloat",
+            "incremental_or_doc_bloat",
+            "low_free_space",
+            "uncompressed_idle_slots",
+            "uncompressed_cargo_home",
+            "background_pack_disabled",
+            "shell_hook_missing",
+            "schedule_missing",
+            "orphaned_slots",
+            "expired_incremental_buckets",
+            "budget_or_quarantine_state",
+            "cargo_too_old",
+            "build_dir_override",
+            "rustc_wrapper_present",
+            "incremental_disabled",
+            "wsl_host_volume_unset",
+            "windows_defender_exclusion_tip",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+        #[cfg(windows)]
+        assert!(ids.contains(&"cross_volume_storage"));
+    }
+}

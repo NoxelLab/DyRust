@@ -4,7 +4,7 @@ With `v0.3.0`, DyRust delivers local single-machine disk reclamation (69–94%),
 
 This roadmap splits upcoming work into two horizons:
 
-- **`v0.4.0` (Local Experience Maximization)**: unchanged workspace crate seeding across worktrees, live cross-repo deduplication with `CARGO_HOME` transparent compression and full `on disk` visibility, and `dyrust doctor` diagnostics.
+- **`v0.4.0` (Implemented — Local Experience Maximization)**: unchanged workspace crate seeding across worktrees, live cross-repo deduplication with `CARGO_HOME` transparent compression and full `on disk` visibility, and `dyrust doctor` diagnostics.
 - **`Future (v1.0+)` (Remote CAS & CI ⇄ Local Seeding)**: incremental crate-level remote caching and bidirectional CI-to-local seeding.
 
 ## Guiding Principles
@@ -15,7 +15,7 @@ This roadmap splits upcoming work into two horizons:
 
 ---
 
-## v0.4.0 Plan
+## v0.4.0 Plan (Implemented)
 
 | Track | Goal | Primary KPIs |
 | --- | --- | --- |

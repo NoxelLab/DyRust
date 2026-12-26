@@ -61,6 +61,10 @@ pub(crate) struct Meta {
     pub seeded_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_lineage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_member_info: Vec<crate::metadata::WorkspaceMemberInfo>,
 }
 
 impl Meta {
@@ -80,6 +84,8 @@ impl Meta {
             workspace_members: Vec::new(),
             seeded_bytes: 0,
             toolchain_key: None,
+            repo_lineage: None,
+            workspace_member_info: Vec::new(),
         }
     }
 
@@ -162,6 +168,7 @@ pub(crate) struct CollectOpts<'a> {
     pub in_place: bool,
     pub in_place_fast: bool,
     pub include_target: bool,
+    pub include_cargo_home: bool,
     pub only_slot: Option<&'a str>,
     pub prune: bool,
     pub clear_pool: bool,
@@ -1556,6 +1563,13 @@ impl Store {
                     }
                 }
             }
+            if opts.in_place
+                && opts.include_cargo_home
+                && opts.only_slot.is_none()
+                && let Some(action) = cargo_home::compress_cache(opts.apply, opts.in_place_fast)?
+            {
+                plans.push(action);
+            }
         }
         if harvested && let Ok(updated_pool) = PoolIndex::load(&self.root) {
             report_pool_crates = updated_pool.crate_count();
@@ -1700,6 +1714,16 @@ impl Store {
             eprintln!("dyrust: budget cannot be met with idle targets alone");
         }
         let gc_deferred = result["gc_deferred"] == true;
+        if let Ok(rows) = self.inventories() {
+            let idle_slots: Vec<PathBuf> = rows
+                .into_iter()
+                .filter(|(p, m)| !m.running && Some(p.as_path()) != protected)
+                .map(|(p, _)| p)
+                .collect();
+            if idle_slots.len() >= 2 {
+                let _ = hot::dedup_live_slots(&idle_slots, &self.root.join(".dyrust-hot.lock"));
+            }
+        }
         if completed && !(gc_deferred && remaining > 0) {
             write_json(&self.root.join("last-auto.json"), &now_secs())?;
         }
@@ -1926,6 +1950,7 @@ struct PackUnlockedOpts<'a> {
     in_place: bool,
     in_place_fast: bool,
     include_target: bool,
+    include_cargo_home: bool,
     only_slot: Option<&'a str>,
     skip_slot: Option<&'a str>,
     host_volume_override: Option<PathBuf>,
@@ -1939,6 +1964,7 @@ struct ResolvedPackMode {
     in_place: bool,
     in_place_fast: bool,
     include_target: bool,
+    include_cargo_home: bool,
 }
 
 fn resolve_pack_mode(
@@ -1955,6 +1981,7 @@ fn resolve_pack_mode(
             in_place: false,
             in_place_fast: false,
             include_target: false,
+            include_cargo_home: false,
         }
     } else if cold_only {
         ResolvedPackMode {
@@ -1962,6 +1989,7 @@ fn resolve_pack_mode(
             in_place: false,
             in_place_fast: false,
             include_target: false,
+            include_cargo_home: false,
         }
     } else if in_place {
         ResolvedPackMode {
@@ -1969,6 +1997,7 @@ fn resolve_pack_mode(
             in_place: true,
             in_place_fast,
             include_target,
+            include_cargo_home: false,
         }
     } else if os_compress::detect_backend(root).is_supported() {
         ResolvedPackMode {
@@ -1976,6 +2005,7 @@ fn resolve_pack_mode(
             in_place: true,
             in_place_fast: false,
             include_target: true,
+            include_cargo_home: true,
         }
     } else {
         ResolvedPackMode {
@@ -1983,6 +2013,7 @@ fn resolve_pack_mode(
             in_place: false,
             in_place_fast: false,
             include_target: false,
+            include_cargo_home: false,
         }
     }
 }
@@ -2390,6 +2421,48 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             }
         }
     }
+    let should_dedup_live =
+        opts.only_slot.is_none() && (opts.in_place || opts.cold_only || opts.min_age_days > 0);
+    if should_dedup_live
+        && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
+    {
+        let idle_slots: Vec<PathBuf> = Store::open()
+            .ok()
+            .and_then(|mut s| {
+                s.apply_default_policy();
+                if opts.require_enabled && !s.policy.enabled {
+                    return None;
+                }
+                s.inventories().ok().map(|list| {
+                    list.into_iter()
+                        .filter(|(p, m)| {
+                            let slot_name = p.file_name().and_then(|n| n.to_str());
+                            !m.running && opts.skip_slot.is_none_or(|s| slot_name != Some(s))
+                        })
+                        .map(|(p, _)| p)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        if idle_slots.len() >= 2
+            && let Ok((dedup_stats, touched_slots)) =
+                hot::dedup_live_slots(&idle_slots, &root.join(".dyrust-hot.lock"))
+        {
+            if dedup_stats.files_deduplicated > 0 {
+                plans.push(json!({
+                    "action": "dedup_live",
+                    "path": root.join("slots"),
+                    "files_deduplicated": dedup_stats.files_deduplicated,
+                    "reflinked": dedup_stats.reflinked,
+                    "hardlinked": dedup_stats.hardlinked,
+                    "bytes": dedup_stats.saved_bytes,
+                }));
+            }
+            if opts.in_place && in_place_backend.is_supported() && dedup_stats.hardlinked > 0 {
+                shared_primary_slots.extend(touched_slots);
+            }
+        }
+    }
     if opts.in_place
         && in_place_backend.is_supported()
         && !shared_primary_slots.is_empty()
@@ -2471,6 +2544,14 @@ fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome
             plans.push(action);
         }
     }
+    if opts.in_place
+        && opts.include_cargo_home
+        && opts.only_slot.is_none()
+        && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
+        && let Some(action) = cargo_home::compress_cache(true, opts.in_place_fast)?
+    {
+        plans.push(action);
+    }
     drop(gc_shared);
 
     if !replaced_by_slot.is_empty() {
@@ -2508,6 +2589,7 @@ fn execute_pack_apply(opts: PackApplyOpts<'_>) -> Result<(PathBuf, Value)> {
         in_place: mode.in_place,
         in_place_fast: mode.in_place_fast,
         include_target: mode.include_target,
+        include_cargo_home: mode.include_cargo_home,
         only_slot: opts.only_slot,
         skip_slot: None,
         host_volume_override: None,
@@ -2540,6 +2622,213 @@ fn merge_cargo_cache_report(report: &mut Value, cache: Value) {
         actions.extend(cache_actions.iter().cloned());
     }
     report["cargo_cache"] = cache;
+}
+
+pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
+    if uninitialized_root()?.is_some() {
+        return Ok(Vec::new());
+    }
+    let init = Store::open()?;
+    let gc_path = init.gc_lock.clone();
+    drop(init);
+    let _gc_guard = open_lock(&gc_path)?;
+    let mut store = Store::open()?;
+    store.apply_default_policy();
+
+    let slots = store.inventories()?;
+    let mut refs = BTreeMap::<String, usize>::new();
+    let pool = PoolIndex::load(&store.root).unwrap_or_default();
+    for item in pool.profiles.values().flat_map(BTreeMap::values) {
+        for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
+            *refs.entry(e.hash.clone()).or_default() += 1;
+        }
+    }
+    let mut live_ids = HashSet::<scan::Id>::new();
+    let mut live_inode_refs = HashMap::<scan::Id, (u64, usize)>::new();
+    let mut idle: Vec<IdleSlot<'_>> = Vec::new();
+    for (path, meta) in &slots {
+        let has_archive = path.join("archive.json").try_exists()?;
+        let archive = if has_archive {
+            Some(SlotArchive::read(path)?)
+        } else {
+            None
+        };
+        for item in archive
+            .iter()
+            .flat_map(|a| a.buckets.values())
+            .flat_map(|b| b.entries.values())
+            .filter(|e| !e.hash.is_empty())
+        {
+            *refs.entry(item.hash.clone()).or_default() += 1;
+        }
+        let slot_busy = meta.running || is_lock_held(&path.join("lease.lock"));
+        if slot_busy {
+            continue;
+        }
+        let size_report = pack::size_pair_with_inodes(&path.join("target"), &mut live_ids)?;
+        for (id, len) in &size_report.inodes {
+            #[cfg(not(any(unix, windows)))]
+            let key = id.clone();
+            #[cfg(any(unix, windows))]
+            let key = *id;
+            let entry = live_inode_refs.entry(key).or_insert((*len, 0));
+            entry.1 += 1;
+        }
+        let unpacked_bytes = size_report.slot_logical;
+        let archived = has_archive && unpacked_bytes == 0;
+        let orphaned = project_missing(&meta.project);
+        idle.push(IdleSlot {
+            path,
+            meta,
+            size: unpacked_bytes,
+            archived,
+            orphaned,
+            archive,
+            inodes: size_report.inodes,
+        });
+    }
+
+    let mut plans = Vec::new();
+    let mut removed = HashSet::new();
+    for slot in &idle {
+        if !slot.orphaned {
+            continue;
+        }
+        let mut state = EvictState {
+            apply: true,
+            apply_objects: true,
+            refs: &mut refs,
+            live_inode_refs: &mut live_inode_refs,
+            plans: &mut plans,
+        };
+        let _ = store.evict_slot(slot, "evict_orphan", &mut state)?;
+        removed.insert(slot.path);
+    }
+    for slot in &mut idle {
+        if removed.contains(slot.path) || !slot.meta.expired(store.policy.incremental_days) {
+            continue;
+        }
+        if !slot.archived {
+            let target = slot.path.join("target");
+            let mut removed_inc = false;
+            for path in incremental(&target)? {
+                let mut inc_seen = HashSet::new();
+                let inc_report = pack::size_pair_with_inodes(&path, &mut inc_seen)?;
+                if inc_report.slot_logical == 0 {
+                    continue;
+                }
+                plans.push(json!({
+                    "action": "incremental",
+                    "path": path,
+                    "bytes": inc_report.slot_logical,
+                }));
+                remove_dir_all_safe(&path)?;
+                removed_inc = true;
+            }
+            if removed_inc {
+                refresh_slot_bytes(slot.path);
+            }
+        }
+        let _ = store.prune_archived_incrementals(slot, true, true, &mut refs, &mut plans)?;
+    }
+    for item in fs::read_dir(&store.objects)? {
+        let path = item?.path();
+        if let Some(k) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_key(s))
+            && !refs.contains_key(k)
+        {
+            let _ = remove_orphan_object(&path, true, &mut plans)?;
+        }
+    }
+    Ok(plans)
+}
+
+pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
+    let mut actions = Vec::new();
+    let disabled = is_policy_disabled_readonly()?;
+    if !disabled {
+        let mut store = Store::open()?;
+        store.apply_default_policy();
+        if !store.policy.background_pack && !store.policy.background_pack_in_place {
+            let empty_limits = crate::Limits {
+                max_size: None,
+                min_free_space: None,
+                inactive_days: None,
+                incremental_days: None,
+                cold_days: None,
+                host_volume: None,
+                pool_max_size: None,
+                hot_max_size: None,
+            };
+            apply_policy_limits(
+                &mut store.policy,
+                store.configured,
+                empty_limits,
+                Some(BackgroundPackMode::InPlace),
+            )?;
+            write_json_atomic(&store.root.join("policy.json"), &store.policy, true)?;
+            actions.push(json!({
+                "action": "enable_background_policy",
+                "mode": "in_place",
+                "path": store.root.join("policy.json"),
+            }));
+        }
+    }
+    actions.extend(reclaim_orphans_and_expired_incrementals()?);
+    if uninitialized_root()?.is_none() {
+        let init = Store::open()?;
+        let root = init.root.clone();
+        let gc_lock_path = init.gc_lock.clone();
+        let backend = os_compress::detect_backend(&root);
+        if backend.is_supported() {
+            drop(init);
+            let outcome = pack_slots_unlocked(PackUnlockedOpts {
+                gc_lock_path: &gc_lock_path,
+                min_age_days: 0,
+                cold_only: false,
+                in_place: true,
+                in_place_fast: false,
+                include_target: true,
+                include_cargo_home: true,
+                only_slot: None,
+                skip_slot: None,
+                host_volume_override: None,
+                pool_max_size_override: None,
+                require_enabled: true,
+            })?;
+            actions.extend(outcome.plans);
+        } else if !disabled {
+            let idle_slots: Vec<PathBuf> = init
+                .inventories()?
+                .into_iter()
+                .filter(|(_, m)| !m.running)
+                .map(|(p, _)| p)
+                .collect();
+            drop(init);
+            if idle_slots.len() >= 2
+                && let Ok((dedup_stats, _)) =
+                    hot::dedup_live_slots(&idle_slots, &root.join(".dyrust-hot.lock"))
+                && dedup_stats.files_deduplicated > 0
+            {
+                actions.push(json!({
+                    "action": "dedup_live",
+                    "path": root.join("slots"),
+                    "files_deduplicated": dedup_stats.files_deduplicated,
+                    "reflinked": dedup_stats.reflinked,
+                    "hardlinked": dedup_stats.hardlinked,
+                    "bytes": dedup_stats.saved_bytes,
+                }));
+            }
+        }
+    } else if let Some(home) = cargo_home::cargo_home_dir()
+        && os_compress::detect_backend(&home).is_supported()
+        && let Some(action) = cargo_home::compress_cache(true, false)?
+    {
+        actions.push(action);
+    }
+    Ok(actions)
 }
 
 pub(crate) fn execute(command: CommandKind) -> Result<i32> {
@@ -2813,6 +3102,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     in_place: mode.in_place,
                     in_place_fast: mode.in_place_fast,
                     include_target: mode.include_target,
+                    include_cargo_home: mode.include_cargo_home,
                     only_slot: slot_id.as_deref(),
                     ..Default::default()
                 })?,
@@ -2881,6 +3171,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                         in_place: false,
                         in_place_fast: false,
                         include_target: false,
+                        include_cargo_home: false,
                         only_slot: None,
                         skip_slot: protect_slot.as_deref(),
                         host_volume_override: host_volume,
