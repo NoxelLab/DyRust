@@ -150,7 +150,7 @@ class StorageAutoTests(unittest.TestCase):
                 self.assertEqual("benchmark edit" in (root / "lib.rs").read_text(),
                                  calls.count((cmd[0], cmd[1])) >= 4)
             else:
-                self.assertEqual(cmd[1:], ["pack", "--apply", "--json"])
+                self.assertEqual(cmd[1:], ["pack", "--archive", "--apply", "--json"])
             calls.append((cmd[0], cmd[1]))
             return OUTPUT, {"peak_bytes": 100, "end_bytes": len(calls)}
 

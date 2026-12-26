@@ -84,7 +84,7 @@ Scan existing projects across a directory and optionally adopt idle intermediate
 
 ```sh
 dyrust scan ~/Projects
-dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7
 dyrust scan ~/Projects --pack --min-age-days 7 --apply
 ```
 
@@ -98,24 +98,22 @@ dyrust nextest run --profile ci
 
 Handled subcommands include `build`, `check`, `test`, `run`, `clippy`, `bench`, `doc`, `clean`, `nextest`, `hack`, `zigbuild`, `miri`, and `expand`.
 
-Packing streams files in a single pass through SHA-256 and zstd level 1, splitting `<profile>@incremental` from main profile buckets so you can run `dyrust pack --cold-only --apply` to compress only incremental caches and docs while keeping `deps/` live. Restoring unpacks only the requested profile (`debug`, `release`, `doc`, or `<triple>/<profile>`) and skips expired incremental caches automatically. `index.json` skips re-hashing and re-compressing when the cached CAS blob is still present (such as when shared across slots or the global pool) using a fast header check.
+`dyrust pack --apply` automatically chooses the fastest optimal strategy for the filesystem: OS transparent in-place compression including referenced `target/` directories on NTFS (LZX), APFS (HFS), and Btrfs (zstd), or CAS zstd archiving on other filesystems (such as ext4). Pass `--archive` to force CAS archiving (single-pass SHA-256 + zstd level 1, splitting `<profile>@incremental` from main profile buckets). Restoring unpacks only the requested profile (`debug`, `release`, `doc`, or `<triple>/<profile>`) and skips expired incremental caches automatically. `index.json` skips re-hashing and re-compressing when the cached CAS blob is still present (such as when shared across slots or the global pool) using a fast header check.
 
 Safe external crates (excluding workspace members and build-script crates) are harvested into a bounded shared crate pool tagged by `rustc` / environment fingerprint so unrelated projects and existing slots after `Cargo.lock` updates can reuse matching artifacts — via zero-copy CoW reflink (`fclonefileat` / `FICLONE`) on APFS, Btrfs, and XFS when available. Packing runs outside the global storage lock so background compression does not block other workspaces. Deleted workspaces are flagged as orphaned for immediate eviction on `prune`.
 
 Pack idle slots, enforce limits, clean `CARGO_HOME` caches, or view and change the policy:
 
 ```sh
-dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
-dyrust pack --cold-only --apply
-dyrust pack --in-place --apply
-dyrust pack --in-place --in-place-fast --include-target --apply
+dyrust pack --archive --apply
 dyrust pack --apply --background
 
-dyrust prune --max-size 20GiB --dry-run
-dyrust prune --cargo-cache --dry-run
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --hot-max-size 512MiB --background-pack
-dyrust policy --background-pack-in-place
+dyrust prune --max-size 20GiB
+dyrust prune --cargo-cache
+dyrust policy --max-size 20GiB --min-free-space 5GiB --inactive-days 30 --background
+dyrust policy --sync
 dyrust policy
 ```
 
@@ -148,26 +146,22 @@ When `CI` is set, the mode defaults to `off` unless `DYRUST_STORAGE_MODE` is exp
 Print a shell hook or `rust-analyzer` snippet, or install/uninstall it directly with `--install` / `--uninstall`:
 
 ```sh
-dyrust setup powershell --install
-dyrust setup bash --install
-dyrust setup zsh --install
-dyrust setup fish --install
-dyrust setup nushell --install
+dyrust setup --install
 dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-Pass `--path <file>` to target a custom config file. Use `DYRUST_STORAGE_SLOT` (for example `editor` or `terminal`) to keep concurrent tools on separate intermediate directories.
+When `[TARGET]` is omitted, `setup` auto-detects the current shell (`powershell`, `bash`, `zsh`, `fish`, or `nushell`); you can still pass a shell name explicitly. Pass `--path <file>` to target a custom config file. Use `DYRUST_STORAGE_SLOT` (for example `editor` or `terminal`) to keep concurrent tools on separate intermediate directories.
 
 ## Uninstall
 
 Remove installed hooks or editor settings, preview all managed storage, and delete idle slots:
 
 ```sh
-dyrust setup bash --uninstall
+dyrust setup --uninstall
 dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
-dyrust prune --all --dry-run
+dyrust prune --all
 dyrust prune --all --apply
 cargo uninstall dyrust
 ```

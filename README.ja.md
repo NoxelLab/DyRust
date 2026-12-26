@@ -84,7 +84,7 @@ dyrust status --duplicates
 
 ```sh
 dyrust scan ~/Projects
-dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7
 dyrust scan ~/Projects --pack --min-age-days 7 --apply
 ```
 
@@ -98,24 +98,22 @@ dyrust nextest run --profile ci
 
 対応サブコマンドは `build` / `check` / `test` / `run` / `clippy` / `bench` / `doc` / `clean` / `nextest` / `hack` / `zigbuild` / `miri` / `expand` です。
 
-圧縮は SHA-256 と zstd level 1 のシングルパス処理で行い、`<profile>@incremental` を本体から分離します。`dyrust pack --cold-only --apply` なら `deps/` を残したまま `incremental` と `doc` だけを先に圧縮でき、復元時は必要なプロファイルだけを展開して期限切れの `incremental` はスキップします。`index.json` は CAS ブロブが残っている場合（他スロットや共有プール参照中）に高速ヘッダ確認で再ハッシュ・再圧縮をスキップします。
+`dyrust pack --apply` はファイルシステムに応じて最速・最適な方式を自動選択します（NTFS=LZX / APFS=HFS / Btrfs=zstd の透過インプレース圧縮＋参照先 `target/` 圧縮、ext4 等は CAS zstd アーカイブ）。明示的に CAS 圧縮したい場合は `--archive` を指定します（SHA-256 と zstd level 1 のシングルパス処理で `<profile>@incremental` を分離し、復元時は必要なプロファイルだけを展開して期限切れの `incremental` はスキップします）。`index.json` は CAS ブロブが残っている場合（他スロットや共有プール参照中）に高速ヘッダ確認で再ハッシュ・再圧縮をスキップします。
 
 安全な外部クレート（ワークスペース本体とビルドスクリプト付きクレートを除外）は `rustc` / 環境フィンガープリント付きで上限付きグローバル共有プールへ収集され、別リポジトリや `Cargo.lock` 更新後の既存スロットからも一致する成果物だけを再利用できます。APFS / Btrfs / XFS ではゼロコピーの CoW Reflink（`fclonefileat` / `FICLONE`）で投影します。圧縮処理はグローバルロック外で実行されるため、裏パック中も別ワークスペースのビルドや `status` をブロックしません。削除済みワークスペースは孤立スロットとして `prune` 時に優先回収されます。
 
 休眠スロットの圧縮、容量上限の設定、`CARGO_HOME` キャッシュ整理、ポリシーの確認・変更:
 
 ```sh
-dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
-dyrust pack --cold-only --apply
-dyrust pack --in-place --apply
-dyrust pack --in-place --in-place-fast --include-target --apply
+dyrust pack --archive --apply
 dyrust pack --apply --background
 
-dyrust prune --max-size 20GiB --dry-run
-dyrust prune --cargo-cache --dry-run
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --hot-max-size 512MiB --background-pack
-dyrust policy --background-pack-in-place
+dyrust prune --max-size 20GiB
+dyrust prune --cargo-cache
+dyrust policy --max-size 20GiB --min-free-space 5GiB --inactive-days 30 --background
+dyrust policy --sync
 dyrust policy
 ```
 
@@ -148,26 +146,22 @@ dyrust policy
 スニペット出力に加え、`--install` / `--uninstall` でシェルプロファイルや VS Code 設定ファイルへ安全に追記・撤去できます。
 
 ```sh
-dyrust setup powershell --install
-dyrust setup bash --install
-dyrust setup zsh --install
-dyrust setup fish --install
-dyrust setup nushell --install
+dyrust setup --install
 dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-任意のファイルを指定したい場合は `--path <file>` を付けます。エディタや複数ターミナルを並行して使う場合は、`DYRUST_STORAGE_SLOT`（例: `editor`、`terminal`）で中間生成物のスロットを分けられます。
+ターゲットを省略すると現在のシェル（`powershell` / `bash` / `zsh` / `fish` / `nushell`）を自動判定します（明示指定も可能）。任意のファイルを指定したい場合は `--path <file>` を付けます。エディタや複数ターミナルを並行して使う場合は、`DYRUST_STORAGE_SLOT`（例: `editor`、`terminal`）で中間生成物のスロットを分けられます。
 
 ## アンインストール
 
 導入したフックやエディタ設定を外し、管理領域の休眠スロットを削除してアンインストールします。
 
 ```sh
-dyrust setup bash --uninstall
+dyrust setup --uninstall
 dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
-dyrust prune --all --dry-run
+dyrust prune --all
 dyrust prune --all --apply
 cargo uninstall dyrust
 ```

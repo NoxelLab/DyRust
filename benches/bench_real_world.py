@@ -477,6 +477,8 @@ def pack_cmd(binary: str, cwd: Path, env: dict, *, in_place: bool = False) -> tu
     cmd = [binary, "pack", "--apply", "--json"]
     if in_place:
         cmd.insert(2, "--in-place")
+    else:
+        cmd.insert(2, "--archive")
     ms, out, _ = run_cmd(cmd, cwd, env)
     return ms, json.loads(out)
 

@@ -52,7 +52,7 @@ Resolved `cargo metadata` results are cached under `managed-v1/meta-cache` and i
 
 ```sh
 dyrust scan ~/Projects
-dyrust scan ~/Projects --max-depth 6 --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7
 dyrust scan ~/Projects --pack --min-age-days 7 --apply
 ```
 
@@ -64,7 +64,7 @@ With `--pack --apply`, DyRust compresses intermediate directories (`deps`, `.fin
 
 Archives use version 2 (`archive.json`), storing separate buckets for `debug`, `release`, `doc`, `<triple>/<profile>`, `<profile>@incremental`, and root metadata files (`_root`).
 
-- **Hot/cold split**: `incremental/` directories are archived separately as `<profile>@incremental` before their parent profile bucket. Run `dyrust pack --cold-only --apply` to compress only incremental caches and docs while keeping `deps/` live. During restore, expired `@incremental` buckets (older than `incremental_days`) are dropped instead of decompressed.
+- **Hot/cold split**: `incremental/` directories are archived separately as `<profile>@incremental` before their parent profile bucket. With the hidden `--cold-only` flag, DyRust compresses only incremental caches and docs while keeping `deps/` live. During restore, expired `@incremental` buckets (older than `incremental_days`) are dropped instead of decompressed.
 - **Partial restore**: `dyrust test` or `dyrust build` restores only the matching profile bucket (leaving `release` or `doc` compressed). `dyrust build --release` restores `release`, `dyrust doc` includes `doc` (without `incremental`), and `dyrust clean` (unscoped) drops archived buckets without decompressing them.
 - **Per-bucket commit & differential re-packing**: During packing, each bucket is committed durably to `archive.json` and removed from the live target directory before proceeding to the next bucket, reducing peak temporary disk usage. `index.json` caches `(size, mtime, hash)` per bucket; unchanged files older than the racy-clean margin (2 seconds) skip re-reading and re-compressing when the cached CAS blob is still present (such as when shared across slots or the global pool) using a fast header check. Changed or new files are streamed in a single pass with SHA-256 hashing and zstd level 1 compression (up to 8 worker threads).
 
@@ -80,24 +80,20 @@ Archives use version 2 (`archive.json`), storing separate buckets for `debug`, `
 Print a snippet or install/uninstall it directly:
 
 ```sh
-dyrust setup powershell --install
-dyrust setup bash --install
-dyrust setup zsh --install
-dyrust setup fish --install
-dyrust setup nushell --install
+dyrust setup --install
 dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-Shell hooks use `# >>> dyrust setup >>>` / `# <<< dyrust setup <<<` markers and update idempotently. `dyrust setup ide --install` merges the `rust-analyzer` override keys into VS Code's `settings.json` (strict JSON only; JSONC files with comments are left untouched). `dyrust setup schedule --install` registers a daily maintenance job (`schtasks` on Windows, `systemd --user` timer on Linux, `launchd` LaunchAgent on macOS) running `dyrust prune --apply --if-enabled` so disabled stores remain untouched. Pass `--path <file>` to choose a custom destination (or write unit/XML definitions without touching the OS scheduler).
+Omitting `[TARGET]` auto-detects the current shell (`powershell`, `bash`, `zsh`, `fish`, or `nushell`); explicit shell targets remain supported. Shell hooks use `# >>> dyrust setup >>>` / `# <<< dyrust setup <<<` markers and update idempotently. `dyrust setup ide --install` merges the `rust-analyzer` override keys into VS Code's `settings.json` (strict JSON only; JSONC files with comments are left untouched). `dyrust setup schedule --install` registers a daily maintenance job (`schtasks` on Windows, `systemd --user` timer on Linux, `launchd` LaunchAgent on macOS) running `dyrust prune --apply --if-enabled` so disabled stores remain untouched. Pass `--path <file>` to choose a custom destination (or write unit/XML definitions without touching the OS scheduler).
 
 ## Background packing
 
-Pass `--background` to `dyrust pack --apply` to launch a detached low-priority worker instead of blocking the terminal, or persist `--background-pack` in policy (`--sync-pack` restores synchronous packing) so post-test packing under `compact` and non-urgent maintenance run asynchronously. Alternatively, `--background-pack-in-place` runs OS transparent in-place compression in a detached worker after successful non-`clean` builds/tests while keeping artifacts immediately usable. Background maintenance passes `--protect-slot` so the just-finished slot is not evicted or packed prematurely. Compression executes outside the global storage lock while holding a shared GC lock (`.dyrust-gc.lock`) and per-slot `lease.lock`, so other workspaces can build or run `dyrust status` concurrently while `prune --apply` stays synchronized with object reclamation. Urgent low-free-space maintenance still runs synchronously.
+Pass `--background` to `dyrust pack --apply` to launch a detached low-priority worker instead of blocking the terminal, or persist `dyrust policy --background` (`--sync` restores synchronous packing) so post-build/test compression runs asynchronously: OS transparent in-place compression (including referenced `target/` directories) on supported filesystems, with automatic fallback to CAS background packing on unsupported filesystems such as ext4. Background maintenance passes `--protect-slot` so the just-finished slot is not evicted or packed prematurely. Compression executes outside the global storage lock while holding a shared GC lock (`.dyrust-gc.lock`) and per-slot `lease.lock`, so other workspaces can build or run `dyrust status` concurrently while `prune --apply` stays synchronized with object reclamation. Urgent low-free-space maintenance still runs synchronously.
 
 ## Packing after passing tests (`compact`)
 
-Under `compact`, a passing `cargo test` packs its live profile buckets (synchronously when no other managed build is active, or asynchronously per slot via `lease.lock` when `--background-pack` is enabled) when free space covers the estimated packing scratch space (`size + 1 MiB` for `size <= 4 MiB`, otherwise `size / 2 + 16 MiB`, without subtracting `min_free_space` so low-space volumes can still compress). Packing is skipped for failing tests and invocations passing `--no-run`, `--message-format`, `--timings`, `--unit-graph`, or `--build-plan`.
+Under `compact`, a passing `cargo test` packs its live profile buckets (synchronously when no other managed build is active, or asynchronously per slot via `lease.lock` when `dyrust policy --background` is enabled) when free space covers the estimated packing scratch space (`size + 1 MiB` for `size <= 4 MiB`, otherwise `size / 2 + 16 MiB`, without subtracting `min_free_space` so low-space volumes can still compress). Packing is skipped for failing tests and invocations passing `--no-run`, `--message-format`, `--timings`, `--unit-graph`, or `--build-plan`.
 
 ## Lean test builds (`lean`)
 
@@ -109,7 +105,7 @@ It is skipped when `--release`, `--profile`, or `-r` is passed, when any of `--n
 
 ```sh
 dyrust status
-dyrust status --duplicates --limit 20
+dyrust status --duplicates
 dyrust status --target-dir ../a/target --target-dir ../b/target --json
 ```
 
@@ -118,23 +114,25 @@ dyrust status --target-dir ../a/target --target-dir ../b/target --json
 To reclaim regenerable `CARGO_HOME` caches (`registry/cache`, `registry/src`, `git/checkouts` only; `bin/` and `config.toml` are untouched):
 
 ```sh
-dyrust prune --cargo-cache --dry-run
+dyrust prune --cargo-cache
 dyrust prune --cargo-cache --apply
 ```
 
 ## Policy and reclamation
 
-Without a saved `policy.json`, DyRust applies built-in defaults: `20 GiB` max size, `2 GiB` minimum free space, `3` days for incremental caches, `7` days for packing, and `30` days for full eviction. `--hot-max-size` caps `managed-v1/hot/` independently of `--pool-max-size`.
+Without a saved `policy.json`, DyRust applies built-in defaults: `20 GiB` max size, `2 GiB` minimum free space, `3` days for incremental caches, `7` days for packing, and `30` days for full eviction.
 
 ```sh
 dyrust policy
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30
+dyrust policy --max-size 20GiB --min-free-space 5GiB --inactive-days 30
+dyrust policy --background
+dyrust policy --sync
 dyrust policy --disable
 dyrust policy --reset
 
-dyrust prune --max-size 20GiB --dry-run
+dyrust prune --max-size 20GiB
 dyrust prune --max-size 20GiB --apply
-dyrust prune --all --dry-run
+dyrust prune --all
 dyrust prune --all --apply
 ```
 
@@ -160,13 +158,23 @@ Files are keyed by uncompressed SHA-256 and shared across slots inside `objects/
 
 ## OS transparent in-place compression
 
-Run `dyrust pack --in-place --apply` to compress idle managed targets transparently with zero unpack wait (also applied automatically to live profiles during `pack --cold-only --apply`):
+`dyrust pack --apply` automatically uses OS transparent in-place compression (including referenced final Cargo `target/` directories) on supported filesystems, falling back to CAS zstd archiving on unsupported ones. Pass `--archive` to force CAS archiving instead:
 
-- **Windows (NTFS)**: Uses WOF external backing (`LZX` by default, or faster `XPRESS16K` with `--in-place-fast`).
+- **Windows (NTFS)**: Uses WOF external backing (`LZX` by default, or faster `XPRESS16K` with hidden `--in-place --in-place-fast`).
 - **Linux (Btrfs)**: Uses `BTRFS_IOC_DEFRAG_RANGE` with `zstd`.
 - **macOS (APFS)**: Uses `/usr/bin/ditto --hfsCompression` with post-compression identity/link re-verification and `mtime` restoration before atomic replace (including staged replacement for hardlinks shared within the locked set).
 
-Pass `--include-target` together with `--in-place` to also compress idle final Cargo `target/` directories referenced by managed slots. DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`) together with matching idle slot leases so same-volume hardlinked binaries/PDBs and cross-slot seeded crates compress without breaking links, skips symlinks and files still linked to unlocked roots, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems are skipped safely.
+When compressing referenced final Cargo `target/` directories, DyRust coordinates Cargo locks (including custom profiles and Cargo 1.91+ `.cargo-artifact-lock`) together with matching idle slot leases so same-volume hardlinked binaries/PDBs and cross-slot seeded crates compress without breaking links, skips symlinks and files still linked to unlocked roots, respects `min_age_days` for shared `CARGO_TARGET_DIR` paths, and excludes directories overlapping the managed store. Unsupported filesystems fall back safely.
+
+## Advanced / legacy compatibility flags (hidden)
+
+The following flags remain accepted for backward compatibility and fine-grained tuning, though omitted from `--help` so the default CLI stays minimal:
+
+- `pack`: `--dry-run`, `--cold-only`, `--in-place`, `--in-place-fast`, `--include-target`
+- `policy`: `--incremental-days`, `--cold-days`, `--host-volume`, `--pool-max-size`, `--hot-max-size`, `--background-pack`, `--background-pack-in-place`, `--sync-pack` (alias of `--sync`)
+- `prune`: `--dry-run`, `--min-free-space`, `--incremental-days`, `--cold-days`, `--host-volume`, `--pool-max-size`, `--hot-max-size`, `--if-enabled`
+- `scan`: `--max-depth`, `--dry-run`
+- `status`: `--limit`
 
 ## Build-dir layouts and incremental handling
 
@@ -178,9 +186,9 @@ Pass `--include-target` together with `--in-place` to also compress idle final C
 
 | Workload | Suggested setup |
 | --- | --- |
-| Single active repository | `auto` (default) + occasional `dyrust pack --cold-only --apply` to compress incremental/doc caches without delaying builds, or `lean` if full test debuginfo is not needed. |
-| Multiple worktrees / repositories | `auto` + `dyrust policy --background-pack` + `dyrust setup schedule --install` so idle slots deduplicate and compress in the background while active slots share crates via seeding/pool. |
-| Very tight disk (latency acceptable) | `compact` (optionally with `--background-pack`) to pack each passing `cargo test` run immediately. |
+| Single active repository | `auto` (default) + occasional `dyrust pack --apply` to compress idle targets (and referenced `target/` dirs) transparently with zero unpack wait, or `lean` if full test debuginfo is not needed. |
+| Multiple worktrees / repositories | `auto` + `dyrust policy --background` + `dyrust setup schedule --install` so idle slots compress in the background while active slots share crates via seeding/pool. |
+| Very tight disk (latency acceptable) | `compact` (optionally with `--background`) to pack each passing `cargo test` run immediately. |
 | CI / custom `build-dir` | `off` (default automatically when `CI` is truthy and `DYRUST_STORAGE_MODE` is unset). |
 
 ## Troubleshooting

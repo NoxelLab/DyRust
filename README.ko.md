@@ -84,7 +84,7 @@ dyrust status --duplicates
 
 ```sh
 dyrust scan ~/Projects
-dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7
 dyrust scan ~/Projects --pack --min-age-days 7 --apply
 ```
 
@@ -98,24 +98,22 @@ dyrust nextest run --profile ci
 
 지원하는 하위 명령은 `build`, `check`, `test`, `run`, `clippy`, `bench`, `doc`, `clean`, `nextest`, `hack`, `zigbuild`, `miri`, `expand`입니다.
 
-압축은 단일 패스 SHA-256과 zstd level 1로 수행하며 `<profile>@incremental`을 본 프로파일에서 분리합니다. `dyrust pack --cold-only --apply`로 `deps/`를 유지한 채 `incremental`과 `doc`만 먼저 압축할 수 있으며, 복원 시 요청한 프로파일만 해제하고 만료된 증분 캐시는 건너뜁니다. CAS 블롭이 남아 있는 경우(다른 슬롯·공유 풀 참조 중) `index.json`이 빠른 헤더 검증으로 재해싱과 재압축을 생략합니다.
+`dyrust pack --apply`는 파일시스템에 따라 가장 빠르고 최적의 방식을 자동 선택합니다(NTFS=LZX, APFS=HFS, Btrfs=zstd 투명 제자리 압축 + 참조된 `target/` 압축, ext4 등은 CAS zstd 아카이브로 자동 폴백). CAS 아카이브를 명시적으로 강제하려면 `--archive`를 지정하세요(단일 패스 SHA-256 + zstd level 1, `<profile>@incremental` 분리, 복원 시 필요한 프로파일만 해제하고 만료된 증분 캐시는 건너뜀). CAS 블롭이 남아 있는 경우(다른 슬롯·공유 풀 참조 중) `index.json`이 빠른 헤더 검증으로 재해싱과 재압축을 생략합니다.
 
 안전한 외부 의존성(워크스페이스 멤버 및 빌드 스크립트 포함 크레이트 제외)은 `rustc` / 환경 핑거프린트와 함께 용량 제한이 있는 전역 공유 풀에 수집되어 다른 프로젝트나 `Cargo.lock` 변경 후 기존 슬롯에서 일치하는 아티팩트만 재사용하며, APFS / Btrfs / XFS에서는 제로 카피 CoW Reflink(`fclonefileat` / `FICLONE`)를 우선 사용합니다. 압축 단계는 전역 락 밖에서 실행되어 백그라운드 압축 중에도 다른 작업 공간을 막지 않습니다. 삭제된 작업 공간은 `prune` 시 우선 회수됩니다.
 
 유휴 슬롯 압축, 용량 제한 설정, `CARGO_HOME` 캐시 정리, 정책 확인·변경:
 
 ```sh
-dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
-dyrust pack --cold-only --apply
-dyrust pack --in-place --apply
-dyrust pack --in-place --in-place-fast --include-target --apply
+dyrust pack --archive --apply
 dyrust pack --apply --background
 
-dyrust prune --max-size 20GiB --dry-run
-dyrust prune --cargo-cache --dry-run
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --hot-max-size 512MiB --background-pack
-dyrust policy --background-pack-in-place
+dyrust prune --max-size 20GiB
+dyrust prune --cargo-cache
+dyrust policy --max-size 20GiB --min-free-space 5GiB --inactive-days 30 --background
+dyrust policy --sync
 dyrust policy
 ```
 
@@ -148,26 +146,22 @@ dyrust policy
 스니펫을 출력하거나 `--install` / `--uninstall`로 셸 프로필 및 VS Code 설정에 직접 추가·제거할 수 있습니다.
 
 ```sh
-dyrust setup powershell --install
-dyrust setup bash --install
-dyrust setup zsh --install
-dyrust setup fish --install
-dyrust setup nushell --install
+dyrust setup --install
 dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-`--path <file>`로 대상 파일을 직접 지정할 수 있습니다. 에디터와 여러 터미널을 동시에 쓸 때는 `DYRUST_STORAGE_SLOT`(예: `editor`, `terminal`)으로 중간 산출물 슬롯을 분리할 수 있습니다.
+`[TARGET]`을 생략하면 현재 셸(`powershell`, `bash`, `zsh`, `fish`, `nushell`)을 자동 감지하며 직접 지정할 수도 있습니다. `--path <file>`로 대상 파일을 직접 지정할 수 있습니다. 에디터와 여러 터미널을 동시에 쓸 때는 `DYRUST_STORAGE_SLOT`(예: `editor`, `terminal`)으로 중간 산출물 슬롯을 분리할 수 있습니다.
 
 ## 제거
 
 설치한 훅과 에디터 설정을 제거하고, 관리 저장소의 모든 유휴 슬롯을 미리 본 뒤 삭제합니다.
 
 ```sh
-dyrust setup bash --uninstall
+dyrust setup --uninstall
 dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
-dyrust prune --all --dry-run
+dyrust prune --all
 dyrust prune --all --apply
 cargo uninstall dyrust
 ```

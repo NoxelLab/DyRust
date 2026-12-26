@@ -69,9 +69,9 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
     let mut out = String::new();
     if kind == ReportKind::Status {
         let saved = report["saved_bytes"].as_u64().unwrap_or(0);
+        let logical = report["total_logical_bytes"].as_u64().unwrap_or(0);
         if saved > 0 {
             let pct = report["saved_percent"].as_f64().unwrap_or(0.0);
-            let logical = report["total_logical_bytes"].as_u64().unwrap_or(0);
             let stored = report["before_bytes"].as_u64().unwrap_or(0);
             let _ = writeln!(
                 out,
@@ -80,6 +80,19 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                 format_bytes(logical),
                 format_bytes(stored)
             );
+        } else {
+            let disk_saved = report["disk_saved_bytes"].as_u64().unwrap_or(0);
+            if disk_saved > 0 && logical > 0 {
+                let disk = report["before_disk_bytes"].as_u64().unwrap_or(0);
+                let pct = ((disk_saved as f64 / logical as f64) * 1000.0).round() / 10.0;
+                let _ = writeln!(
+                    out,
+                    "Saved on disk: {} ({pct:.1}%) — {} logical -> {} on disk",
+                    format_bytes(disk_saved),
+                    format_bytes(logical),
+                    format_bytes(disk)
+                );
+            }
         }
     }
     let suffix = if report.get("exists") == Some(&Value::Bool(false)) {
@@ -703,6 +716,31 @@ mod tests {
         let applied_text = render(ReportKind::Pack, Path::new("/store"), &zero_saved);
         assert!(applied_text.contains("In-place compressed: 0 B saved on disk"));
         assert!(!applied_text.contains("Packed: 0 B"));
+    }
+
+    #[test]
+    fn status_renders_disk_savings_when_in_place_compressed() {
+        let report = json!({
+            "exists": true,
+            "policy": { "enabled": true },
+            "slots": [],
+            "before_bytes": 4096,
+            "before_disk_bytes": 1024,
+            "total_logical_bytes": 4096,
+            "saved_bytes": 0,
+            "disk_saved_bytes": 3072,
+            "saved_percent": 0.0,
+            "objects_bytes": 0,
+            "free_before_bytes": 1048576,
+            "active_excluded": 0,
+            "applied": false,
+            "actions": []
+        });
+        let text = render(ReportKind::Status, Path::new("/store"), &report);
+        assert!(
+            text.contains("Saved on disk: 3.00 KiB (75.0%) — 4.00 KiB logical -> 1.00 KiB on disk"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -880,6 +880,64 @@ fn print_storage_hint() {
     }
 }
 
+fn detect_shell_from_env(
+    shell_env: Option<&str>,
+    nu_ver: bool,
+    fish_ver: bool,
+    zsh_ver: bool,
+    is_windows: bool,
+    is_macos: bool,
+) -> &'static str {
+    if nu_ver {
+        return "nushell";
+    }
+    if fish_ver {
+        return "fish";
+    }
+    if zsh_ver {
+        return "zsh";
+    }
+    if let Some(shell) = shell_env {
+        let name = shell
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        match stem {
+            "pwsh" | "powershell" => return "powershell",
+            "zsh" => return "zsh",
+            "fish" => return "fish",
+            "nu" | "nushell" => return "nushell",
+            "bash" => return "bash",
+            _ => {}
+        }
+    }
+    if is_windows {
+        "powershell"
+    } else if is_macos {
+        "zsh"
+    } else {
+        "bash"
+    }
+}
+
+pub(crate) fn detect_shell_target() -> &'static str {
+    let shell_env = std::env::var("SHELL").ok();
+    let nu_ver = std::env::var_os("NU_VERSION").is_some_and(|v| !v.is_empty());
+    let fish_ver = std::env::var_os("FISH_VERSION").is_some_and(|v| !v.is_empty());
+    let zsh_ver = std::env::var_os("ZSH_VERSION").is_some_and(|v| !v.is_empty());
+    detect_shell_from_env(
+        shell_env.as_deref(),
+        nu_ver,
+        fish_ver,
+        zsh_ver,
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+    )
+}
+
 pub(crate) fn run(
     target: &str,
     install: bool,
@@ -1226,5 +1284,75 @@ mod tests {
             assert!(!fs::read_to_string(&dest)?.contains(snippet));
         }
         Ok(())
+    }
+
+    #[test]
+    fn detect_shell_from_env_covers_all_branches() {
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/bash"), true, true, true, true, false),
+            "nushell"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/bash"), false, true, true, true, false),
+            "fish"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/bash"), false, false, true, true, false),
+            "zsh"
+        );
+        assert_eq!(
+            detect_shell_from_env(
+                Some(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "powershell"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("powershell.EXE"), false, false, false, false, false),
+            "powershell"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/zsh"), false, false, false, true, false),
+            "zsh"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/usr/bin/fish"), false, false, false, true, false),
+            "fish"
+        );
+        assert_eq!(
+            detect_shell_from_env(
+                Some("/opt/homebrew/bin/nu"),
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            "nushell"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/usr/bin/nushell"), false, false, false, true, false),
+            "nushell"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/bash"), false, false, false, true, false),
+            "bash"
+        );
+        assert_eq!(
+            detect_shell_from_env(Some("/bin/sh"), false, false, false, true, false),
+            "powershell"
+        );
+        assert_eq!(
+            detect_shell_from_env(None, false, false, false, false, true),
+            "zsh"
+        );
+        assert_eq!(
+            detect_shell_from_env(None, false, false, false, false, false),
+            "bash"
+        );
     }
 }

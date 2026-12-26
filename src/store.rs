@@ -1893,6 +1893,9 @@ pub(crate) fn spawn_background_slot_pack(slot_id: &str, in_place: bool) -> Resul
     let mut args = vec!["pack", "--apply", "--if-enabled", "--min-age-days", "0"];
     if in_place {
         args.push("--in-place");
+        args.push("--include-target");
+    } else {
+        args.push("--archive");
     }
     args.push("--slot-id");
     args.push(slot_id);
@@ -1930,8 +1933,63 @@ struct PackUnlockedOpts<'a> {
     require_enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedPackMode {
+    cold_only: bool,
+    in_place: bool,
+    in_place_fast: bool,
+    include_target: bool,
+}
+
+fn resolve_pack_mode(
+    root: &Path,
+    archive: bool,
+    cold_only: bool,
+    in_place: bool,
+    in_place_fast: bool,
+    include_target: bool,
+) -> ResolvedPackMode {
+    if archive {
+        ResolvedPackMode {
+            cold_only: false,
+            in_place: false,
+            in_place_fast: false,
+            include_target: false,
+        }
+    } else if cold_only {
+        ResolvedPackMode {
+            cold_only: true,
+            in_place: false,
+            in_place_fast: false,
+            include_target: false,
+        }
+    } else if in_place {
+        ResolvedPackMode {
+            cold_only: false,
+            in_place: true,
+            in_place_fast,
+            include_target,
+        }
+    } else if os_compress::detect_backend(root).is_supported() {
+        ResolvedPackMode {
+            cold_only: false,
+            in_place: true,
+            in_place_fast: false,
+            include_target: true,
+        }
+    } else {
+        ResolvedPackMode {
+            cold_only: false,
+            in_place: false,
+            in_place_fast: false,
+            include_target: false,
+        }
+    }
+}
+
 struct PackApplyOpts<'a> {
     min_age_days: u64,
+    archive: bool,
     cold_only: bool,
     in_place: bool,
     in_place_fast: bool,
@@ -2435,13 +2493,21 @@ fn execute_pack_apply(opts: PackApplyOpts<'_>) -> Result<(PathBuf, Value)> {
     let root = init.root.clone();
     drop(init);
 
+    let mode = resolve_pack_mode(
+        &root,
+        opts.archive,
+        opts.cold_only,
+        opts.in_place,
+        opts.in_place_fast,
+        opts.include_target,
+    );
     let outcome = pack_slots_unlocked(PackUnlockedOpts {
         gc_lock_path: &gc_lock_path,
         min_age_days: opts.min_age_days,
-        cold_only: opts.cold_only,
-        in_place: opts.in_place,
-        in_place_fast: opts.in_place_fast,
-        include_target: opts.include_target,
+        cold_only: mode.cold_only,
+        in_place: mode.in_place,
+        in_place_fast: mode.in_place_fast,
+        include_target: mode.include_target,
         only_slot: opts.only_slot,
         skip_slot: None,
         host_volume_override: None,
@@ -2451,7 +2517,7 @@ fn execute_pack_apply(opts: PackApplyOpts<'_>) -> Result<(PathBuf, Value)> {
     let mut after = Store::open()?;
     after.apply_default_policy();
     let mut report = after.collect(CollectOpts {
-        in_place_fast: opts.in_place_fast,
+        in_place_fast: mode.in_place_fast,
         ..Default::default()
     })?;
     report["applied"] = json!(true);
@@ -2505,6 +2571,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     if let CommandKind::Pack {
         apply: true,
         min_age_days,
+        archive,
         cold_only,
         in_place,
         in_place_fast,
@@ -2516,10 +2583,22 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         ..
     } = &command
     {
+        let root = storage_base()?.join("managed-v1");
+        let mode = resolve_pack_mode(
+            &root,
+            *archive,
+            *cold_only,
+            *in_place,
+            *in_place_fast,
+            *include_target,
+        );
         let age = min_age_days.to_string();
         let mut args = vec!["pack", "--apply", "--min-age-days", &age];
         if *if_enabled {
             args.push("--if-enabled");
+        }
+        if *archive {
+            args.push("--archive");
         }
         if *cold_only {
             args.push("--cold-only");
@@ -2545,10 +2624,11 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                     "background": true,
                     "pid": pid,
                     "applied": false,
-                    "cold_only": cold_only,
-                    "in_place": in_place,
-                    "in_place_fast": in_place_fast,
-                    "include_target": include_target,
+                    "archive": archive,
+                    "cold_only": mode.cold_only,
+                    "in_place": mode.in_place,
+                    "in_place_fast": mode.in_place_fast,
+                    "include_target": mode.include_target,
                     "slot_id": slot_id,
                 }))?
             );
@@ -2595,9 +2675,10 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     }
     if let CommandKind::Policy {
         limits,
+        background: false,
+        sync: false,
         background_pack: false,
         background_pack_in_place: false,
-        sync_pack: false,
         disable: false,
         reset: false,
         json,
@@ -2617,6 +2698,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     if let CommandKind::Pack {
         apply: true,
         min_age_days,
+        archive,
         cold_only,
         in_place,
         in_place_fast,
@@ -2630,6 +2712,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     {
         let (root, report) = execute_pack_apply(PackApplyOpts {
             min_age_days: *min_age_days,
+            archive: *archive,
             cold_only: *cold_only,
             in_place: *in_place,
             in_place_fast: *in_place_fast,
@@ -2693,6 +2776,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         CommandKind::Pack {
             apply,
             min_age_days,
+            archive,
             cold_only,
             in_place,
             in_place_fast,
@@ -2712,15 +2796,23 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 }
                 return Ok(0);
             }
+            let mode = resolve_pack_mode(
+                &store.root,
+                archive,
+                cold_only,
+                in_place,
+                in_place_fast,
+                include_target,
+            );
             (
                 ReportKind::Pack,
                 store.collect(CollectOpts {
                     apply,
                     pack_days: Some(min_age_days),
-                    cold_only,
-                    in_place,
-                    in_place_fast,
-                    include_target,
+                    cold_only: mode.cold_only,
+                    in_place: mode.in_place,
+                    in_place_fast: mode.in_place_fast,
+                    include_target: mode.include_target,
                     only_slot: slot_id.as_deref(),
                     ..Default::default()
                 })?,
@@ -2752,10 +2844,10 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 || limits.hot_max_size.is_some()
             {
                 store.policy = Policy::default();
-                store.policy.merge(limits)?;
+                store.policy.merge(limits.into_limits())?;
             } else if limits.host_volume.is_some() {
                 store.apply_default_policy();
-                store.policy.merge(limits)?;
+                store.policy.merge(limits.into_limits())?;
             } else {
                 store.apply_default_policy();
             }
@@ -2840,18 +2932,19 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         }
         CommandKind::Policy {
             limits,
+            background,
+            sync,
             background_pack,
             background_pack_in_place,
-            sync_pack,
             disable,
             reset,
             json,
         } => {
-            let bg_mode = if background_pack_in_place {
+            let bg_mode = if background || background_pack_in_place {
                 Some(BackgroundPackMode::InPlace)
             } else if background_pack {
                 Some(BackgroundPackMode::Pack)
-            } else if sync_pack {
+            } else if sync {
                 Some(BackgroundPackMode::Sync)
             } else {
                 None
@@ -2869,7 +2962,12 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 store.configured = false;
                 store.policy = Policy::built_in_defaults();
             } else if limits.any_limit_set() || bg_mode.is_some() {
-                apply_policy_limits(&mut store.policy, store.configured, limits, bg_mode)?;
+                apply_policy_limits(
+                    &mut store.policy,
+                    store.configured,
+                    limits.into_limits(),
+                    bg_mode,
+                )?;
                 write_json(&store.root.join("last-auto.json"), &0_u64)?;
                 write_json(&store.root.join("policy.json"), &store.policy)?;
             } else {

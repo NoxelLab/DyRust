@@ -84,7 +84,7 @@ dyrust status --duplicates
 
 ```sh
 dyrust scan ~/Projects
-dyrust scan ~/Projects --pack --min-age-days 7 --dry-run
+dyrust scan ~/Projects --pack --min-age-days 7
 dyrust scan ~/Projects --pack --min-age-days 7 --apply
 ```
 
@@ -98,24 +98,22 @@ dyrust nextest run --profile ci
 
 支持的子命令包括 `build`、`check`、`test`、`run`、`clippy`、`bench`、`doc`、`clean`、`nextest`、`hack`、`zigbuild`、`miri` 和 `expand`。
 
-压缩采用单遍 SHA-256 与 zstd level 1，并将 `<profile>@incremental` 与主 profile 分离。通过 `dyrust pack --cold-only --apply` 可在保留 `deps/` 的同时优先压缩 `incremental` 与 `doc`；恢复时仅解压所需 profile 并跳过过期增量缓存。当缓存 CAS blob 仍存在时（例如跨槽位或全局共享池引用），`index.json` 会通过快速头部校验跳过重哈希与重压缩。
+`dyrust pack --apply` 会根据文件系统自动选择最快最优策略：在 NTFS（LZX）、APFS（HFS）与 Btrfs（zstd）上执行原地透明压缩并压缩被引用的 `target/`，在 ext4 等其他文件系统上自动回退为 CAS zstd 归档。传入 `--archive` 可显式强制使用 CAS 归档（单遍 SHA-256 + zstd level 1，分离 `<profile>@incremental` 与主 profile；恢复时仅解压所需 profile 并跳过过期增量缓存）。当缓存 CAS blob 仍存在时（例如跨槽位或全局共享池引用），`index.json` 会通过快速头部校验跳过重哈希与重压缩。
 
 安全的外部依赖（排除工作区成员与含构建脚本的 crate）会附带 `rustc` / 环境指纹收入带容量上限的全局共享池，供其他无关项目以及 `Cargo.lock` 更新后的现有槽位按匹配环境复用；在 APFS / Btrfs / XFS 上优先使用零拷贝 CoW Reflink（`fclonefileat` / `FICLONE`）。压缩阶段在全局锁外执行，后台压缩不会阻塞其他工作区。已删除的工作区会在 `prune` 时被优先回收。
 
 压缩闲置槽位、设置容量上限、清理 `CARGO_HOME` 缓存，或查看与修改策略：
 
 ```sh
-dyrust pack --min-age-days 7 --dry-run
+dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
-dyrust pack --cold-only --apply
-dyrust pack --in-place --apply
-dyrust pack --in-place --in-place-fast --include-target --apply
+dyrust pack --archive --apply
 dyrust pack --apply --background
 
-dyrust prune --max-size 20GiB --dry-run
-dyrust prune --cargo-cache --dry-run
-dyrust policy --max-size 20GiB --min-free-space 5GiB --incremental-days 3 --cold-days 7 --inactive-days 30 --pool-max-size 2GiB --hot-max-size 512MiB --background-pack
-dyrust policy --background-pack-in-place
+dyrust prune --max-size 20GiB
+dyrust prune --cargo-cache
+dyrust policy --max-size 20GiB --min-free-space 5GiB --inactive-days 30 --background
+dyrust policy --sync
 dyrust policy
 ```
 
@@ -148,26 +146,22 @@ dyrust policy
 既可以输出配置片段，也可以直接用 `--install` / `--uninstall` 安全地写入或移除：
 
 ```sh
-dyrust setup powershell --install
-dyrust setup bash --install
-dyrust setup zsh --install
-dyrust setup fish --install
-dyrust setup nushell --install
+dyrust setup --install
 dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-可传入 `--path <file>` 指定自定义配置文件。并行使用编辑器或多个终端时，可设置 `DYRUST_STORAGE_SLOT`（例如 `editor`、`terminal`）来区分各自的中间产物目录。
+省略 `[TARGET]` 时会自动检测当前 Shell（`powershell`、`bash`、`zsh`、`fish`、`nushell`），也可显式指定。可传入 `--path <file>` 指定自定义配置文件。并行使用编辑器或多个终端时，可设置 `DYRUST_STORAGE_SLOT`（例如 `editor`、`terminal`）来区分各自的中间产物目录。
 
 ## 卸载
 
 移除已安装的钩子与编辑器配置，预览并清理管理存储中的全部休眠槽位：
 
 ```sh
-dyrust setup bash --uninstall
+dyrust setup --uninstall
 dyrust setup ide --uninstall
 dyrust setup schedule --uninstall
-dyrust prune --all --dry-run
+dyrust prune --all
 dyrust prune --all --apply
 cargo uninstall dyrust
 ```

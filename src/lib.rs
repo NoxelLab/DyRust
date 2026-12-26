@@ -52,7 +52,7 @@ enum CommandKind {
         /// Hash same-sized files to report duplicate content
         #[arg(long)]
         duplicates: bool,
-        #[arg(long, default_value_t = 15)]
+        #[arg(long, default_value_t = 15, hide = true)]
         limit: usize,
         #[arg(long)]
         json: bool,
@@ -61,35 +61,38 @@ enum CommandKind {
     Scan {
         /// Directories to scan (defaults to current directory)
         paths: Vec<PathBuf>,
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 6, hide = true)]
         max_depth: usize,
         /// Adopt and compress idle intermediate directories while keeping final binaries
         #[arg(long)]
         pack: bool,
         #[arg(long, default_value_t = 0)]
         min_age_days: u64,
-        #[arg(long, conflicts_with = "apply", requires = "pack")]
+        #[arg(long, conflicts_with = "apply", requires = "pack", hide = true)]
         dry_run: bool,
         #[arg(long, requires = "pack")]
         apply: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Preview compression of idle managed targets. Pass --apply to pack
+    /// Preview compression of idle managed targets (auto-selects OS compression or CAS). Pass --apply to pack
     Pack {
         #[arg(long, default_value_t = 0)]
         min_age_days: u64,
+        /// Force CAS zstd archiving instead of OS transparent compression
+        #[arg(long, conflicts_with_all = ["cold_only", "in_place"])]
+        archive: bool,
         /// Pack only cold buckets (incremental caches and doc outputs)
-        #[arg(long, conflicts_with = "in_place")]
+        #[arg(long, conflicts_with_all = ["in_place", "archive"], hide = true)]
         cold_only: bool,
         /// Compress idle managed targets in place using OS transparent compression (zero-copy restore)
-        #[arg(long, conflicts_with = "cold_only")]
+        #[arg(long, conflicts_with_all = ["cold_only", "archive"], hide = true)]
         in_place: bool,
         /// Prefer faster OS transparent compression algorithm (XPRESS16K on Windows NTFS)
-        #[arg(long, requires = "in_place")]
+        #[arg(long, requires = "in_place", hide = true)]
         in_place_fast: bool,
         /// Also compress idle final Cargo target directories referenced by managed slots
-        #[arg(long, requires = "in_place")]
+        #[arg(long, requires = "in_place", hide = true)]
         include_target: bool,
         /// Spawn a detached low-priority worker instead of waiting for packing to finish
         #[arg(long, requires = "apply")]
@@ -99,7 +102,7 @@ enum CommandKind {
         /// Exit without creating or changing storage when management is disabled
         #[arg(long, hide = true)]
         if_enabled: bool,
-        #[arg(long, conflicts_with = "apply")]
+        #[arg(long, conflicts_with = "apply", hide = true)]
         dry_run: bool,
         #[arg(long)]
         apply: bool,
@@ -109,7 +112,7 @@ enum CommandKind {
     /// Preview eviction of managed outputs. Pass --apply to remove
     Prune {
         #[command(flatten)]
-        limits: Limits,
+        limits: PruneLimits,
         /// Select all idle managed targets regardless of configured policy ages
         #[arg(
             long,
@@ -129,13 +132,13 @@ enum CommandKind {
         #[arg(long)]
         cargo_cache: bool,
         /// Exit without creating or changing storage when management is disabled
-        #[arg(long)]
+        #[arg(long, hide = true)]
         if_enabled: bool,
         #[arg(long, hide = true)]
         protect_slot: Option<String>,
         #[arg(long, hide = true)]
         storage_dir: Option<PathBuf>,
-        #[arg(long, conflicts_with = "apply")]
+        #[arg(long, conflicts_with = "apply", hide = true)]
         dry_run: bool,
         #[arg(long)]
         apply: bool,
@@ -145,24 +148,43 @@ enum CommandKind {
     /// Show, save, disable, or reset the managed storage policy
     Policy {
         #[command(flatten)]
-        limits: Limits,
+        limits: PolicyLimits,
+        /// Run post-build/test compression in a detached worker (in-place when supported, CAS otherwise)
+        #[arg(
+            long,
+            conflicts_with_all = ["sync", "background_pack", "background_pack_in_place"]
+        )]
+        background: bool,
+        /// Run post-test packing synchronously before Cargo exits
+        #[arg(
+            long,
+            alias = "sync-pack",
+            conflicts_with_all = ["background", "background_pack", "background_pack_in_place"]
+        )]
+        sync: bool,
         /// Run post-test packing and non-urgent maintenance in a detached worker
-        #[arg(long, conflicts_with_all = ["sync_pack", "background_pack_in_place"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["sync", "background", "background_pack_in_place"],
+            hide = true
+        )]
         background_pack: bool,
         /// Run in-place OS transparent compression in a detached worker after builds/tests
-        #[arg(long, conflicts_with_all = ["sync_pack", "background_pack"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["sync", "background", "background_pack"],
+            hide = true
+        )]
         background_pack_in_place: bool,
-        /// Run post-test packing synchronously before Cargo exits
-        #[arg(long, conflicts_with_all = ["background_pack", "background_pack_in_place"])]
-        sync_pack: bool,
         /// Disable automatic maintenance without removing artifacts
         #[arg(
             long,
             conflicts_with_all = [
                 "reset",
+                "background",
+                "sync",
                 "background_pack",
                 "background_pack_in_place",
-                "sync_pack",
                 "max_size",
                 "min_free_space",
                 "inactive_days",
@@ -179,9 +201,10 @@ enum CommandKind {
             long,
             conflicts_with_all = [
                 "disable",
+                "background",
+                "sync",
                 "background_pack",
                 "background_pack_in_place",
-                "sync_pack",
                 "max_size",
                 "min_free_space",
                 "inactive_days",
@@ -199,7 +222,7 @@ enum CommandKind {
     /// Print or install shell hook, rust-analyzer settings, or scheduled maintenance
     Setup {
         #[arg(value_parser = ["powershell", "bash", "zsh", "fish", "nushell", "ide", "schedule"])]
-        target: String,
+        target: Option<String>,
         #[arg(long, conflicts_with = "uninstall")]
         install: bool,
         #[arg(long, conflicts_with = "install")]
@@ -209,8 +232,20 @@ enum CommandKind {
     },
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(Debug)]
 pub(crate) struct Limits {
+    pub(crate) max_size: Option<u64>,
+    pub(crate) min_free_space: Option<u64>,
+    pub(crate) inactive_days: Option<u64>,
+    pub(crate) incremental_days: Option<u64>,
+    pub(crate) cold_days: Option<u64>,
+    pub(crate) host_volume: Option<PathBuf>,
+    pub(crate) pool_max_size: Option<u64>,
+    pub(crate) hot_max_size: Option<u64>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct PolicyLimits {
     #[arg(long, value_parser = parse_bytes)]
     pub(crate) max_size: Option<u64>,
     #[arg(long, value_parser = parse_bytes)]
@@ -219,20 +254,106 @@ pub(crate) struct Limits {
     #[arg(long)]
     pub(crate) inactive_days: Option<u64>,
     /// Retire incremental state before evicting the complete build
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub(crate) incremental_days: Option<u64>,
     /// Compress idle targets after this many days
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub(crate) cold_days: Option<u64>,
     /// Also check this host volume before a build (for example /mnt/g in WSL)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub(crate) host_volume: Option<PathBuf>,
     /// Cap the shared cross-project crate pool size (0 disables harvesting)
-    #[arg(long, value_parser = parse_bytes)]
+    #[arg(long, value_parser = parse_bytes, hide = true)]
     pub(crate) pool_max_size: Option<u64>,
     /// Cap the hot shared artifact layer size (0 disables hot-layer promotion)
-    #[arg(long, value_parser = parse_bytes)]
+    #[arg(long, value_parser = parse_bytes, hide = true)]
     pub(crate) hot_max_size: Option<u64>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct PruneLimits {
+    #[arg(long, value_parser = parse_bytes)]
+    pub(crate) max_size: Option<u64>,
+    #[arg(long, value_parser = parse_bytes, hide = true)]
+    pub(crate) min_free_space: Option<u64>,
+    /// Expire entire managed targets unused for this many days
+    #[arg(long)]
+    pub(crate) inactive_days: Option<u64>,
+    /// Retire incremental state before evicting the complete build
+    #[arg(long, hide = true)]
+    pub(crate) incremental_days: Option<u64>,
+    /// Compress idle targets after this many days
+    #[arg(long, hide = true)]
+    pub(crate) cold_days: Option<u64>,
+    /// Also check this host volume before a build (for example /mnt/g in WSL)
+    #[arg(long, hide = true)]
+    pub(crate) host_volume: Option<PathBuf>,
+    /// Cap the shared cross-project crate pool size (0 disables harvesting)
+    #[arg(long, value_parser = parse_bytes, hide = true)]
+    pub(crate) pool_max_size: Option<u64>,
+    /// Cap the hot shared artifact layer size (0 disables hot-layer promotion)
+    #[arg(long, value_parser = parse_bytes, hide = true)]
+    pub(crate) hot_max_size: Option<u64>,
+}
+
+impl PolicyLimits {
+    pub(crate) fn any_retention_limit_set(&self) -> bool {
+        self.max_size.is_some()
+            || self.min_free_space.is_some()
+            || self.inactive_days.is_some()
+            || self.incremental_days.is_some()
+            || self.cold_days.is_some()
+    }
+
+    pub(crate) fn any_limit_set(&self) -> bool {
+        self.any_retention_limit_set()
+            || self.pool_max_size.is_some()
+            || self.hot_max_size.is_some()
+            || self.host_volume.is_some()
+    }
+
+    pub(crate) fn into_limits(self) -> Limits {
+        Limits {
+            max_size: self.max_size,
+            min_free_space: self.min_free_space,
+            inactive_days: self.inactive_days,
+            incremental_days: self.incremental_days,
+            cold_days: self.cold_days,
+            host_volume: self.host_volume,
+            pool_max_size: self.pool_max_size,
+            hot_max_size: self.hot_max_size,
+        }
+    }
+}
+
+impl PruneLimits {
+    pub(crate) fn any_retention_limit_set(&self) -> bool {
+        self.max_size.is_some()
+            || self.min_free_space.is_some()
+            || self.inactive_days.is_some()
+            || self.incremental_days.is_some()
+            || self.cold_days.is_some()
+    }
+
+    pub(crate) fn any_limit_set(&self) -> bool {
+        self.any_retention_limit_set()
+            || self.pool_max_size.is_some()
+            || self.hot_max_size.is_some()
+            || self.host_volume.is_some()
+    }
+
+    pub(crate) fn into_limits(self) -> Limits {
+        Limits {
+            max_size: self.max_size,
+            min_free_space: self.min_free_space,
+            inactive_days: self.inactive_days,
+            incremental_days: self.incremental_days,
+            cold_days: self.cold_days,
+            host_volume: self.host_volume,
+            pool_max_size: self.pool_max_size,
+            hot_max_size: self.hot_max_size,
+        }
+    }
 }
 
 impl Limits {
@@ -344,7 +465,13 @@ fn execute(command: CommandKind) -> Result<i32> {
             install,
             uninstall,
             path,
-        } => setup::run(&target, install, uninstall, path),
+        } => {
+            let resolved = match target.as_deref() {
+                Some(t) => t,
+                None => setup::detect_shell_target(),
+            };
+            setup::run(resolved, install, uninstall, path)
+        }
         CommandKind::Scan {
             paths,
             max_depth,
@@ -569,5 +696,89 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--archive", "--apply"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--archive", "--in-place"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--archive", "--cold-only"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--cold-only", "--apply"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "pack", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--background"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--sync"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--sync-pack"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--background", "--sync"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dyrust", "policy", "--background", "--background-pack"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dyrust",
+                "policy",
+                "--background",
+                "--background-pack-in-place"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--disable", "--background"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "policy", "--reset", "--sync"]).is_err());
+        assert!(Cli::try_parse_from(["dyrust", "setup"]).is_ok());
+        assert!(Cli::try_parse_from(["dyrust", "setup", "--install"]).is_ok());
+    }
+
+    #[test]
+    fn visible_subcommand_flags_are_minimal() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let visible_longs = |name: &str| -> Vec<String> {
+            let sub = cmd.find_subcommand(name).expect("missing subcommand");
+            let mut flags: Vec<String> = sub
+                .get_arguments()
+                .filter(|a| !a.is_hide_set() && !a.is_positional())
+                .filter_map(|a| a.get_long().map(ToOwned::to_owned))
+                .filter(|l| l != "help" && l != "version")
+                .collect();
+            flags.sort();
+            flags
+        };
+        assert_eq!(
+            visible_longs("status"),
+            vec!["duplicates", "json", "manifest-path", "target-dir"]
+        );
+        assert_eq!(
+            visible_longs("scan"),
+            vec!["apply", "json", "min-age-days", "pack"]
+        );
+        assert_eq!(
+            visible_longs("pack"),
+            vec!["apply", "archive", "background", "json", "min-age-days"]
+        );
+        assert_eq!(
+            visible_longs("prune"),
+            vec![
+                "all",
+                "apply",
+                "cargo-cache",
+                "inactive-days",
+                "json",
+                "max-size"
+            ]
+        );
+        assert_eq!(
+            visible_longs("policy"),
+            vec![
+                "background",
+                "disable",
+                "inactive-days",
+                "json",
+                "max-size",
+                "min-free-space",
+                "reset",
+                "sync"
+            ]
+        );
+        let setup_sub = cmd.find_subcommand("setup").expect("missing setup");
+        let target_arg = setup_sub
+            .get_arguments()
+            .find(|a| a.get_id() == "target")
+            .expect("missing target arg");
+        assert!(!target_arg.is_required_set());
     }
 }

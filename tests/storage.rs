@@ -350,7 +350,8 @@ fn cargo_target_is_read_only_and_managed_outputs_round_trip() {
     let status_text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
     assert!(!status_text.contains("Preview:"));
     assert!(!status_text.contains("{\""));
-    let pack_preview = String::from_utf8(ok(root, &["pack", "--dry-run"]).stdout).unwrap();
+    let pack_preview =
+        String::from_utf8(ok(root, &["pack", "--archive", "--dry-run"]).stdout).unwrap();
     assert!(pack_preview.contains("selected for packing:"));
     assert!(!pack_preview.contains("removal"));
     let preview = report(root, &["prune", "--max-size", "0", "--dry-run", "--json"]);
@@ -360,7 +361,8 @@ fn cargo_target_is_read_only_and_managed_outputs_round_trip() {
         report(root, &["status", "--json"])["managed"]["before_bytes"],
         size
     );
-    let pack_applied = String::from_utf8(ok(root, &["pack", "--apply"]).stdout).unwrap();
+    let pack_applied =
+        String::from_utf8(ok(root, &["pack", "--archive", "--apply"]).stdout).unwrap();
     assert!(pack_applied.contains("Packed:"));
     let packed = report(root, &["status", "--json"])["managed"].clone();
     assert_eq!(packed["slots"][0]["archived"], true);
@@ -617,7 +619,7 @@ fn corrupt_archive_is_quarantined_and_rebuilt() {
     if !root.join("store").exists() {
         return;
     }
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
     let file = fs::read_dir(root.join("store/managed-v1/objects"))
         .unwrap()
         .next()
@@ -685,7 +687,7 @@ fn incremental_prune_keeps_build_outputs_and_shared_archives() {
         assert!(!path.join("target/debug/incremental").exists());
         assert!(path.join("target/debug/build").exists());
     }
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
     for name in ["agent-one", "agent-two"] {
         let out = cmd(root)
             .env("DYRUST_STORAGE_SLOT", name)
@@ -869,7 +871,7 @@ fn profile_partitioned_restore_keeps_unused_profiles_packed() {
     }
     ok(root, &["build", "--offline"]);
     ok(root, &["build", "--release", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
     let packed = report(root, &["status", "--json"])["managed"].clone();
     assert_eq!(packed["slots"][0]["archived"], true);
     assert_eq!(
@@ -1020,8 +1022,16 @@ fn worktree_warm_seed_reuses_external_dependency_across_checkouts() {
         "{stdout2}"
     );
 
-    assert!(run_dy(&wt1, &["pack", "--apply"]).status.success());
-    assert!(run_dy(&wt2, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&wt1, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
+    assert!(
+        run_dy(&wt2, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     let out3 = run_dy(&wt3, &["check", "--offline", "--message-format=json"]);
     assert!(out3.status.success(), "{out3:?}");
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
@@ -1179,7 +1189,7 @@ fn corrupt_single_profile_quarantines_only_damaged_bucket() {
     }
     ok(root, &["build", "--offline"]);
     ok(root, &["build", "--release", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
 
     let slots = root.join("store/managed-v1/slots");
     let slot_path = fs::read_dir(&slots)
@@ -1227,7 +1237,7 @@ fn status_reports_savings_summary_when_packed() {
         return;
     }
     ok(root, &["test", "--lib", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
     let status = report(root, &["status", "--json"])["managed"].clone();
     let logical = status["total_logical_bytes"].as_u64().unwrap();
     let stored = status["before_bytes"].as_u64().unwrap();
@@ -1345,7 +1355,7 @@ fn prune_all_previews_and_clears_idle_storage() {
         return;
     }
     ok(root, &["test", "--lib", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
 
     let preview = report(root, &["prune", "--all", "--dry-run", "--json"]);
     assert_eq!(preview["applied"], false);
@@ -1413,7 +1423,11 @@ fn global_pool_seeds_unrelated_project_and_clears_on_prune_all() {
     };
 
     assert!(run_dy(&app_a, &["check", "--offline"]).status.success());
-    assert!(run_dy(&app_a, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&app_a, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     let after_pack: Value =
         serde_json::from_slice(&run_dy(&app_a, &["status", "--json"]).stdout).unwrap();
     assert!(
@@ -1634,7 +1648,10 @@ fn background_pack_and_schedule_setup_round_trip() {
     }
     ok(root, &["test", "--lib", "--offline"]);
 
-    let bg = report(root, &["pack", "--apply", "--background", "--json"]);
+    let bg = report(
+        root,
+        &["pack", "--archive", "--apply", "--background", "--json"],
+    );
     assert_eq!(bg["background"], true, "{bg}");
     assert!(bg["pid"].as_u64().unwrap() > 0, "{bg}");
 
@@ -1744,7 +1761,7 @@ fn pack_apply_returns_updated_stats_and_unmanaged_cargo_ignores_mode_typo() {
     assert!(ver.status.success(), "{ver:?}");
 
     ok(root, &["check", "--offline"]);
-    let packed = report(root, &["pack", "--apply", "--json"]);
+    let packed = report(root, &["pack", "--archive", "--apply", "--json"]);
     assert_eq!(packed["applied"], true, "{packed}");
     assert_eq!(packed["slots"][0]["archived"], true, "{packed}");
     assert!(packed["objects_bytes"].as_u64().unwrap() > 0, "{packed}");
@@ -1803,7 +1820,7 @@ fn debuginfo_bucket_is_skipped_on_check_and_merged_on_build() {
         return;
     }
     ok(root, &["build", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
     let slots = root.join("store/managed-v1/slots");
     let slot_path = fs::read_dir(&slots)
         .unwrap()
@@ -1891,7 +1908,11 @@ fn hot_layer_accelerates_pool_seed_and_clears_on_prune_all() {
     };
 
     assert!(run_dy(&app_a, &["build", "--offline"]).status.success());
-    assert!(run_dy(&app_a, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&app_a, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     let lockgen = Command::new("cargo")
         .current_dir(&app_b)
         .args(["generate-lockfile", "--offline"])
@@ -1968,7 +1989,11 @@ fn single_slot_restore_skips_hot_by_default_and_respects_hot_max_size() {
     };
 
     assert!(run_dy(&app, &["build", "--offline"]).status.success());
-    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&app, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     assert!(run_dy(&app, &["build", "--offline"]).status.success());
     let default_status: Value =
         serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
@@ -1982,7 +2007,11 @@ fn single_slot_restore_skips_hot_by_default_and_respects_hot_max_size() {
             .status
             .success()
     );
-    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&app, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     assert!(run_dy(&app, &["build", "--offline"]).status.success());
     let explicit_status: Value =
         serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
@@ -1990,7 +2019,11 @@ fn single_slot_restore_skips_hot_by_default_and_respects_hot_max_size() {
         explicit_status["managed"]["hot_bytes"].as_u64().unwrap() > 0,
         "{explicit_status}"
     );
-    assert!(run_dy(&app, &["pack", "--apply"]).status.success());
+    assert!(
+        run_dy(&app, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
     let packed_status: Value =
         serde_json::from_slice(&run_dy(&app, &["status", "--json"]).stdout).unwrap();
     let hot_logical = packed_status["managed"]["hot_bytes"].as_u64().unwrap();
@@ -2052,7 +2085,7 @@ fn pack_in_place_fast_and_include_target_compress_final_target() {
 
     assert!(run_dy(&["build", "--offline"]).status.success());
     assert!(run_dy(&["test", "--lib", "--offline"]).status.success());
-    assert!(run_dy(&["pack", "--apply"]).status.success());
+    assert!(run_dy(&["pack", "--archive", "--apply"]).status.success());
     #[cfg(unix)]
     {
         let _ = std::os::unix::fs::symlink(
@@ -2214,7 +2247,7 @@ fn pack_apply_rejects_corrupt_cached_blob_when_verify_pack_is_enabled() {
     )
     .unwrap();
     ok(root, &["build", "--offline"]);
-    ok(root, &["pack", "--apply"]);
+    ok(root, &["pack", "--archive", "--apply"]);
 
     let slots_dir = root.join("store/managed-v1/slots");
     let slot_dir = fs::read_dir(&slots_dir)
@@ -2259,7 +2292,7 @@ fn pack_apply_rejects_corrupt_cached_blob_when_verify_pack_is_enabled() {
 
     let out = cmd(root)
         .env("DYRUST_VERIFY_PACK", "1")
-        .args(["pack", "--apply"])
+        .args(["pack", "--archive", "--apply"])
         .output()
         .unwrap();
     assert!(
@@ -2580,4 +2613,103 @@ fn pack_in_place_compresses_seeded_cross_slot_hardlinks() {
             .status
             .success()
     );
+}
+
+#[test]
+fn pack_auto_defaults_to_in_place_with_target_on_supported_fs_and_archive_forces_cas() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub static PAYLOAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn check() -> u8 { PAYLOAD[0] }\n",
+    )
+    .unwrap();
+    ok(root, &["build", "--offline"]);
+
+    let packed = report(root, &["pack", "--apply", "--json"]);
+    assert_eq!(packed["applied"], true, "{packed}");
+    if packed["in_place_supported"] == true {
+        assert_eq!(packed["slots"][0]["archived"], false, "{packed}");
+        assert_eq!(packed["objects_bytes"], 0, "{packed}");
+        let actions = packed["actions"].as_array().unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| a["action"] == "compress_in_place" && a["scope"] == "target"),
+            "{packed}"
+        );
+        #[cfg(windows)]
+        {
+            assert!(packed["disk_saved_bytes"].as_u64().unwrap() > 0, "{packed}");
+            let status_text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
+            assert!(status_text.contains("Saved on disk:"), "{status_text}");
+        }
+    } else {
+        assert_eq!(packed["slots"][0]["archived"], true, "{packed}");
+        assert!(packed["objects_bytes"].as_u64().unwrap() > 0, "{packed}");
+    }
+
+    let archived = report(root, &["pack", "--archive", "--apply", "--json"]);
+    assert_eq!(archived["applied"], true, "{archived}");
+    assert_eq!(archived["slots"][0]["archived"], true, "{archived}");
+    assert!(
+        archived["objects_bytes"].as_u64().unwrap() > 0,
+        "{archived}"
+    );
+}
+
+#[test]
+fn policy_background_and_sync_unified_flags_work() {
+    let project = project();
+    let root = project.path();
+    let bg = report(root, &["policy", "--background", "--json"]);
+    assert_eq!(bg["policy"]["enabled"], true, "{bg}");
+    assert_eq!(bg["policy"]["background_pack_in_place"], true, "{bg}");
+    assert_eq!(bg["policy"]["background_pack"], false, "{bg}");
+
+    let sync = report(root, &["policy", "--sync", "--json"]);
+    assert_eq!(sync["policy"]["enabled"], true, "{sync}");
+    assert_eq!(sync["policy"]["background_pack_in_place"], false, "{sync}");
+    assert_eq!(sync["policy"]["background_pack"], false, "{sync}");
+
+    ok(root, &["policy", "--background"]);
+    let sync_legacy = report(root, &["policy", "--sync-pack", "--json"]);
+    assert_eq!(
+        sync_legacy["policy"]["background_pack_in_place"], false,
+        "{sync_legacy}"
+    );
+    assert_eq!(
+        sync_legacy["policy"]["background_pack"], false,
+        "{sync_legacy}"
+    );
+}
+
+#[test]
+fn setup_omitted_target_auto_detects_shell() {
+    let project = project();
+    let root = project.path();
+    let expected_nu = ok(root, &["setup", "nushell"]).stdout;
+    let detected_nu = cmd(root)
+        .env("NU_VERSION", "0.100.0")
+        .env_remove("FISH_VERSION")
+        .env_remove("ZSH_VERSION")
+        .args(["setup"])
+        .output()
+        .unwrap();
+    assert!(detected_nu.status.success(), "{detected_nu:?}");
+    assert_eq!(detected_nu.stdout, expected_nu);
+
+    let expected_fish = ok(root, &["setup", "fish"]).stdout;
+    let detected_fish = cmd(root)
+        .env_remove("NU_VERSION")
+        .env("FISH_VERSION", "3.7.0")
+        .env_remove("ZSH_VERSION")
+        .args(["setup"])
+        .output()
+        .unwrap();
+    assert!(detected_fish.status.success(), "{detected_fish:?}");
+    assert_eq!(detected_fish.stdout, expected_fish);
 }

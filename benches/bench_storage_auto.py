@@ -267,7 +267,7 @@ def run_arm(args, base, pin, managed, expected):
     for phase in ("cold", "warm", "edit", "restore"):
         if phase == "restore" and managed and not pack_tests:
             check_slots(args.binary, root, local, args.copies, False)
-            _, pack = invoke([args.binary, "pack", "--apply", "--json"],
+            _, pack = invoke([args.binary, "pack", "--archive", "--apply", "--json"],
                              root, local, data, args.interval)
             phases["pack"] = [pack]
             check_slots(args.binary, root, local, args.copies, True)
