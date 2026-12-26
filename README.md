@@ -6,10 +6,13 @@ English | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국�
 
 Cut Rust development disk usage by 69–94%.
 
-DyRust deduplicates and zstd-compresses idle intermediate build artifacts across workspaces, then restores only the profile you need on the next build. Final binaries stay in Cargo's usual `target/` directory; only intermediate directories are redirected via `CARGO_BUILD_BUILD_DIR`.
+Final binaries stay in Cargo's usual `target/` directory; only intermediate build directories are redirected via `CARGO_BUILD_BUILD_DIR`.
 
-- **Shrink without deleting, even on non-CoW filesystems**: Deduplicates and zstd-compresses idle intermediate artifacts and restores only the requested profile automatically—avoiding full rebuilds while cutting disk usage by 69–94% even on standard NTFS and ext4 volumes.
-- **Non-invasive across Windows, Linux, and macOS**: Works with stock `cargo` (1.91+) without requiring a `RUSTC_WRAPPER`, a custom Cargo fork, or a replacement build system, while keeping final binaries in `target/`.
+Depending on the filesystem, DyRust automatically chooses zero-wait transparent in-place compression (NTFS / APFS / Btrfs, including referenced `target/` directories) or deduplicated zstd CAS archiving (ext4 and other filesystems, or when `--archive` is passed).
+
+- **Shrink without deleting**: Automatically selects zero-wait transparent in-place compression on NTFS / APFS / Btrfs and deduplicated zstd (CAS) archiving on ext4 and others—cutting disk usage by 69–94%.
+- **Selective auto-restore & shared seeding**: Restores only the requested profile on the next build, and reuses safe external crates across repositories and worktrees via the shared crate pool and CoW reflinks.
+- **Non-invasive across 3 OSes**: Works with stock `cargo` (1.91+) and standard `target/` outputs on Windows, Linux, and macOS—no `RUSTC_WRAPPER`, Cargo fork, or replacement build system required.
 
 ## Benchmark
 
@@ -25,13 +28,25 @@ DyRust deduplicates and zstd-compresses idle intermediate build artifacts across
 
 ![macOS 15 real-world storage reduction chart](docs/assets/storage-macos.svg)
 
-Measured with real crates.io dependency graphs across a single repo (`-69–75%`), 5 distinct repos (`-77–90%`), and 5 worktrees (`-81–94%`) on Windows 11 (NTFS), WSL2 Ubuntu-24.04 (ext4), and macOS 15 (APFS, GitHub Actions `macos-15-intel`). Transparent `--in-place` compression achieved `-75–76%` on Windows NTFS and `-61–66%` on macOS APFS with zero unpack wait. Single-repo restore/test latency measured `~0.1 s` on Linux/WSL2, `0.53 s` (hot shared layer) / `1.17 s` (cold CAS) / `0.31 s` (`--in-place`) on Windows 11, and `0.67 s` (hot APFS CoW) / `3.24 s` (cold CAS) / `0.31 s` (`--in-place`) on macOS CI; shared crate seeding also trimmed total cold build time on 5-repo runs (`71.6 s → 69.3 s` on Windows, `30.3 s → 29.1 s` on WSL2, `190.7 s → 178.8 s` on macOS CI). See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
+Measured with real crates.io dependency graphs on Windows 11 (NTFS), WSL2 Ubuntu-24.04 (ext4), and macOS 15 (APFS, GitHub Actions `macos-15-intel`).
+
+- **Storage reduction**: single repo `-69–75%` / 5 distinct repos `-77–90%` / 5 worktrees `-81–94%`
+  - Default transparent in-place compression alone (zero unpack wait) achieved `-75–76%` on Windows NTFS and `-61–66%` on macOS APFS.
+- **Single-repo restore + test**: Linux/WSL2 `~0.1 s` / Windows 11 transparent `0.31 s` · Hot layer `0.53 s` · cold CAS `1.17 s` / macOS CI transparent `0.31 s` · Hot CoW `0.67 s` · cold CAS `3.24 s`.
+- **5-repo total cold build speedup via shared seeding**: Windows `71.6 s → 69.3 s` / WSL2 `30.3 s → 29.1 s` / macOS CI `190.7 s → 178.8 s`.
+
+See [BENCHMARKS.md](BENCHMARKS.md) and [docs/storage-real-world.json](docs/storage-real-world.json) for full results and reproduction steps.
 
 ## Install
 
 ### Prebuilt binaries (GitHub Releases)
 
-Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest):
+Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NoxelLab/DyRust/releases/latest), then verify the checksum.
+
+Supported targets:
+- `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`
+- `x86_64-pc-windows-msvc`
+- `aarch64-apple-darwin` / `x86_64-apple-darwin`
 
 ```sh
 # Linux / macOS
@@ -51,7 +66,7 @@ cargo binstall dyrust
 
 ### Build from source
 
-Requires Rust 1.88+ and a C toolchain (MSVC, gcc, or clang):
+Requires Rust 1.88+ and a C toolchain (MSVC, gcc, or clang).
 
 ```sh
 cargo install --locked dyrust
@@ -69,7 +84,9 @@ Or from a local clone:
 cargo install --locked --path .
 ```
 
-Automatic `CARGO_BUILD_BUILD_DIR` redirection requires **Cargo 1.91+**. Read-only `status` and `scan` also work on older Cargo versions.
+Automatic `CARGO_BUILD_BUILD_DIR` redirection requires **Cargo 1.91+**.
+
+Read-only `status` and `scan` also work on older Cargo versions.
 
 ## Usage
 
@@ -96,15 +113,21 @@ dyrust build --release
 dyrust nextest run --profile ci
 ```
 
-Handled subcommands include `build`, `check`, `test`, `run`, `clippy`, `bench`, `doc`, `clean`, `nextest`, `hack`, `zigbuild`, `miri`, and `expand`.
+Handled subcommands:
+`build` / `check` / `test` / `run` / `clippy` / `bench` / `doc` / `clean` / `nextest` / `hack` / `zigbuild` / `miri` / `expand`
 
-`dyrust pack --apply` automatically chooses the fastest optimal strategy for the filesystem: OS transparent in-place compression including referenced `target/` directories on NTFS (LZX), APFS (HFS), and Btrfs (zstd), or CAS zstd archiving on other filesystems (such as ext4). Pass `--archive` to force CAS archiving (single-pass SHA-256 + zstd level 1, splitting `<profile>@incremental` from main profile buckets). Restoring unpacks only the requested profile (`debug`, `release`, `doc`, or `<triple>/<profile>`) and skips expired incremental caches automatically. `index.json` skips re-hashing and re-compressing when the cached CAS blob is still present (such as when shared across slots or the global pool) using a fast header check.
+How optimization works:
 
-Safe external crates (excluding workspace members and build-script crates) are harvested into a bounded shared crate pool tagged by `rustc` / environment fingerprint so unrelated projects and existing slots after `Cargo.lock` updates can reuse matching artifacts — via zero-copy CoW reflink (`fclonefileat` / `FICLONE`) on APFS, Btrfs, and XFS when available. Packing runs outside the global storage lock so background compression does not block other workspaces. Deleted workspaces are flagged as orphaned for immediate eviction on `prune`.
+- **Auto-optimal compression**: `dyrust pack --apply` selects the fastest optimal strategy for the filesystem—transparent in-place compression (NTFS=LZX / APFS=HFS / Btrfs=zstd) including referenced `target/` directories while preserving hardlinks, or CAS zstd archiving on other filesystems (such as ext4).
+- **Explicit CAS archiving**: Pass `--archive` to force CAS archiving (single-pass SHA-256 + zstd level 1). `index.json` skips re-hashing and re-compressing via a fast header check when the cached CAS blob is still present (such as when shared across slots or the global pool).
+- **Profile partitioning & minimal restore**: Splits `<profile>@incremental` and `<profile>@debuginfo` buckets so restores unpack only the requested profile and automatically skip expired incremental caches, external debuginfo for `check` / `clippy` / `doc` / `lean`, and incremental caches when `CARGO_INCREMENTAL=0`.
+- **Shared crate pool & CoW seeding**: Harvests safe external crates (excluding workspace members and build-script crates) tagged by `rustc` / environment fingerprint into a bounded pool so unrelated projects and existing slots after `Cargo.lock` updates reuse matching artifacts (via zero-copy CoW reflinks on APFS / Btrfs / XFS).
+- **Non-blocking & orphan eviction**: Packing runs outside the global storage lock so background compression never blocks other workspaces. Deleted workspaces are flagged as orphaned for immediate eviction on `prune`.
 
 Pack idle slots, enforce limits, clean `CARGO_HOME` caches, or view and change the policy:
 
 ```sh
+dyrust pack --apply
 dyrust pack --min-age-days 7
 dyrust pack --min-age-days 7 --apply
 dyrust pack --archive --apply
@@ -117,16 +140,18 @@ dyrust policy --sync
 dyrust policy
 ```
 
-`pack`, `prune`, and `scan --pack` preview changes unless you pass `--apply`. `prune --apply` can delete archived blobs and force a rebuild later.
+`pack`, `prune`, and `scan --pack` preview changes unless you pass `--apply`.
+
+`prune --apply` can delete archived blobs and force a rebuild later.
 
 ## Comparison & interoperability
 
 | Tool / approach | Strength | Difference from DyRust | Can combine? |
 | --- | --- | --- | --- |
 | `sccache` / `kache` (compiler caches) | Speeds up recompilation across workspaces via `RUSTC_WRAPPER` | Focuses on compile-time caching rather than compressing and restoring idle `target/` profiles (`kache` also relies on CoW reflinks for zero-copy space savings). | **Yes (complementary)** — cache builds with `sccache`/`kache` and compress idle slots with DyRust. |
-| `mr-boxington` (`mbx`) / shared `CARGO_TARGET_DIR` / external `build-dir` pools | Fast active-build reuse, slot pooling, or disk-budget control across worktrees | Targets active/shared build reuse rather than zstd + CAS archival of idle workspaces; shared `CARGO_TARGET_DIR` also serializes concurrent builds. | **Avoid together** — overlapping `cargo` wrappers or `CARGO_BUILD_BUILD_DIR` redirection conflict. |
+| `mr-boxington` (`mbx`) / shared `CARGO_TARGET_DIR` / external `build-dir` pools | Fast active-build reuse, slot pooling, or disk-budget control across worktrees | Targets active/shared build reuse rather than transparent compression or zstd + CAS archival of idle workspaces; shared `CARGO_TARGET_DIR` also serializes concurrent builds. | **Avoid together** — overlapping `cargo` wrappers or `CARGO_BUILD_BUILD_DIR` redirection conflict. |
 | `cargo-sweep` / `kondo` / `cargo-clean-all` (cleaners & GC) | Quickly deletes old `target/` directories | Deleted projects require a full rebuild; DyRust compresses idle intermediates and restores them automatically. | **Yes (with care)** — fine for unmanaged projects; use `dyrust prune` instead of deleting `~/.dyrust` directly. |
-| `worktrunk` (CoW worktree seeding) / Btrfs, ZFS, APFS CoW | Instant zero-copy worktree cloning or filesystem-transparent compression | Requires CoW-capable filesystems; DyRust works on standard NTFS, ext4, and APFS (and uses CoW reflinks automatically where supported). | **Yes** — pair worktree management with DyRust, without duplicating full `target/` copies. |
+| `worktrunk` (CoW worktree seeding) / Btrfs, ZFS, APFS CoW | Instant zero-copy worktree cloning or filesystem-transparent compression | Requires CoW-capable filesystems; DyRust works on standard NTFS, ext4, and APFS, and automatically uses OS transparent compression and CoW reflinks where supported. | **Yes** — pair worktree management with DyRust, without duplicating full `target/` copies. |
 
 ## Modes
 
@@ -139,7 +164,8 @@ Set `DYRUST_STORAGE_MODE` to control automatic behavior:
 | `compact` | Keeps debuginfo and packs after each passing eligible `cargo test`. |
 | `off` | Disables automatic management and maintenance. |
 
-When `CI` is set, the mode defaults to `off` unless `DYRUST_STORAGE_MODE` is explicitly specified. You can also pause maintenance with `dyrust policy --disable` and revert to built-in defaults with `dyrust policy --reset`.
+- When `CI` is set, the mode defaults to `off` unless `DYRUST_STORAGE_MODE` is explicitly specified.
+- Pause maintenance with `dyrust policy --disable` and revert to built-in defaults with `dyrust policy --reset`.
 
 ## Shell and editor setup
 
@@ -151,7 +177,9 @@ dyrust setup ide --install
 dyrust setup schedule --install
 ```
 
-When `[TARGET]` is omitted, `setup` auto-detects the current shell (`powershell`, `bash`, `zsh`, `fish`, or `nushell`); you can still pass a shell name explicitly. Pass `--path <file>` to target a custom config file. Use `DYRUST_STORAGE_SLOT` (for example `editor` or `terminal`) to keep concurrent tools on separate intermediate directories.
+- When `[TARGET]` is omitted, `setup` auto-detects the current shell (`powershell`, `bash`, `zsh`, `fish`, or `nushell`); explicit shell targets remain supported.
+- Pass `--path <file>` to target a custom config file.
+- Use `DYRUST_STORAGE_SLOT` (for example `editor` or `terminal`) to keep concurrent tools on separate intermediate directories.
 
 ## Uninstall
 
@@ -168,8 +196,8 @@ cargo uninstall dyrust
 
 ## Documentation
 
-- [Storage guide](docs/storage.md) (modes, profiles, shared pool, background pack, scheduler, policies, Windows NTFS compression)
-- [Roadmap](docs/roadmap.md) (post-release remote CAS sync and CI caching)
+- [Storage guide](docs/storage.md) (modes, profiles, shared pool, background pack, scheduler, policies, OS transparent compression (NTFS / APFS / Btrfs))
+- [Roadmap](docs/roadmap.md) (`v0.4.0` plan: unchanged workspace crate seeding, `CARGO_HOME` transparent compression, `dyrust doctor` / future: remote CAS sync & bidirectional CI seeding)
 - [Benchmarks](BENCHMARKS.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
