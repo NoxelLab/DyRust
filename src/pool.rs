@@ -1,6 +1,7 @@
 use crate::{
     fs_util::{
-        ensure_dir_create, ensure_regular, now_secs, read_json, valid_key, write_json_atomic,
+        ensure_dir_create, ensure_regular, is_plain_path, now_secs, read_json, valid_key,
+        write_json_atomic,
     },
     pack, seed,
 };
@@ -60,10 +61,20 @@ fn entries_equal(a: &pack::Archive, b: &pack::Archive) -> bool {
 
 impl PoolIndex {
     pub(crate) fn load(root: &Path) -> Result<Self> {
-        let path = root.join("pool/index.json");
+        let dir = root.join("pool");
+        match dir.symlink_metadata() {
+            Ok(meta) => ensure!(
+                is_plain_path(&dir, &meta) && meta.is_dir(),
+                "unsafe pool directory"
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err.into()),
+        }
+        let path = dir.join("index.json");
         if !path.try_exists()? {
             return Ok(Self::default());
         }
+        ensure_regular(&path)?;
         let pool: Self = read_json(&path)?;
         ensure!(
             pool.version == POOL_VERSION,
@@ -88,8 +99,16 @@ impl PoolIndex {
 
     pub(crate) fn save(&self, root: &Path) -> Result<()> {
         let dir = root.join("pool");
-        let path = dir.join("index.json");
         if self.crate_count() == 0 {
+            match dir.symlink_metadata() {
+                Ok(meta) => ensure!(
+                    is_plain_path(&dir, &meta) && meta.is_dir(),
+                    "unsafe pool directory"
+                ),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
+            let path = dir.join("index.json");
             if path.try_exists()? {
                 ensure_regular(&path)?;
                 fs::remove_file(&path)?;
@@ -100,7 +119,35 @@ impl PoolIndex {
             return Ok(());
         }
         ensure_dir_create(&dir)?;
-        write_json_atomic(&path, self, true)
+        write_json_atomic(&dir.join("index.json"), self, true)
+    }
+
+    pub(crate) fn prune_missing_blobs(&mut self, objects: &Path) -> bool {
+        let mut changed = false;
+        self.profiles.retain(|_, crates| {
+            let before = crates.len();
+            crates.retain(|_, item| {
+                item.entries
+                    .values()
+                    .filter(|e| !e.hash.is_empty())
+                    .all(|e| {
+                        if !valid_key(&e.hash) {
+                            return false;
+                        }
+                        let path = objects.join(&e.hash);
+                        match path.symlink_metadata() {
+                            Ok(meta) => is_plain_path(&path, &meta) && meta.is_file(),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(_) => true,
+                        }
+                    })
+            });
+            if crates.len() != before {
+                changed = true;
+            }
+            !crates.is_empty()
+        });
+        changed
     }
 
     pub(crate) fn all_hashes(&self) -> HashSet<String> {
@@ -284,6 +331,27 @@ impl PoolIndex {
                 item.last_used = now;
             }
         }
+    }
+
+    pub(crate) fn remove_blobs(&mut self, hashes: &HashSet<String>) -> bool {
+        if hashes.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        self.profiles.retain(|_, crates| {
+            let before = crates.len();
+            crates.retain(|_, item| {
+                !item
+                    .entries
+                    .values()
+                    .any(|e| !e.hash.is_empty() && hashes.contains(&e.hash))
+            });
+            if crates.len() != before {
+                changed = true;
+            }
+            !crates.is_empty()
+        });
+        changed
     }
 
     pub(crate) fn evict_to_budget(
@@ -683,6 +751,123 @@ mod tests {
             pool.matching_crates("debug", &wanted, None, &HashSet::new(), &HashSet::new())
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_blobs_drops_only_matching_crates_and_empty_profiles() {
+        let mut pool = PoolIndex::default();
+        let bad_hash = "b".repeat(64);
+        let good_hash = "a".repeat(64);
+        let make_crate = |pkg: &str, hash: &str| PoolCrate {
+            pkg: pkg.to_owned(),
+            hash: hash.to_owned(),
+            lock_pkgs: vec![1],
+            toolchain_key: Some("tc".to_owned()),
+            last_used: 1,
+            logical_bytes: 100,
+            entries: BTreeMap::from([(
+                format!("deps/lib{pkg}.rlib"),
+                pack::Entry {
+                    link: None,
+                    hash: hash.to_owned(),
+                    size: 100,
+                    mtime: std::time::Duration::from_secs(1),
+                    #[cfg(unix)]
+                    mode: 0o644,
+                },
+            )]),
+        };
+        pool.profiles.insert(
+            "debug".to_owned(),
+            BTreeMap::from([
+                ("bad".to_owned(), make_crate("bad", &bad_hash)),
+                ("good".to_owned(), make_crate("good", &good_hash)),
+            ]),
+        );
+        pool.profiles.insert(
+            "release".to_owned(),
+            BTreeMap::from([("bad_rel".to_owned(), make_crate("bad_rel", &bad_hash))]),
+        );
+
+        let removed = HashSet::from([bad_hash]);
+        assert!(pool.remove_blobs(&removed));
+        assert!(!pool.profiles.contains_key("release"));
+        assert_eq!(pool.profiles["debug"].len(), 1);
+        assert!(pool.profiles["debug"].contains_key("good"));
+        assert!(!pool.remove_blobs(&removed));
+    }
+
+    #[test]
+    fn load_and_empty_save_reject_non_dir_or_symlink_pool() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        let ext_index = outside.join("index.json");
+        fs::write(&ext_index, "{}")?;
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("pool"))?;
+        #[cfg(not(unix))]
+        fs::write(root.join("pool"), "not-a-dir")?;
+
+        assert!(PoolIndex::load(&root).is_err());
+        assert!(PoolIndex::default().save(&root).is_err());
+        assert_eq!(fs::read_to_string(&ext_index)?, "{}");
+        Ok(())
+    }
+
+    #[test]
+    fn prune_missing_blobs_drops_crates_referencing_missing_objects() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let objects = temp.path().join("objects");
+        fs::create_dir_all(&objects)?;
+        let present = "a".repeat(64);
+        let missing = "b".repeat(64);
+        fs::write(objects.join(&present), b"ok")?;
+
+        let make_crate = |hash: &str| PoolCrate {
+            pkg: "dep".to_owned(),
+            hash: hash.to_owned(),
+            lock_pkgs: vec![1],
+            toolchain_key: Some("tc".to_owned()),
+            last_used: 1,
+            logical_bytes: 2,
+            entries: BTreeMap::from([(
+                "deps/libdep.rlib".to_owned(),
+                pack::Entry {
+                    link: None,
+                    hash: hash.to_owned(),
+                    size: 2,
+                    mtime: std::time::Duration::from_secs(1),
+                    #[cfg(unix)]
+                    mode: 0o644,
+                },
+            )]),
+        };
+        let mut pool = PoolIndex::default();
+        pool.profiles.insert(
+            "debug".to_owned(),
+            BTreeMap::from([
+                ("good".to_owned(), make_crate(&present)),
+                ("dead".to_owned(), make_crate(&missing)),
+            ]),
+        );
+        assert!(pool.prune_missing_blobs(&objects));
+        assert_eq!(pool.profiles["debug"].len(), 1);
+        assert!(pool.profiles["debug"].contains_key("good"));
+        assert!(!pool.prune_missing_blobs(&objects));
+
+        let non_file_hash = "c".repeat(64);
+        fs::create_dir(objects.join(&non_file_hash))?;
+        pool.profiles
+            .entry("debug".to_owned())
+            .or_default()
+            .insert("dir_blob".to_owned(), make_crate(&non_file_hash));
+        assert!(pool.prune_missing_blobs(&objects));
+        assert!(!pool.profiles["debug"].contains_key("dir_blob"));
         Ok(())
     }
 }

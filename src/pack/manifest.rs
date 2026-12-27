@@ -315,4 +315,5 @@ pub(crate) struct PackStats {
     pub index_hits: usize,
     pub hashed_files: usize,
     pub replaced_hashes: HashSet<String>,
+    pub yielded: bool,
 }

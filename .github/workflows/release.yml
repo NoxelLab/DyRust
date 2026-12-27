@@ -45,7 +45,7 @@ jobs:
             bin_ext: ".exe"
             cross_aarch64: false
           - target: aarch64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
             archive_ext: tar.gz
             bin_ext: ""
             cross_aarch64: false
@@ -143,6 +143,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Resolve release tag
         id: meta
@@ -175,6 +177,11 @@ jobs:
           cd dist
           sha256sum dyrust-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest release artifacts
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
 
       - uses: softprops/action-gh-release@v3
         with:

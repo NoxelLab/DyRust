@@ -2,6 +2,7 @@ use crate::{
     fs_util::canonical_path_string, lease::Lease, pack::RestoreFilter, settings, store::Store,
 };
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -50,6 +51,116 @@ pub(crate) fn process_gone(pid: u32) -> bool {
         CloseHandle(h);
         ended
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChildRecord {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
+}
+
+pub(crate) fn read_child_record(path: &Path) -> Result<ChildRecord> {
+    let val: Value = crate::fs_util::read_json(path)?;
+    match val {
+        Value::Number(num) => {
+            let pid = u32::try_from(num.as_u64().context("invalid child pid")?)
+                .context("child pid overflow")?;
+            Ok(ChildRecord {
+                pid,
+                start_time: None,
+            })
+        }
+        other => Ok(serde_json::from_value(other)?),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, FILETIME},
+            System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        // SAFETY: requests limited query access only and always closes the returned handle.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut creation = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut exit = creation;
+            let mut kernel = creation;
+            let mut user = creation;
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(h);
+            ok.then_some(
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+            )
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_linux_proc_stat_starttime(&stat)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p = i32::try_from(pid).ok()?;
+        let buf_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: proc_bsdinfo is a plain C struct safe to zero-initialize before proc_pidinfo fills it.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: passes a valid mutable buffer matching buf_size for PROC_PIDTBSDINFO.
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                p,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::from_mut(&mut info).cast(),
+                buf_size,
+            )
+        };
+        if rc != buf_size {
+            return None;
+        }
+        Some(
+            info.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+pub(crate) fn child_process_gone(record: ChildRecord) -> bool {
+    if record.pid == 0 {
+        return false;
+    }
+    if process_gone(record.pid) {
+        return true;
+    }
+    if let Some(expected) = record.start_time {
+        return match process_start_time(record.pid) {
+            Some(actual) => actual != expected,
+            None => process_gone(record.pid),
+        };
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -511,8 +622,12 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
     let cache_key =
         crate::metadata::meta_cache_key(&cwd, manifest_arg.as_deref(), parsed.toolchain.as_deref());
     let (resolved, from_cache) = match crate::metadata::load_cached(&cache_dir, &cache_key) {
-        Some(hit) => (hit, true),
+        Some(hit) => {
+            crate::fs_util::debug_log("auto", "meta-cache hit");
+            (hit, true)
+        }
         None => {
+            crate::fs_util::debug_log("auto", "meta-cache miss; running cargo metadata");
             let mut probe = Command::new("cargo");
             if let Some(tool) = &parsed.toolchain {
                 probe.arg(tool);
@@ -703,17 +818,143 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
     Ok(Some((lease, lean_active)))
 }
 
+#[cfg(unix)]
+struct ErrnoGuard {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    saved: libc::c_int,
+}
+
+#[cfg(unix)]
+impl ErrnoGuard {
+    fn save() -> Self {
+        #[cfg(target_os = "linux")]
+        // SAFETY: __errno_location returns the thread-local errno pointer and is async-signal-safe.
+        let saved = unsafe { *libc::__errno_location() };
+        #[cfg(target_os = "macos")]
+        // SAFETY: __error returns the thread-local errno pointer and is async-signal-safe.
+        let saved = unsafe { *libc::__error() };
+        Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            saved,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ErrnoGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: restores the thread-local errno captured at handler entry.
+        unsafe {
+            *libc::__errno_location() = self.saved;
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: restores the thread-local errno captured at handler entry.
+        unsafe {
+            *libc::__error() = self.saved;
+        }
+    }
+}
+
+#[cfg(unix)]
+static ACTIVE_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+static TERM_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn forward_sigterm_handler(_sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let _errno = ErrnoGuard::save();
+    TERM_RECEIVED.store(true, Ordering::SeqCst);
+    let pid = ACTIVE_CHILD_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: libc::kill is async-signal-safe and forwards SIGTERM to the tracked child process.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
 struct ChildInterruptGuard {
     #[cfg(unix)]
-    prev: Option<libc::sigaction>,
+    prev_int: Option<libc::sigaction>,
+    #[cfg(unix)]
+    prev_term: Option<libc::sigaction>,
     #[cfg(windows)]
     installed: bool,
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn ignore_ctrl_c_handler(ctrl_type: u32) -> i32 {
-    use windows_sys::Win32::System::Console::CTRL_C_EVENT;
-    i32::from(ctrl_type == CTRL_C_EVENT)
+unsafe extern "system" fn ignore_console_ctrl_handler(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    i32::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
+}
+
+#[cfg(unix)]
+fn disarm_sigterm() {
+    use std::sync::atomic::Ordering;
+    // SAFETY: blocks SIGTERM on the current thread while clearing ACTIVE_CHILD_PID and TERM_RECEIVED, then restores the prior mask.
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        let masked = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask) == 0;
+        ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+        TERM_RECEIVED.store(false, Ordering::SeqCst);
+        if masked {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_child_fallback_disarm(child: &mut std::process::Child) -> std::io::Result<ExitStatus> {
+    use std::sync::atomic::Ordering;
+    loop {
+        // SAFETY: blocks SIGTERM across try_wait and PID disarm so a reaped child's PID cannot be signaled after reuse.
+        let (masked, old_mask) = unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            let mut old_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            let ok = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask) == 0;
+            (ok, old_mask)
+        };
+        if !masked {
+            ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+            TERM_RECEIVED.store(false, Ordering::SeqCst);
+            return child.wait();
+        }
+        let polled = child.try_wait();
+        match polled {
+            Ok(Some(status)) => {
+                ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+                TERM_RECEIVED.store(false, Ordering::SeqCst);
+                // SAFETY: restores the signal mask saved immediately above after clearing PID state.
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                }
+                return Ok(status);
+            }
+            Err(err) => {
+                ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+                TERM_RECEIVED.store(false, Ordering::SeqCst);
+                // SAFETY: restores the signal mask saved immediately above after clearing PID state.
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                }
+                return Err(err);
+            }
+            Ok(None) => {
+                // SAFETY: restores the prior mask while sleeping so SIGTERM forwarding remains active until exit.
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 impl ChildInterruptGuard {
@@ -721,8 +962,9 @@ impl ChildInterruptGuard {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            use std::sync::atomic::Ordering;
             // SAFETY: libc::sigaction queries the current SIGINT disposition into a zeroed struct.
-            let prev = unsafe {
+            let prev_int = unsafe {
                 let mut current: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) == 0
                     && current.sa_sigaction != libc::SIG_IGN
@@ -739,23 +981,53 @@ impl ChildInterruptGuard {
                     None
                 }
             };
-            if prev.is_some() {
+            ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+            TERM_RECEIVED.store(false, Ordering::SeqCst);
+            // SAFETY: libc::sigaction queries and installs an async-signal-safe SIGTERM forwarder.
+            let prev_term = unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut current) == 0
+                    && current.sa_sigaction != libc::SIG_IGN
+                {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = forward_sigterm_handler as *const () as usize;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) == 0 {
+                        Some(current)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if prev_int.is_some() || prev_term.is_some() {
                 // SAFETY: libc::signal with SIG_DFL is async-signal-safe and performs no allocations.
                 unsafe {
-                    cmd.pre_exec(|| {
-                        libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    cmd.pre_exec(move || {
+                        if prev_int.is_some() {
+                            libc::signal(libc::SIGINT, libc::SIG_DFL);
+                        }
+                        if prev_term.is_some() {
+                            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                        }
                         Ok(())
                     });
                 }
             }
-            Self { prev }
+            Self {
+                prev_int,
+                prev_term,
+            }
         }
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
             let _ = cmd;
-            // SAFETY: ignore_ctrl_c_handler has the required system ABI and touches no shared state.
-            let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 1) != 0 };
+            // SAFETY: ignore_console_ctrl_handler has the required system ABI and touches no shared state.
+            let installed =
+                unsafe { SetConsoleCtrlHandler(Some(ignore_console_ctrl_handler), 1) != 0 };
             Self { installed }
         }
         #[cfg(not(any(unix, windows)))]
@@ -764,15 +1036,93 @@ impl ChildInterruptGuard {
             Self {}
         }
     }
+
+    fn track_child(&self, pid: u32) {
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::Ordering;
+            if self.prev_term.is_some()
+                && let Ok(p) = i32::try_from(pid)
+                && p > 0
+            {
+                ACTIVE_CHILD_PID.store(p, Ordering::SeqCst);
+                if TERM_RECEIVED.load(Ordering::SeqCst) {
+                    // SAFETY: forwards a SIGTERM received before spawn registered the child PID.
+                    unsafe {
+                        libc::kill(p, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+        }
+    }
+
+    fn wait_and_disarm_child(
+        &self,
+        child: &mut std::process::Child,
+    ) -> std::io::Result<ExitStatus> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.prev_term.is_some() {
+            let id = child.id();
+            loop {
+                // SAFETY: siginfo_t is a plain C struct safe to zero-initialize before waitid writes it.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: WEXITED | WNOWAIT waits for the child without reaping it, preventing PID reuse until disarm completes.
+                let rc = unsafe {
+                    libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
+                };
+                if rc == 0 {
+                    disarm_sigterm();
+                    return child.wait();
+                }
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ECHILD) => {
+                        disarm_sigterm();
+                        return child.wait();
+                    }
+                    _ => {
+                        crate::fs_util::debug_log(
+                            "auto",
+                            format!("waitid fallback before reap: {err}"),
+                        );
+                        return wait_child_fallback_disarm(child);
+                    }
+                }
+            }
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        if self.prev_term.is_some() {
+            return wait_child_fallback_disarm(child);
+        }
+        #[cfg(not(unix))]
+        let _ = self;
+        child.wait()
+    }
 }
 
 impl Drop for ChildInterruptGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(prev) = self.prev.take() {
-            // SAFETY: prev was captured directly from libc::sigaction for SIGINT.
-            unsafe {
-                libc::sigaction(libc::SIGINT, &prev, std::ptr::null_mut());
+        {
+            use std::sync::atomic::Ordering;
+            ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+            TERM_RECEIVED.store(false, Ordering::SeqCst);
+            if let Some(prev) = self.prev_term.take() {
+                // SAFETY: prev was captured directly from libc::sigaction for SIGTERM.
+                unsafe {
+                    libc::sigaction(libc::SIGTERM, &prev, std::ptr::null_mut());
+                }
+            }
+            if let Some(prev) = self.prev_int.take() {
+                // SAFETY: prev was captured directly from libc::sigaction for SIGINT.
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &prev, std::ptr::null_mut());
+                }
             }
         }
         #[cfg(windows)]
@@ -780,7 +1130,7 @@ impl Drop for ChildInterruptGuard {
             use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
             // SAFETY: removes the exact handler installed by ChildInterruptGuard::install.
             unsafe {
-                SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 0);
+                SetConsoleCtrlHandler(Some(ignore_console_ctrl_handler), 0);
             }
         }
     }
@@ -794,7 +1144,7 @@ fn execute(
     if lease_info.as_ref().is_some_and(|(_, lean)| *lean) {
         configure_lean_test(cmd);
     }
-    let _ctrl_guard = ChildInterruptGuard::install(cmd);
+    let ctrl_guard = ChildInterruptGuard::install(cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -804,13 +1154,19 @@ fn execute(
             return Err(err.into());
         }
     };
+    ctrl_guard.track_child(child.id());
     let Some((lease, lean_active)) = lease_info else {
-        return Ok(child.wait()?);
+        return Ok(ctrl_guard.wait_and_disarm_child(&mut child)?);
     };
     let slot = lease.target.parent().context("missing slot")?;
     let register = || -> Result<()> {
+        let record = ChildRecord {
+            pid: child.id(),
+            start_time: process_start_time(child.id()),
+        };
+        let bytes = serde_json::to_vec(&record)?;
         let mut tmp = tempfile::NamedTempFile::new_in(slot)?;
-        tmp.write_all(child.id().to_string().as_bytes())?;
+        tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         let child_path = slot.join("child.json");
         tmp.persist_noclobber(&child_path)?;
@@ -820,7 +1176,7 @@ fn execute(
     if let Err(err) = register() {
         eprintln!("dyrust: cannot register child, crash recovery disabled: {err:#}");
     }
-    let status = child.wait()?;
+    let status = ctrl_guard.wait_and_disarm_child(&mut child)?;
     let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
     let is_clean = parse_cargo_invocation(&raw).is_some_and(|p| p.op == "clean");
     let in_place_eligible = status.success() && !is_clean;
@@ -830,19 +1186,44 @@ fn execute(
     Ok(status)
 }
 
+const DEFAULT_BUSY_WAIT_SECS: u64 = 30;
+const BUSY_WARN_AFTER: Duration = Duration::from_secs(2);
+
+fn parse_busy_wait_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_BUSY_WAIT_SECS, |secs| secs.clamp(1, 3600))
+}
+
+fn busy_wait_limit() -> Duration {
+    let raw = std::env::var("DYRUST_BUSY_WAIT_SECS").ok();
+    Duration::from_secs(parse_busy_wait_secs(raw.as_deref()))
+}
+
 fn invoke(cmd: &mut Command) -> Result<ExitStatus> {
     let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
     if parse_cargo_invocation(&raw).is_none() {
+        crate::fs_util::debug_log("auto", "bypass: unmanaged cargo invocation");
         return execute(cmd, None, None);
     }
     let settings = settings::Settings::load()?;
     if !settings.enabled {
+        crate::fs_util::debug_log("auto", "bypass: storage mode off");
         return execute(cmd, None, None);
     }
     let start = Instant::now();
+    let limit = busy_wait_limit();
+    let mut warned = false;
     loop {
         match prepare(cmd, settings.lean_test) {
-            Err(err) if err.is::<Busy>() && start.elapsed() < Duration::from_secs(30) => {
+            Err(err) if err.is::<Busy>() && start.elapsed() < limit => {
+                if !warned && start.elapsed() >= BUSY_WARN_AFTER {
+                    warned = true;
+                    let slot = resolve_slot().unwrap_or_else(|_| "default".to_owned());
+                    eprintln!(
+                        "dyrust: waiting for active build or background pack in slot `{slot}`..."
+                    );
+                }
+                crate::fs_util::debug_log("auto", "slot busy; retrying after yield request");
                 std::thread::sleep(Duration::from_millis(150));
             }
             result => {
@@ -1292,5 +1673,89 @@ mod tests {
         let mut rustflags = Command::new("cargo");
         rustflags.env("RUSTFLAGS", "-Copt-level=2").args(["test"]);
         assert!(!lean_will_activate(&rustflags));
+    }
+
+    #[test]
+    fn child_record_parses_legacy_and_structured_formats_and_detects_pid_reuse() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let legacy = temp.path().join("legacy.json");
+        std::fs::write(&legacy, "4242")?;
+        assert_eq!(
+            read_child_record(&legacy)?,
+            ChildRecord {
+                pid: 4242,
+                start_time: None,
+            }
+        );
+        let structured = temp.path().join("structured.json");
+        std::fs::write(&structured, r#"{"pid":4242,"start_time":999}"#)?;
+        assert_eq!(
+            read_child_record(&structured)?,
+            ChildRecord {
+                pid: 4242,
+                start_time: Some(999),
+            }
+        );
+        let bad = temp.path().join("bad.json");
+        std::fs::write(&bad, "\"not-a-pid\"")?;
+        assert!(read_child_record(&bad).is_err());
+
+        let me = std::process::id();
+        if let Some(real_start) = process_start_time(me) {
+            assert!(!child_process_gone(ChildRecord {
+                pid: me,
+                start_time: Some(real_start),
+            }));
+            assert!(child_process_gone(ChildRecord {
+                pid: me,
+                start_time: Some(real_start.wrapping_add(1)),
+            }));
+        }
+        assert!(!child_process_gone(ChildRecord {
+            pid: 0,
+            start_time: Some(1),
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_handles_spaces_and_parens_in_comm() {
+        let stat = "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 1024 100 18446744073709551615";
+        assert_eq!(parse_linux_proc_stat_starttime(stat), Some(987654));
+        assert_eq!(parse_linux_proc_stat_starttime("1234 (short) S 1"), None);
+        assert_eq!(parse_linux_proc_stat_starttime("malformed"), None);
+    }
+
+    #[test]
+    fn parse_busy_wait_secs_handles_defaults_clamping_and_invalid_values() {
+        assert_eq!(parse_busy_wait_secs(None), 30);
+        assert_eq!(parse_busy_wait_secs(Some("")), 30);
+        assert_eq!(parse_busy_wait_secs(Some("abc")), 30);
+        assert_eq!(parse_busy_wait_secs(Some("0")), 1);
+        assert_eq!(parse_busy_wait_secs(Some("45")), 45);
+        assert_eq!(parse_busy_wait_secs(Some("99999")), 3600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_fallback_disarm_clears_pid_before_returning() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let mut immediate = Command::new("sh").args(["-c", "exit 0"]).spawn()?;
+        ACTIVE_CHILD_PID.store(i32::try_from(immediate.id())?, Ordering::SeqCst);
+        TERM_RECEIVED.store(true, Ordering::SeqCst);
+        assert!(wait_child_fallback_disarm(&mut immediate)?.success());
+        assert_eq!(ACTIVE_CHILD_PID.load(Ordering::SeqCst), 0);
+        assert!(!TERM_RECEIVED.load(Ordering::SeqCst));
+
+        let mut delayed = Command::new("sh")
+            .args(["-c", "sleep 0.05; exit 0"])
+            .spawn()?;
+        ACTIVE_CHILD_PID.store(i32::try_from(delayed.id())?, Ordering::SeqCst);
+        TERM_RECEIVED.store(true, Ordering::SeqCst);
+        assert!(wait_child_fallback_disarm(&mut delayed)?.success());
+        assert_eq!(ACTIVE_CHILD_PID.load(Ordering::SeqCst), 0);
+        assert!(!TERM_RECEIVED.load(Ordering::SeqCst));
+        Ok(())
     }
 }

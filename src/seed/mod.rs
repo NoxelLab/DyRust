@@ -513,6 +513,10 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
         ));
 
     if seeded_bytes == 0 {
+        crate::fs_util::debug_log(
+            "seed",
+            format!("no matching artifacts for `{}`", req.profile),
+        );
         return Ok(None);
     }
 
@@ -527,8 +531,13 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
         publish_delta_files(staging.path(), &dest_profile)?
     };
     if published_bytes == 0 {
+        crate::fs_util::debug_log("seed", "staged seed published 0 bytes");
         return Ok(None);
     }
+    crate::fs_util::debug_log(
+        "seed",
+        format!("seeded {published_bytes} bytes into `{}`", req.profile),
+    );
     Ok(Some(SeedReport {
         bytes: published_bytes,
     }))

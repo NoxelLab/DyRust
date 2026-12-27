@@ -281,6 +281,14 @@ impl Store {
                         let _ = fs::remove_file(&hot_file);
                     }
                 }
+                if let Ok(mut pool) = PoolIndex::load(&self.root)
+                    && pool.remove_blobs(&corrupt_hashes)
+                    && let Err(save_err) = pool.save(&self.root)
+                {
+                    eprintln!(
+                        "dyrust: failed to update shared pool index after quarantine: {save_err:#}"
+                    );
+                }
                 if let Ok(Some(_gc)) = try_open_lock_exclusive(&self.gc_lock) {
                     let quarantine = self.root.join("quarantine");
                     ensure_dir_create(&quarantine)?;

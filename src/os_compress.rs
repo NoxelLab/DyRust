@@ -47,6 +47,7 @@ pub(crate) struct InPlaceCompressStats {
     pub before_logical_bytes: u64,
     pub before_disk_bytes: u64,
     pub after_disk_bytes: u64,
+    pub yielded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,19 +782,34 @@ fn is_transient_io(err: &std::io::Error) -> bool {
 
 fn walk_plain_files(
     root: &Path,
-    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+    visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
 ) -> Result<()> {
+    let _ = walk_plain_files_interruptible(root, &|| false, visit)?;
+    Ok(())
+}
+
+fn walk_plain_files_interruptible(
+    root: &Path,
+    should_stop: &(impl Fn() -> bool + Sync),
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+) -> Result<bool> {
     if !is_plain_dir(root) {
-        return Ok(());
+        return Ok(false);
     }
     let mut pending = vec![root.to_owned()];
     while let Some(base) = pending.pop() {
+        if should_stop() {
+            return Ok(true);
+        }
         let entries = match fs::read_dir(&base) {
             Ok(it) => it,
             Err(e) if is_transient_io(&e) => continue,
             Err(e) => return Err(e.into()),
         };
         for entry in entries {
+            if should_stop() {
+                return Ok(true);
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) if is_transient_io(&e) => continue,
@@ -823,21 +839,32 @@ fn walk_plain_files(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn tree_logical_bytes(root: &Path) -> u64 {
+    tree_logical_bytes_interruptible(root, &|| false).unwrap_or(0)
+}
+
+pub(crate) fn tree_logical_bytes_interruptible(
+    root: &Path,
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Option<u64> {
+    if should_stop() {
+        return None;
+    }
     let mut seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut total = 0u64;
-    let _ = walk_plain_files(root, |path, meta| {
+    let yielded = walk_plain_files_interruptible(root, should_stop, |path, meta| {
         if let Ok(id) = crate::scan::identity(path, meta)
             && seen.insert(id)
         {
             total = total.saturating_add(meta.len());
         }
         Ok(())
-    });
-    total
+    })
+    .ok()?;
+    if yielded { None } else { Some(total) }
 }
 
 fn compress_jobs(backend: CompressionBackend) -> usize {
@@ -944,14 +971,30 @@ pub(crate) fn compress_tree_in_place_filtered(
     backend: CompressionBackend,
     skip_file: impl Fn(&Path) -> bool,
 ) -> Result<InPlaceCompressStats> {
+    compress_tree_in_place_filtered_interruptible(root, extra_roots, backend, skip_file, &|| false)
+}
+
+pub(crate) fn compress_tree_in_place_filtered_interruptible(
+    root: &Path,
+    extra_roots: &[&Path],
+    backend: CompressionBackend,
+    skip_file: impl Fn(&Path) -> bool,
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Result<InPlaceCompressStats> {
     if !backend.is_supported() || !root.try_exists()? {
         return Ok(InPlaceCompressStats::default());
+    }
+    if should_stop() {
+        return Ok(InPlaceCompressStats {
+            yielded: true,
+            ..Default::default()
+        });
     }
     let (_, extras) = dedup_roots(&[root], extra_roots);
     let mut seen: HashMap<crate::scan::Id, (Vec<PathBuf>, u64)> = HashMap::new();
     let mut before_logical = 0u64;
     let mut before_disk = 0u64;
-    walk_plain_files(root, |path, meta| {
+    if walk_plain_files_interruptible(root, should_stop, |path, meta| {
         if skip_file(path) {
             return Ok(());
         }
@@ -968,9 +1011,16 @@ pub(crate) fn compress_tree_in_place_filtered(
             seen.insert(id, (vec![path.to_owned()], meta.len()));
         }
         Ok(())
-    })?;
+    })? {
+        return Ok(InPlaceCompressStats {
+            before_logical_bytes: before_logical,
+            before_disk_bytes: before_disk,
+            yielded: true,
+            ..Default::default()
+        });
+    }
     for extra in &extras {
-        walk_plain_files(extra, |path, meta| {
+        if walk_plain_files_interruptible(extra, should_stop, |path, meta| {
             let id = match crate::scan::identity(path, meta) {
                 Ok(id) => id,
                 Err(e) if is_transient_io(&e) => return Ok(()),
@@ -980,7 +1030,14 @@ pub(crate) fn compress_tree_in_place_filtered(
                 push_unique_peer(peers, path);
             }
             Ok(())
-        })?;
+        })? {
+            return Ok(InPlaceCompressStats {
+                before_logical_bytes: before_logical,
+                before_disk_bytes: before_disk,
+                yielded: true,
+                ..Default::default()
+            });
+        }
     }
     let mut files: Vec<Vec<PathBuf>> = seen
         .into_values()
@@ -989,7 +1046,12 @@ pub(crate) fn compress_tree_in_place_filtered(
     let files_scanned = files.len();
     let compressed_count = std::sync::atomic::AtomicUsize::new(0);
     let skipped_external = std::sync::atomic::AtomicUsize::new(0);
+    let yielded = std::sync::atomic::AtomicBool::new(false);
     crate::pack::parallel(&mut files, compress_jobs(backend), |peers| {
+        if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
+            yielded.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         match compress_peers_in_place(peers, backend)? {
             CompressFileOutcome::Compressed => {
                 compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1001,9 +1063,20 @@ pub(crate) fn compress_tree_in_place_filtered(
         }
         Ok(())
     })?;
+    if yielded.into_inner() {
+        return Ok(InPlaceCompressStats {
+            files_scanned,
+            files_compressed: compressed_count.into_inner(),
+            skipped_external_links: skipped_external.into_inner(),
+            before_logical_bytes: before_logical,
+            before_disk_bytes: before_disk,
+            after_disk_bytes: 0,
+            yielded: true,
+        });
+    }
     let mut after_seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut after_disk = 0u64;
-    walk_plain_files(root, |path, meta| {
+    if walk_plain_files_interruptible(root, should_stop, |path, meta| {
         if skip_file(path) {
             return Ok(());
         }
@@ -1016,7 +1089,17 @@ pub(crate) fn compress_tree_in_place_filtered(
             after_disk = after_disk.saturating_add(file_disk_bytes(path, meta));
         }
         Ok(())
-    })?;
+    })? {
+        return Ok(InPlaceCompressStats {
+            files_scanned,
+            files_compressed: compressed_count.into_inner(),
+            skipped_external_links: skipped_external.into_inner(),
+            before_logical_bytes: before_logical,
+            before_disk_bytes: before_disk,
+            after_disk_bytes: 0,
+            yielded: true,
+        });
+    }
     Ok(InPlaceCompressStats {
         files_scanned,
         files_compressed: compressed_count.into_inner(),
@@ -1024,16 +1107,33 @@ pub(crate) fn compress_tree_in_place_filtered(
         before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
+        yielded: false,
     })
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn compress_shared_trees_in_place(
     primary_roots: &[&Path],
     witness_roots: &[&Path],
     backend: CompressionBackend,
 ) -> Result<InPlaceCompressStats> {
+    compress_shared_trees_in_place_interruptible(primary_roots, witness_roots, backend, &|| false)
+}
+
+pub(crate) fn compress_shared_trees_in_place_interruptible(
+    primary_roots: &[&Path],
+    witness_roots: &[&Path],
+    backend: CompressionBackend,
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Result<InPlaceCompressStats> {
     if !backend.is_supported() || primary_roots.is_empty() {
         return Ok(InPlaceCompressStats::default());
+    }
+    if should_stop() {
+        return Ok(InPlaceCompressStats {
+            yielded: true,
+            ..Default::default()
+        });
     }
     let (primaries, witnesses) = dedup_roots(primary_roots, witness_roots);
     if primaries.is_empty() || primaries.len() + witnesses.len() < 2 {
@@ -1048,7 +1148,7 @@ pub(crate) fn compress_shared_trees_in_place(
     }
     let mut seen: HashMap<crate::scan::Id, SharedEntry> = HashMap::new();
     for (root_idx, root) in primaries.iter().enumerate() {
-        walk_plain_files(root, |path, meta| {
+        if walk_plain_files_interruptible(root, should_stop, |path, meta| {
             if meta.len() < 4096 || is_already_compressed(path, meta, backend) {
                 return Ok(());
             }
@@ -1075,10 +1175,15 @@ pub(crate) fn compress_shared_trees_in_place(
                 );
             }
             Ok(())
-        })?;
+        })? {
+            return Ok(InPlaceCompressStats {
+                yielded: true,
+                ..Default::default()
+            });
+        }
     }
     for witness in &witnesses {
-        walk_plain_files(witness, |path, meta| {
+        if walk_plain_files_interruptible(witness, should_stop, |path, meta| {
             let id = match crate::scan::identity(path, meta) {
                 Ok(id) => id,
                 Err(e) if is_transient_io(&e) => return Ok(()),
@@ -1089,7 +1194,12 @@ pub(crate) fn compress_shared_trees_in_place(
                 push_unique_peer(&mut entry.peers, path);
             }
             Ok(())
-        })?;
+        })? {
+            return Ok(InPlaceCompressStats {
+                yielded: true,
+                ..Default::default()
+            });
+        }
     }
     let mut files: Vec<(Vec<PathBuf>, u64, u64)> = seen
         .into_values()
@@ -1113,7 +1223,12 @@ pub(crate) fn compress_shared_trees_in_place(
     let files_scanned = files.len();
     let compressed_count = std::sync::atomic::AtomicUsize::new(0);
     let skipped_external = std::sync::atomic::AtomicUsize::new(0);
+    let yielded = std::sync::atomic::AtomicBool::new(false);
     crate::pack::parallel(&mut files, compress_jobs(backend), |(peers, _, _)| {
+        if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
+            yielded.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         match compress_peers_in_place(peers, backend)? {
             CompressFileOutcome::Compressed => {
                 compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1125,8 +1240,30 @@ pub(crate) fn compress_shared_trees_in_place(
         }
         Ok(())
     })?;
+    if yielded.into_inner() {
+        return Ok(InPlaceCompressStats {
+            files_scanned,
+            files_compressed: compressed_count.into_inner(),
+            skipped_external_links: skipped_external.into_inner(),
+            before_logical_bytes: before_logical,
+            before_disk_bytes: before_disk,
+            after_disk_bytes: 0,
+            yielded: true,
+        });
+    }
     let mut after_disk = 0u64;
     for (peers, _, before) in &files {
+        if should_stop() {
+            return Ok(InPlaceCompressStats {
+                files_scanned,
+                files_compressed: compressed_count.into_inner(),
+                skipped_external_links: skipped_external.into_inner(),
+                before_logical_bytes: before_logical,
+                before_disk_bytes: before_disk,
+                after_disk_bytes: 0,
+                yielded: true,
+            });
+        }
         let disk = peers
             .first()
             .and_then(|p| p.symlink_metadata().ok().map(|m| file_disk_bytes(p, &m)))
@@ -1140,6 +1277,7 @@ pub(crate) fn compress_shared_trees_in_place(
         before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
+        yielded: false,
     })
 }
 
@@ -1383,6 +1521,32 @@ mod tests {
             &ext_a.symlink_metadata()?,
             backend
         ));
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn compress_tree_in_place_interruptible_stops_cleanly_on_yield() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree)?;
+        let data = vec![0x42u8; 128 * 1024];
+        for i in 0..4 {
+            fs::write(tree.join(format!("f{i}.rlib")), &data)?;
+        }
+        let backend = detect_backend(&tree);
+        if !backend.is_supported() {
+            return Ok(());
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let st =
+            compress_tree_in_place_filtered_interruptible(&tree, &[], backend, |_| false, &|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+            })?;
+        assert!(st.yielded);
+        for i in 0..4 {
+            assert_eq!(fs::read(tree.join(format!("f{i}.rlib")))?, data);
+        }
         Ok(())
     }
 }

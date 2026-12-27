@@ -347,6 +347,19 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             auto_fixable: false,
             suggested_command: Some("dyrust setup --install".to_owned()),
         });
+    } else if input.setup.shell_hook_outdated {
+        findings.push(Finding {
+            id: "shell_hook_outdated",
+            severity: "warn",
+            category: "compression_automation",
+            message: format!(
+                "Installed shell hook for `{}` is outdated compared to this dyrust version.",
+                input.setup.shell_target
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("dyrust setup --install".to_owned()),
+        });
     }
     if !input.setup.schedule_installed {
         findings.push(Finding {
@@ -358,6 +371,43 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             auto_fixable: false,
             suggested_command: Some("dyrust setup schedule --install".to_owned()),
         });
+    }
+    if let Some(bg) = input
+        .managed
+        .get("background_status")
+        .and_then(Value::as_object)
+    {
+        let mut push_bg_failure = |cmd_fallback: &str, entry: &Value| {
+            if entry["ok"] == false {
+                let cmd_name = entry["command"].as_str().unwrap_or(cmd_fallback);
+                let err_text = entry["error"].as_str().unwrap_or("unknown error");
+                let suggested = if cmd_name == "prune" {
+                    "dyrust prune --apply"
+                } else {
+                    "dyrust pack --apply"
+                };
+                findings.push(Finding {
+                    id: "background_worker_failed",
+                    severity: "warn",
+                    category: "compression_automation",
+                    message: format!("Last background `{cmd_name}` failed: {err_text}"),
+                    estimated_reclaim_bytes: 0,
+                    auto_fixable: false,
+                    suggested_command: Some(suggested.to_owned()),
+                });
+            }
+        };
+        if bg.get("ok").is_some() {
+            push_bg_failure("pack", &input.managed["background_status"]);
+        } else {
+            let mut keys: Vec<&str> = bg.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                if let Some(entry) = bg.get(key).filter(|v| v.is_object()) {
+                    push_bg_failure(key, entry);
+                }
+            }
+        }
     }
 
     let orphan_bytes: u64 = slots
@@ -432,7 +482,7 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
                 format_bytes(before_bytes),
                 format_bytes(quarantine_bytes),
             ),
-            estimated_reclaim_bytes: over.saturating_add(quarantine_bytes),
+            estimated_reclaim_bytes: over.max(quarantine_bytes),
             auto_fixable: false,
             suggested_command: Some("dyrust prune --apply".to_owned()),
         });
@@ -694,6 +744,20 @@ mod tests {
                 "quarantine_bytes": 1024,
                 "free_before_bytes": 3 * GIB,
                 "incompatible_slots": [{"slot": "a", "reason": "legacy"}],
+                "background_status": {
+                    "pack": {
+                        "command": "pack",
+                        "ok": false,
+                        "timestamp": now,
+                        "error": "simulated failure"
+                    },
+                    "prune": {
+                        "command": "prune",
+                        "ok": true,
+                        "timestamp": now + 1,
+                        "error": null
+                    }
+                },
                 "policy": {
                     "enabled": true,
                     "max_size": 20 * GIB,
@@ -755,6 +819,7 @@ mod tests {
                 shell_target: "powershell",
                 shell_profile: None,
                 shell_hook_installed: false,
+                shell_hook_outdated: false,
                 schedule_installed: false,
             },
             cargo_version: Some("cargo 1.90.0 (abc 2025-01-01)".to_owned()),
@@ -779,6 +844,7 @@ mod tests {
             "background_pack_disabled",
             "shell_hook_missing",
             "schedule_missing",
+            "background_worker_failed",
             "orphaned_slots",
             "expired_incremental_buckets",
             "budget_or_quarantine_state",
@@ -836,6 +902,7 @@ mod tests {
                 shell_target: "powershell",
                 shell_profile: None,
                 shell_hook_installed: true,
+                shell_hook_outdated: false,
                 schedule_installed: true,
             },
             cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
@@ -895,6 +962,7 @@ mod tests {
                 shell_target: "powershell",
                 shell_profile: None,
                 shell_hook_installed: true,
+                shell_hook_outdated: false,
                 schedule_installed: true,
             },
             cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
@@ -912,5 +980,45 @@ mod tests {
         let low = findings.iter().find(|f| f.id == "low_free_space").unwrap();
         assert!(low.message.contains("3.00 GiB"), "{}", low.message);
         assert!(!low.message.contains("0 B"), "{}", low.message);
+    }
+
+    #[test]
+    fn shell_hook_outdated_warns_when_installed_hook_differs() {
+        let input = DoctorInput {
+            managed_root: PathBuf::from(if cfg!(windows) {
+                r"D:\store\managed-v1"
+            } else {
+                "/tmp/store/managed-v1"
+            }),
+            managed: json!({
+                "exists": true,
+                "policy": { "enabled": true, "background_pack_in_place": true },
+                "slots": [],
+            }),
+            target: None,
+            cargo_home: None,
+            cargo_home_dir: None,
+            cargo_target_dir: None,
+            setup: SetupState {
+                shell_target: "bash",
+                shell_profile: None,
+                shell_hook_installed: true,
+                shell_hook_outdated: true,
+                schedule_installed: true,
+            },
+            cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
+            mode: Mode::Auto,
+            in_place_backend: "none",
+            in_place_supported: false,
+            build_dir_env_set: false,
+            rustc_wrapper: None,
+            cargo_incremental_env: None,
+            is_wsl: false,
+            is_windows: false,
+            now_secs: 1_800_000_000,
+        };
+        let findings = evaluate_findings(&input);
+        assert!(findings.iter().any(|f| f.id == "shell_hook_outdated"));
+        assert!(!findings.iter().any(|f| f.id == "shell_hook_missing"));
     }
 }

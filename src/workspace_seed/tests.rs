@@ -153,21 +153,21 @@ fn build_dep_info_bin(
     let mut out = Vec::new();
     out.extend_from_slice(header);
     out.push(has_env);
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
     for (path_type, path, checksum_tag) in files {
         out.push(*path_type);
-        out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(path.len()).unwrap().to_le_bytes());
         out.extend_from_slice(path);
         out.push(*checksum_tag);
     }
     if has_env == 1 {
-        out.extend_from_slice(&(envs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(envs.len()).unwrap().to_le_bytes());
         for (key, val_tag, val) in envs {
-            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
             out.extend_from_slice(key);
             out.push(*val_tag);
             if *val_tag == 1 {
-                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(&u32::try_from(val.len()).unwrap().to_le_bytes());
                 out.extend_from_slice(val);
             }
         }

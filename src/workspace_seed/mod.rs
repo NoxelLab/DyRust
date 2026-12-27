@@ -628,6 +628,10 @@ pub(crate) fn seed_unchanged_workspace_crates(
     live_candidates: &[CandidateSlot],
 ) -> u64 {
     if req.dest_member_info.is_empty() || req.toolchain_key.is_none() {
+        crate::fs_util::debug_log(
+            "workspace_seed",
+            "skipped: empty member info or missing toolchain_key",
+        );
         return 0;
     }
     let dest_members_map: HashMap<&str, &WorkspaceMemberInfo> = req

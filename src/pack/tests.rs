@@ -422,8 +422,12 @@ fn freeze_and_thaw_round_trip_unknown_layout_opaquely() -> Result<()> {
     fs::create_dir_all(&objects)?;
     let debug_rel = "v3-units/pkg/blob.bin";
     let release_rel = "v3-units/pkg/blob.bin";
-    let debug_bytes: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-    let release_bytes: Vec<u8> = (0..3072).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let debug_bytes: Vec<u8> = (0u32..4096)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let release_bytes: Vec<u8> = (0u32..3072)
+        .map(|i| u8::try_from((i * 7 + 3) % 251).unwrap())
+        .collect();
 
     let debug_file = slot.join("target/debug").join(debug_rel);
     let release_file = slot
@@ -807,5 +811,36 @@ fn size_pair_tolerant_handles_missing_root_and_counts_files() -> Result<()> {
     assert!(has_any_file(&empty)?);
     let (logical, _disk) = size_pair_tolerant(&empty)?;
     assert_eq!(logical, 2048);
+    Ok(())
+}
+
+#[test]
+fn size_interruptible_and_freeze_stop_mid_scan_without_archive() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let slot = temp.path().join("slot");
+    let objects = temp.path().join("objects");
+    let deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&deps)?;
+    fs::create_dir_all(&objects)?;
+    for i in 0..8 {
+        fs::write(
+            deps.join(format!("lib{i}.rlib")),
+            vec![u8::try_from(i)?; 1024],
+        )?;
+    }
+
+    let size_calls = std::sync::atomic::AtomicUsize::new(0);
+    let stopped = size_interruptible(&slot.join("target"), &|| {
+        size_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
+    })?;
+    assert_eq!(stopped, None);
+
+    let freeze_calls = std::sync::atomic::AtomicUsize::new(0);
+    let stats = freeze_slot_filtered_interruptible(&slot, &objects, false, &|| {
+        freeze_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
+    })?;
+    assert!(stats.yielded);
+    assert!(!slot.join("archive.json").exists());
+    assert!(deps.is_dir());
     Ok(())
 }

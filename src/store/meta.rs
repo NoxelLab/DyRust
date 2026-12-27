@@ -1,6 +1,45 @@
 use super::*;
 
 pub(super) const SLOT_STAGING: &str = ".dyrust-slot-";
+const YIELD_MARKER: &str = ".dyrust-yield";
+const YIELD_TTL_SECS: u64 = 60;
+
+pub(crate) fn request_slot_yield(slot: &Path) {
+    if !is_plain_dir(slot) {
+        return;
+    }
+    let marker = slot.join(YIELD_MARKER);
+    if let Ok(meta) = marker.symlink_metadata()
+        && (!is_plain_path(&marker, &meta) || !meta.is_file())
+    {
+        return;
+    }
+    let _ = write_json_atomic(&marker, &now_secs(), false);
+}
+
+pub(crate) fn clear_slot_yield(slot: &Path) {
+    let marker = slot.join(YIELD_MARKER);
+    if ensure_regular(&marker).is_ok() {
+        let _ = fs::remove_file(marker);
+    }
+}
+
+pub(crate) fn slot_yield_requested(slot: &Path) -> bool {
+    let marker = slot.join(YIELD_MARKER);
+    let Ok(meta) = marker.symlink_metadata() else {
+        return false;
+    };
+    if !is_plain_path(&marker, &meta) || !meta.is_file() {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    match SystemTime::now().duration_since(mtime) {
+        Ok(age) => age.as_secs() <= YIELD_TTL_SECS,
+        Err(ahead) => ahead.duration().as_secs() <= 1,
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Reserve(pub(crate) &'static str);
@@ -95,10 +134,10 @@ impl Meta {
         let child = slot.join("child.json");
         match child.symlink_metadata() {
             Ok(_) => {
-                let Ok(pid) = read_json::<u32>(&child) else {
+                let Ok(record) = auto::read_child_record(&child) else {
                     return Ok(None);
                 };
-                if pid == 0 || !auto::process_gone(pid) {
+                if !auto::child_process_gone(record) {
                     return Ok(None);
                 }
                 let target = slot.join("target");
@@ -129,7 +168,9 @@ impl Meta {
         };
         let child = slot.join("child.json");
         self.running = false;
-        self.bytes = pack::size(&slot.join("target")).unwrap_or(0);
+        if !is_plain_dir(&slot.join("target")) {
+            self.bytes = 0;
+        }
         self.last_used = now_secs();
         write_json(&slot.join("meta.json"), self)?;
         if ensure_regular(&child).is_ok() {
@@ -161,6 +202,7 @@ pub(crate) struct CollectOpts<'a> {
     pub only_slot: Option<&'a str>,
     pub prune: bool,
     pub clear_pool: bool,
+    pub keep_recent_quarantine: bool,
     pub gc_exclusive: bool,
     pub protected: Option<&'a Path>,
 }
@@ -233,11 +275,18 @@ pub(crate) fn remove_orphan_object(
     apply: bool,
     plans: &mut Vec<Value>,
 ) -> Result<u64> {
-    if !path.try_exists()? {
+    let meta = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    if !is_plain_path(path, &meta) || !meta.is_file() {
+        plans.push(json!({"action": "skip_unsafe_orphan", "path": path, "bytes": 0}));
         return Ok(0);
     }
-    let bytes = ensure_regular(path)?.len();
+    let bytes = meta.len();
     if apply {
+        ensure_regular(path)?;
         fs::remove_file(path)?;
     }
     plans.push(json!({"action": "orphan", "path": path, "bytes": bytes}));

@@ -1021,3 +1021,237 @@ fn live_cross_repo_dedup_deduplicates_external_rlibs_and_keeps_builds_fresh() {
         run_in(repo, &["run", "--offline"]);
     }
 }
+
+#[test]
+fn background_pack_yields_when_yield_marker_is_present() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    let slots_dir = root.join("store/managed-v1/slots");
+    let slot = fs::read_dir(&slots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let slot_id = slot.file_name().unwrap().to_string_lossy().into_owned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(slot.join(".dyrust-yield"), now.to_string()).unwrap();
+
+    let packed = report(
+        root,
+        &[
+            "pack",
+            "--apply",
+            "--if-enabled",
+            "--min-age-days",
+            "0",
+            "--slot-id",
+            &slot_id,
+            "--json",
+        ],
+    );
+    let yielded = packed["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["action"] == "yield_to_foreground");
+    assert!(yielded, "{packed}");
+    assert_eq!(packed["background_status"]["pack"]["ok"], true, "{packed}");
+    assert!(slot.join("target").is_dir());
+    ok(root, &["check", "--offline"]);
+    assert!(!slot.join(".dyrust-yield").exists());
+}
+
+#[test]
+fn background_pack_yields_mid_scan_for_foreground_check() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    let slots_dir = root.join("store/managed-v1/slots");
+    let slot = fs::read_dir(&slots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let slot_id = slot.file_name().unwrap().to_string_lossy().into_owned();
+    let filler = slot.join("target/debug/deps/filler");
+    fs::create_dir_all(&filler).unwrap();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut buf = vec![0u8; 128 * 1024];
+    for i in 0..256u64 {
+        for b in &mut buf {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *b = u8::try_from((seed >> 56) & 0xff).unwrap();
+        }
+        fs::write(filler.join(format!("f{i}.rlib")), &buf).unwrap();
+    }
+    assert!(!slot.join(".dyrust-yield").exists());
+    let objects_dir = root.join("store/managed-v1/objects");
+    assert!(
+        !fs::read_dir(&objects_dir).is_ok_and(|mut it| it.next().is_some()),
+        "expected objects/ to be empty before background pack starts"
+    );
+
+    let root_bg = root.to_owned();
+    let slot_id_bg = slot_id.clone();
+    let bg = std::thread::spawn(move || {
+        cmd(&root_bg)
+            .args([
+                "pack",
+                "--apply",
+                "--archive",
+                "--if-enabled",
+                "--min-age-days",
+                "0",
+                "--slot-id",
+                &slot_id_bg,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_activity = false;
+    while std::time::Instant::now() < deadline {
+        if fs::read_dir(&objects_dir).is_ok_and(|mut it| it.next().is_some()) {
+            saw_activity = true;
+            break;
+        }
+        if bg.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        saw_activity,
+        "expected background pack to begin writing objects while scanning"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(slot.join(".dyrust-yield"), now.to_string()).unwrap();
+    let fg = cmd(root)
+        .env("DYRUST_BUSY_WAIT_SECS", "30")
+        .args(["check", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        fg.status.success(),
+        "foreground check failed: {}",
+        String::from_utf8_lossy(&fg.stderr)
+    );
+    let bg_out = bg.join().unwrap();
+    assert!(
+        bg_out.status.success(),
+        "background pack failed: {}",
+        String::from_utf8_lossy(&bg_out.stderr)
+    );
+    let bg_val: Value = serde_json::from_slice(&bg_out.stdout).unwrap();
+    assert_eq!(bg_val["applied"], true, "{bg_val}");
+    assert_eq!(bg_val["yielded"], true, "{bg_val}");
+    assert!(bg_val.get("slots").is_none(), "{bg_val}");
+    assert!(
+        bg_val["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "yield_to_foreground"),
+        "{bg_val}"
+    );
+    assert!(!slot.join(".dyrust-yield").exists());
+}
+
+#[test]
+fn background_pack_dedup_yield_returns_lightweight_report() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let proj_a = holder.path().join("proj_a");
+    let proj_b = holder.path().join("proj_b");
+    for (dir, name) in [(&proj_a, "app_a"), (&proj_b, "app_b")] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub static PAD: [u8; 65_536] = [0x44u8; 65_536];\npub fn v() -> u8 { PAD[0] }\n",
+        )
+        .unwrap();
+    }
+    if !cargo_supports_build_dir(&proj_a) {
+        return;
+    }
+    let run_in = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", holder.path().join("cargo-home"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_in(&proj_a, &["build", "--offline"]);
+    run_in(&proj_b, &["build", "--offline"]);
+    let slots: Vec<_> = fs::read_dir(store.join("managed-v1/slots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(slots.len(), 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(slots[0].join(".dyrust-yield"), now.to_string()).unwrap();
+
+    let out = run_in(
+        &proj_a,
+        &[
+            "pack",
+            "--apply",
+            "--archive",
+            "--min-age-days",
+            "1",
+            "--if-enabled",
+            "--json",
+        ],
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["applied"], true, "{val}");
+    assert_eq!(val["yielded"], true, "{val}");
+    assert!(val.get("slots").is_none(), "{val}");
+    assert!(
+        val["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "yield_to_foreground" && a["scope"] == "dedup_live"),
+        "{val}"
+    );
+}

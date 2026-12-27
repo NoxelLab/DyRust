@@ -116,6 +116,20 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
         }
         return out;
     }
+    if report.get("yielded") == Some(&Value::Bool(true)) {
+        let _ = writeln!(out, "Yielded to foreground build");
+        if let Some(actions) = report["actions"].as_array() {
+            for action in actions {
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    action["action"].as_str().unwrap_or_default(),
+                    action["path"].as_str().unwrap_or_default()
+                );
+            }
+        }
+        return out;
+    }
     if let Some(slots) = report["slots"].as_array() {
         let before = report["before_bytes"].as_u64().unwrap_or(0);
         let objects = report["objects_bytes"].as_u64().unwrap_or(0);

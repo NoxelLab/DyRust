@@ -2,14 +2,29 @@ use super::*;
 
 pub(crate) fn walk(
     root: &Path,
-    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+    visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
 ) -> Result<u64> {
+    let (total, _) = walk_interruptible(root, &|| false, visit)?;
+    Ok(total)
+}
+
+pub(crate) fn walk_interruptible(
+    root: &Path,
+    should_stop: &impl Fn() -> bool,
+    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+) -> Result<(u64, bool)> {
     ensure_dir(root)?;
     let mut pending = vec![root.to_owned()];
     let mut total = 0u64;
     while let Some(base) = pending.pop() {
+        if should_stop() {
+            return Ok((total, true));
+        }
         ensure_dir(&base)?;
         for entry in fs::read_dir(base)? {
+            if should_stop() {
+                return Ok((total, true));
+            }
             let path = entry?.path();
             let meta = path.symlink_metadata()?;
             ensure!(
@@ -26,7 +41,7 @@ pub(crate) fn walk(
             }
         }
     }
-    Ok(total)
+    Ok((total, false))
 }
 
 pub(crate) fn walk_tolerant(
@@ -94,6 +109,7 @@ pub(crate) fn walk_tolerant(
     Ok(total)
 }
 
+#[cfg(test)]
 pub(crate) fn has_any_file(root: &Path) -> Result<bool> {
     if !root.try_exists()? {
         return Ok(false);
@@ -122,6 +138,30 @@ pub(crate) fn has_any_file(root: &Path) -> Result<bool> {
 
 pub(crate) fn size(root: &Path) -> Result<u64> {
     Ok(size_pair(root)?.0)
+}
+
+pub(crate) fn size_interruptible(
+    root: &Path,
+    should_stop: &impl Fn() -> bool,
+) -> Result<Option<u64>> {
+    if should_stop() {
+        return Ok(None);
+    }
+    if !root.try_exists()? {
+        return Ok(Some(0));
+    }
+    let mut seen = HashSet::new();
+    let mut logical = 0u64;
+    let (_, yielded) = walk_interruptible(root, should_stop, |path, meta| {
+        if meta.is_file() {
+            let id = scan::identity(path, meta)?;
+            if seen.insert(id) {
+                logical = logical.checked_add(meta.len()).context("size overflow")?;
+            }
+        }
+        Ok(())
+    })?;
+    if yielded { Ok(None) } else { Ok(Some(logical)) }
 }
 
 pub(crate) struct SlotSizeReport {
@@ -248,6 +288,7 @@ pub(crate) fn size_pair_with_inodes_tolerant(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn size_pair_tolerant(root: &Path) -> Result<(u64, u64)> {
     let mut seen = HashSet::new();
     let report = size_pair_with_inodes_tolerant(root, &mut seen)?;
@@ -258,14 +299,31 @@ pub(crate) fn cold_size(
     target: &Path,
     known_buckets: Option<&BTreeMap<String, BucketManifest>>,
 ) -> Result<u64> {
+    Ok(cold_size_interruptible(target, known_buckets, &|| false)?.unwrap_or(0))
+}
+
+pub(crate) fn cold_size_interruptible(
+    target: &Path,
+    known_buckets: Option<&BTreeMap<String, BucketManifest>>,
+    should_stop: &impl Fn() -> bool,
+) -> Result<Option<u64>> {
+    if should_stop() {
+        return Ok(None);
+    }
     if !target.try_exists()? {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let mut total = 0u64;
     for (bucket, root, _) in discover_pack_buckets(target, known_buckets)? {
+        if should_stop() {
+            return Ok(None);
+        }
         if is_cold_bucket(&bucket) {
-            total = total.saturating_add(size(&root)?);
+            let Some(bytes) = size_interruptible(&root, should_stop)? else {
+                return Ok(None);
+            };
+            total = total.saturating_add(bytes);
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }

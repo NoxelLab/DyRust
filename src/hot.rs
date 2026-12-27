@@ -87,25 +87,39 @@ fn hash_dedup_file(path: &Path, expected_id: &scan::Id, size: u64) -> Option<[u8
     Some(hasher.finalize().into())
 }
 
+struct DedupWalkCtx<'a> {
+    slot_idx: usize,
+    slot_path: &'a Path,
+    norm_members: &'a HashSet<String>,
+    backend: os_compress::CompressionBackend,
+}
+
 fn walk_dedup_candidates(
     profile_root: &Path,
     subdir: &str,
-    slot_idx: usize,
-    slot_path: &Path,
-    norm_members: &HashSet<String>,
-    backend: os_compress::CompressionBackend,
+    ctx: &DedupWalkCtx<'_>,
+    should_stop: &impl Fn() -> bool,
     out: &mut Vec<DedupCandidate>,
-) {
+) -> bool {
+    if should_stop() {
+        return true;
+    }
     let start = profile_root.join(subdir);
     if !start.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return;
+        return false;
     }
     let mut pending = vec![start];
     while let Some(dir) = pending.pop() {
+        if should_stop() {
+            return true;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if should_stop() {
+                return true;
+            }
             let name = entry.file_name();
             if name.to_str().is_some_and(|s| {
                 s.starts_with(".dyrust-") || s == ".lock" || layout::CARGO_LOCK_FILES.contains(&s)
@@ -134,7 +148,7 @@ fn walk_dedup_candidates(
                 .map(|c| c.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if !is_hardlink_safe_artifact(&rel, norm_members) {
+            if !is_hardlink_safe_artifact(&rel, ctx.norm_members) {
                 continue;
             }
             let Ok(id) = scan::identity(&path, &meta) else {
@@ -157,10 +171,10 @@ fn walk_dedup_candidates(
                 meta.permissions().mode() & 0o777
             };
             out.push(DedupCandidate {
-                slot_idx,
-                slot_path: slot_path.to_owned(),
+                slot_idx: ctx.slot_idx,
+                slot_path: ctx.slot_path.to_owned(),
                 disk_bytes: file_disk_bytes(&path, &meta),
-                compressed: os_compress::is_already_compressed(&path, &meta, backend),
+                compressed: os_compress::is_already_compressed(&path, &meta, ctx.backend),
                 path,
                 id,
                 size: meta.len(),
@@ -171,27 +185,41 @@ fn walk_dedup_candidates(
             });
         }
     }
+    false
 }
 
 pub(crate) fn dedup_live_slots(
     slot_paths: &[PathBuf],
     hot_lock_path: &Path,
 ) -> Result<(LiveDedupStats, HashSet<PathBuf>)> {
+    let (stats, touched, _) =
+        dedup_live_slots_interruptible(slot_paths, hot_lock_path, &|_| false)?;
+    Ok((stats, touched))
+}
+
+pub(crate) fn dedup_live_slots_interruptible(
+    slot_paths: &[PathBuf],
+    hot_lock_path: &Path,
+    should_stop: &(impl Fn(&Path) -> bool + Sync),
+) -> Result<(LiveDedupStats, HashSet<PathBuf>, bool)> {
     if slot_paths.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new()));
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
     }
     let Some(_hot_guard) = try_open_lock_exclusive(hot_lock_path)? else {
-        return Ok((LiveDedupStats::default(), HashSet::new()));
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
     };
     let mut sorted = slot_paths.to_vec();
     sorted.sort();
     sorted.dedup();
     if sorted.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new()));
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
     }
     let mut locked_slots = Vec::new();
     let mut _lease_guards = Vec::new();
     for slot_path in sorted {
+        if should_stop(&slot_path) {
+            return Ok((LiveDedupStats::default(), HashSet::new(), true));
+        }
         let Ok(Some(guard)) = try_open_lock_exclusive(&slot_path.join("lease.lock")) else {
             continue;
         };
@@ -212,15 +240,22 @@ pub(crate) fn dedup_live_slots(
         _lease_guards.push(guard);
     }
     if locked_slots.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new()));
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
     }
+    let any_stop = || locked_slots.iter().any(|(p, _, _)| should_stop(p));
     let mut candidates = Vec::new();
     for (slot_idx, (slot_path, target, norm_members)) in locked_slots.iter().enumerate() {
+        if any_stop() {
+            return Ok((LiveDedupStats::default(), HashSet::new(), true));
+        }
         let backend = os_compress::detect_backend(target);
         let Ok(buckets) = pack::discover_live_buckets(target) else {
             continue;
         };
         for (bucket, root, files_only) in buckets {
+            if any_stop() {
+                return Ok((LiveDedupStats::default(), HashSet::new(), true));
+            }
             if files_only
                 || bucket == pack::ROOT_BUCKET
                 || bucket == "doc"
@@ -228,16 +263,16 @@ pub(crate) fn dedup_live_slots(
             {
                 continue;
             }
+            let ctx = DedupWalkCtx {
+                slot_idx,
+                slot_path,
+                norm_members,
+                backend,
+            };
             for sub in ["deps", "build"] {
-                walk_dedup_candidates(
-                    &root,
-                    sub,
-                    slot_idx,
-                    slot_path,
-                    norm_members,
-                    backend,
-                    &mut candidates,
-                );
+                if walk_dedup_candidates(&root, sub, &ctx, &any_stop, &mut candidates) {
+                    return Ok((LiveDedupStats::default(), HashSet::new(), true));
+                }
             }
         }
     }
@@ -268,6 +303,7 @@ pub(crate) fn dedup_live_slots(
                 ..Default::default()
             },
             HashSet::new(),
+            false,
         ));
     }
     let mut hash_items: Vec<(scan::Id, PathBuf, u64, Option<[u8; 32]>)> = hash_targets
@@ -275,10 +311,25 @@ pub(crate) fn dedup_live_slots(
         .map(|(id, (path, size))| (id, path, size, None))
         .collect();
     let jobs = pack::jobs().min(4);
+    let yielded = std::sync::atomic::AtomicBool::new(false);
     pack::parallel(&mut hash_items, jobs, |(id, path, size, out)| {
+        if yielded.load(Ordering::Relaxed) || any_stop() {
+            yielded.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         *out = hash_dedup_file(path, id, *size);
         Ok(())
     })?;
+    if yielded.into_inner() {
+        return Ok((
+            LiveDedupStats {
+                files_scanned,
+                ..Default::default()
+            },
+            HashSet::new(),
+            true,
+        ));
+    }
     let hashes: HashMap<scan::Id, [u8; 32]> = hash_items
         .into_iter()
         .filter_map(|(id, _, _, digest)| digest.map(|d| (id, d)))
@@ -309,6 +360,9 @@ pub(crate) fn dedup_live_slots(
         });
         let canonical = &candidates[indices[0]];
         for &other_idx in &indices[1..] {
+            if any_stop() {
+                return Ok((stats, touched_slots, true));
+            }
             let other = &candidates[other_idx];
             if other.id == canonical.id || other.readonly {
                 continue;
@@ -362,7 +416,7 @@ pub(crate) fn dedup_live_slots(
             }
         }
     }
-    Ok((stats, touched_slots))
+    Ok((stats, touched_slots, false))
 }
 
 fn is_immutable_artifact_ext(file: &str) -> bool {
@@ -751,6 +805,7 @@ pub(crate) fn compress_idle_entries(
         before_logical_bytes: before_logical_total.into_inner(),
         before_disk_bytes: before_disk_total.into_inner(),
         after_disk_bytes: after_disk_total.into_inner(),
+        yielded: false,
     })
 }
 

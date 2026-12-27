@@ -104,6 +104,8 @@ enum CommandKind {
         /// Exit without creating or changing storage when management is disabled
         #[arg(long, hide = true)]
         if_enabled: bool,
+        #[arg(long, hide = true)]
+        background_worker: bool,
         #[arg(long, conflicts_with = "apply", hide = true)]
         dry_run: bool,
         #[arg(long)]
@@ -136,6 +138,8 @@ enum CommandKind {
         /// Exit without creating or changing storage when management is disabled
         #[arg(long, hide = true)]
         if_enabled: bool,
+        #[arg(long, hide = true)]
+        background_worker: bool,
         #[arg(long, hide = true)]
         protect_slot: Option<String>,
         #[arg(long, hide = true)]

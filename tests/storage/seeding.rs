@@ -1056,3 +1056,70 @@ fn workspace_seeding_zero_false_hits_gauntlet() {
         assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "ig-two");
     }
 }
+
+#[test]
+fn first_release_build_seeds_after_prior_debug_build() {
+    let base = tempfile::tempdir().unwrap();
+    let store = base.path().join("store");
+    let cargo_home = base.path().join("cargo_home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    let dep = base.path().join("ext_dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='ext_dep'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(dep.join("src/lib.rs"), "pub fn num() -> u32 { 7 }\n").unwrap();
+    let dep_path = dep.to_string_lossy().replace('\\', "/");
+
+    let wt1 = base.path().join("wt1");
+    let wt2 = base.path().join("wt2");
+    for repo in [&wt1, &wt2] {
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            format!(
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\next_dep={{path='{dep_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/main.rs"),
+            "fn main() { assert_eq!(ext_dep::num(), 7); }\n",
+        )
+        .unwrap();
+    }
+    if !cargo_supports_build_dir(&wt1) {
+        return;
+    }
+
+    let run_in = |cwd: &Path, args: &[&str]| -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_in(&wt1, &["build", "--release", "--offline"]);
+    run_in(&wt2, &["build", "--offline"]);
+    let rel2 = run_in(
+        &wt2,
+        &["build", "--release", "--offline", "--message-format=json"],
+    );
+    assert_eq!(json_msg_fresh(&rel2.stdout, "ext_dep"), Some(true));
+}

@@ -2,7 +2,7 @@ use crate::fs_util::{
     ensure_dir, ensure_regular, is_plain_path, write_bytes_atomic, write_text_atomic,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Read},
@@ -566,13 +566,41 @@ fn powershell_profile_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn find_installed_profile(candidates: &[PathBuf]) -> Option<PathBuf> {
+fn expected_shell_snippet(target: &str) -> &'static str {
+    match target {
+        "powershell" => include_str!("shell.ps1"),
+        "fish" => FISH_HOOK,
+        "nushell" => NUSHELL_HOOK,
+        _ => BASH_HOOK,
+    }
+}
+
+fn is_shell_hook_outdated(text: &str, target: &str) -> bool {
+    let Ok(Some((start, end))) = marker_range(text) else {
+        return true;
+    };
+    let installed = text[start..end]
+        .replace("\r\n", "\n")
+        .trim_end_matches('\n')
+        .to_owned();
+    let expected = format!(
+        "{START_MARKER}\n{}\n{END_MARKER}",
+        expected_shell_snippet(target)
+            .replace("\r\n", "\n")
+            .trim_end()
+    );
+    installed != expected
+}
+
+fn find_installed_profile(candidates: &[PathBuf]) -> Option<(PathBuf, String)> {
     candidates.iter().find_map(|path| {
         read_existing_text(path)
             .ok()
             .flatten()
-            .is_some_and(|(text, _)| text.contains(START_MARKER) && text.contains(END_MARKER))
-            .then(|| path.clone())
+            .and_then(|(text, _)| {
+                (text.contains(START_MARKER) && text.contains(END_MARKER))
+                    .then(|| (path.clone(), text))
+            })
     })
 }
 
@@ -796,75 +824,601 @@ fn uninstall_shell_text(existing: &str) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-fn merge_ide_settings(existing: Option<&str>, exe: &Path) -> Result<String> {
-    let mut map: Map<String, Value> = match existing {
-        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(raw) {
-            Ok(Value::Object(obj)) => obj,
-            Ok(_) => bail!("VS Code settings.json must contain a JSON object"),
-            Err(_) => {
-                bail!(
-                    "settings.json is not strict JSON (e.g. comments/JSONC); add snippet manually"
-                )
+fn strip_jsonc(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_string {
+            let next_start = next_utf8_boundary(raw, i);
+            out.push_str(&raw[i..next_start]);
+            if escape {
+                escape = false;
+            } else if ch == b'\\' {
+                escape = true;
+            } else if ch == b'"' {
+                in_string = false;
             }
-        },
-        _ => Map::new(),
-    };
-    let override_cmd = ide_override_command(exe);
-    map.insert(
-        "rust-analyzer.check.overrideCommand".to_owned(),
-        override_cmd.clone(),
-    );
-    map.insert(
-        "rust-analyzer.cargo.buildScripts.overrideCommand".to_owned(),
-        override_cmd,
-    );
-    let extra = map
-        .entry("rust-analyzer.cargo.extraEnv".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Some(extra_obj) = extra.as_object_mut() else {
-        bail!("rust-analyzer.cargo.extraEnv must be a JSON object");
-    };
-    extra_obj.insert("DYRUST_STORAGE_SLOT".to_owned(), json!("rust-analyzer"));
-    Ok(format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(map))?
-    ))
+            i = next_start;
+            continue;
+        }
+        if ch == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            ensure!(closed, "unterminated block comment in settings.json");
+        } else if ch == b',' {
+            let mut look = i + 1;
+            while look < bytes.len() {
+                let lb = bytes[look];
+                if lb.is_ascii_whitespace() {
+                    look += 1;
+                } else if lb == b'/' && look + 1 < bytes.len() && bytes[look + 1] == b'/' {
+                    look += 2;
+                    while look < bytes.len() && bytes[look] != b'\n' {
+                        look += 1;
+                    }
+                } else if lb == b'/' && look + 1 < bytes.len() && bytes[look + 1] == b'*' {
+                    look += 2;
+                    let mut closed = false;
+                    while look + 1 < bytes.len() {
+                        if bytes[look] == b'*' && bytes[look + 1] == b'/' {
+                            look += 2;
+                            closed = true;
+                            break;
+                        }
+                        look += 1;
+                    }
+                    ensure!(closed, "unterminated block comment in settings.json");
+                } else {
+                    break;
+                }
+            }
+            if !(look < bytes.len() && matches!(bytes[look], b'}' | b']')) {
+                out.push(',');
+            }
+            i += 1;
+        } else {
+            let next_start = next_utf8_boundary(raw, i);
+            out.push_str(&raw[i..next_start]);
+            i = next_start;
+        }
+    }
+    ensure!(!in_string, "unterminated string in settings.json");
+    Ok(out)
 }
 
-fn remove_ide_settings(existing: &str) -> Result<Option<String>> {
-    let mut map: Map<String, Value> = match serde_json::from_str::<Value>(existing) {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => bail!("VS Code settings.json must contain a JSON object"),
-        Err(_) => {
-            bail!("settings.json is not strict JSON (e.g. comments/JSONC); remove snippet manually")
+fn next_utf8_boundary(raw: &str, idx: usize) -> usize {
+    let mut next = idx + 1;
+    while next < raw.len() && !raw.is_char_boundary(next) {
+        next += 1;
+    }
+    next
+}
+
+fn skip_jsonc_trivia(raw: &str, mut i: usize) -> Result<usize> {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            ensure!(closed, "unterminated block comment in settings.json");
+        } else {
+            break;
         }
+    }
+    Ok(i)
+}
+
+fn scan_json_string_end(raw: &str, start: usize) -> Result<usize> {
+    let bytes = raw.as_bytes();
+    ensure!(bytes.get(start) == Some(&b'"'), "expected JSON string");
+    let mut i = start + 1;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    bail!("unterminated string in settings.json")
+}
+
+fn scan_jsonc_value_end(raw: &str, start: usize) -> Result<usize> {
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.get(start) else {
+        bail!("unexpected EOF in settings.json");
     };
+    match first {
+        b'"' => scan_json_string_end(raw, start),
+        b'{' | b'[' => {
+            let mut stack = vec![first];
+            let mut i = start + 1;
+            while i < bytes.len() {
+                i = skip_jsonc_trivia(raw, i)?;
+                let Some(&b) = bytes.get(i) else {
+                    bail!("unterminated container in settings.json");
+                };
+                match b {
+                    b'"' => {
+                        i = scan_json_string_end(raw, i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => stack.push(b),
+                    b'}' => {
+                        ensure!(
+                            stack.pop() == Some(b'{'),
+                            "mismatched brace in settings.json"
+                        );
+                        if stack.is_empty() {
+                            return Ok(i + 1);
+                        }
+                    }
+                    b']' => {
+                        ensure!(
+                            stack.pop() == Some(b'['),
+                            "mismatched bracket in settings.json"
+                        );
+                        if stack.is_empty() {
+                            return Ok(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            bail!("unterminated container in settings.json")
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']' | b'/') {
+                    break;
+                }
+                i += 1;
+            }
+            Ok(i)
+        }
+    }
+}
+
+struct JsoncEntry {
+    key: String,
+    key_start: usize,
+    val_start: usize,
+    val_end: usize,
+    trailing_comma: Option<usize>,
+}
+
+struct JsoncObject {
+    open_brace: usize,
+    close_brace: usize,
+    entries: Vec<JsoncEntry>,
+}
+
+fn parse_jsonc_object(raw: &str, start: usize) -> Result<JsoncObject> {
+    let open_brace = skip_jsonc_trivia(raw, start)?;
+    ensure!(
+        raw.as_bytes().get(open_brace) == Some(&b'{'),
+        "VS Code settings.json must contain a JSON object"
+    );
+    let mut entries = Vec::new();
+    let mut i = skip_jsonc_trivia(raw, open_brace + 1)?;
+    loop {
+        if raw.as_bytes().get(i) == Some(&b'}') {
+            return Ok(JsoncObject {
+                open_brace,
+                close_brace: i,
+                entries,
+            });
+        }
+        let key_start = i;
+        let key_end = scan_json_string_end(raw, key_start)?;
+        let key: String = serde_json::from_str(&raw[key_start..key_end])?;
+        i = skip_jsonc_trivia(raw, key_end)?;
+        ensure!(
+            raw.as_bytes().get(i) == Some(&b':'),
+            "expected ':' in settings.json"
+        );
+        let val_start = skip_jsonc_trivia(raw, i + 1)?;
+        let val_end = scan_jsonc_value_end(raw, val_start)?;
+        i = skip_jsonc_trivia(raw, val_end)?;
+        let trailing_comma = if raw.as_bytes().get(i) == Some(&b',') {
+            let pos = i;
+            i = skip_jsonc_trivia(raw, i + 1)?;
+            Some(pos)
+        } else {
+            None
+        };
+        entries.push(JsoncEntry {
+            key,
+            key_start,
+            val_start,
+            val_end,
+            trailing_comma,
+        });
+        if trailing_comma.is_none() {
+            ensure!(
+                raw.as_bytes().get(i) == Some(&b'}'),
+                "expected ',' or '}}' in settings.json"
+            );
+            return Ok(JsoncObject {
+                open_brace,
+                close_brace: i,
+                entries,
+            });
+        }
+    }
+}
+
+fn line_indent(raw: &str, pos: usize) -> String {
+    let prefix = &raw[..pos];
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let indent: String = raw[line_start..pos]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    if indent.is_empty() {
+        "  ".to_owned()
+    } else {
+        indent
+    }
+}
+
+fn apply_text_edits(raw: &str, mut edits: Vec<(usize, usize, String)>) -> Result<String> {
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out = raw.to_owned();
+    let mut prev_start = raw.len();
+    for (start, end, replacement) in edits {
+        ensure!(
+            start <= end
+                && end <= prev_start
+                && raw.is_char_boundary(start)
+                && raw.is_char_boundary(end),
+            "invalid or overlapping JSONC edit range"
+        );
+        out.replace_range(start..end, &replacement);
+        prev_start = start;
+    }
+    Ok(out)
+}
+
+fn ensure_no_duplicate_keys(obj: &JsoncObject, keys: &[&str]) -> Result<()> {
+    for key in keys {
+        let count = obj.entries.iter().filter(|e| e.key == *key).count();
+        ensure!(
+            count <= 1,
+            "duplicate `{key}` key in settings.json; remove duplicates manually"
+        );
+    }
+    Ok(())
+}
+
+fn insert_entries_into_jsonc_object(
+    raw: &str,
+    obj: &JsoncObject,
+    items: &[(String, String)],
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let parent_indent = {
+        let prefix = &raw[..obj.open_brace];
+        let ls = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        raw[ls..obj.open_brace]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect::<String>()
+    };
+    let indent = obj.entries.first().map_or_else(
+        || format!("{parent_indent}  "),
+        |e| line_indent(raw, e.key_start),
+    );
+    let before_close = &raw[..obj.close_brace];
+    let trimmed_before_close = before_close.trim_end_matches([' ', '\t']);
+    let needs_leading_eol = !trimmed_before_close.ends_with('\n');
+    let insert_at = if before_close.ends_with('\n') {
+        obj.close_brace
+    } else {
+        trimmed_before_close.len()
+    };
+    let mut snippet = String::new();
+    if let Some(last) = obj.entries.last()
+        && last.trailing_comma.is_none()
+    {
+        if last.val_end == insert_at {
+            snippet.push(',');
+        } else {
+            edits.push((last.val_end, last.val_end, ",".to_owned()));
+        }
+    }
+    if needs_leading_eol {
+        snippet.push_str(eol);
+    }
+    for (idx, (k, v)) in items.iter().enumerate() {
+        let sep = if idx + 1 < items.len() { "," } else { "" };
+        snippet.push_str(&indent);
+        if let Ok(key_json) = serde_json::to_string(k) {
+            snippet.push_str(&key_json);
+        }
+        snippet.push_str(": ");
+        snippet.push_str(v);
+        snippet.push_str(sep);
+        snippet.push_str(eol);
+    }
+    if needs_leading_eol || insert_at < obj.close_brace || before_close.ends_with('\n') {
+        snippet.push_str(&parent_indent);
+    }
+    edits.push((insert_at, obj.close_brace, snippet));
+}
+
+fn schedule_remove_entries(
+    obj: &JsoncObject,
+    remove_indices: &std::collections::HashSet<usize>,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    if remove_indices.is_empty() {
+        return;
+    }
+    let last_kept = (0..obj.entries.len())
+        .rev()
+        .find(|i| !remove_indices.contains(i));
+    for (idx, entry) in obj.entries.iter().enumerate() {
+        if remove_indices.contains(&idx) {
+            edits.push((entry.key_start, entry.val_end, String::new()));
+            if let Some(comma) = entry.trailing_comma {
+                edits.push((comma, comma + 1, String::new()));
+            }
+        } else if Some(idx) == last_kept
+            && let Some(comma) = entry.trailing_comma
+        {
+            edits.push((comma, comma + 1, String::new()));
+        }
+    }
+}
+
+fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
+    let stripped = strip_jsonc(raw)?;
+    let parsed: Value = serde_json::from_str(&stripped)
+        .context("settings.json is not valid JSON/JSONC; add snippet manually")?;
+    ensure!(
+        parsed.is_object(),
+        "VS Code settings.json must contain a JSON object"
+    );
+    let obj = parse_jsonc_object(raw, 0)?;
+    ensure_no_duplicate_keys(
+        &obj,
+        &[
+            "rust-analyzer.check.overrideCommand",
+            "rust-analyzer.cargo.buildScripts.overrideCommand",
+            "rust-analyzer.cargo.extraEnv",
+        ],
+    )?;
+    let override_cmd = ide_override_command(exe);
+    let override_str = serde_json::to_string(&override_cmd)?;
+    let mut edits = Vec::new();
+    let mut inserts = Vec::new();
+    for key in [
+        "rust-analyzer.check.overrideCommand",
+        "rust-analyzer.cargo.buildScripts.overrideCommand",
+    ] {
+        if let Some(entry) = obj.entries.iter().find(|e| e.key == key) {
+            edits.push((entry.val_start, entry.val_end, override_str.clone()));
+        } else {
+            inserts.push((key.to_owned(), override_str.clone()));
+        }
+    }
+    if let Some(extra_entry) = obj
+        .entries
+        .iter()
+        .find(|e| e.key == "rust-analyzer.cargo.extraEnv")
+    {
+        ensure!(
+            parsed["rust-analyzer.cargo.extraEnv"].is_object(),
+            "rust-analyzer.cargo.extraEnv must be a JSON object"
+        );
+        let extra_obj = parse_jsonc_object(raw, extra_entry.val_start)?;
+        ensure_no_duplicate_keys(&extra_obj, &["DYRUST_STORAGE_SLOT"])?;
+        if let Some(slot_entry) = extra_obj
+            .entries
+            .iter()
+            .find(|e| e.key == "DYRUST_STORAGE_SLOT")
+        {
+            edits.push((
+                slot_entry.val_start,
+                slot_entry.val_end,
+                "\"rust-analyzer\"".to_owned(),
+            ));
+        } else {
+            insert_entries_into_jsonc_object(
+                raw,
+                &extra_obj,
+                &[(
+                    "DYRUST_STORAGE_SLOT".to_owned(),
+                    "\"rust-analyzer\"".to_owned(),
+                )],
+                &mut edits,
+            );
+        }
+    } else {
+        inserts.push((
+            "rust-analyzer.cargo.extraEnv".to_owned(),
+            "{ \"DYRUST_STORAGE_SLOT\": \"rust-analyzer\" }".to_owned(),
+        ));
+    }
+    insert_entries_into_jsonc_object(raw, &obj, &inserts, &mut edits);
+    let updated = apply_text_edits(raw, edits)?;
+    let verify: Value = serde_json::from_str(&strip_jsonc(&updated)?)
+        .context("failed to verify updated settings.json")?;
+    ensure!(
+        verify["rust-analyzer.check.overrideCommand"] == override_cmd
+            && verify["rust-analyzer.cargo.buildScripts.overrideCommand"] == override_cmd
+            && verify["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"] == "rust-analyzer",
+        "failed to verify updated settings.json"
+    );
+    Ok(updated)
+}
+
+fn remove_ide_settings_jsonc(raw: &str) -> Result<Option<String>> {
+    let stripped = strip_jsonc(raw)?;
+    let parsed: Value = serde_json::from_str(&stripped)
+        .context("settings.json is not valid JSON/JSONC; remove snippet manually")?;
+    ensure!(
+        parsed.is_object(),
+        "VS Code settings.json must contain a JSON object"
+    );
+    let obj = parse_jsonc_object(raw, 0)?;
+    ensure_no_duplicate_keys(
+        &obj,
+        &[
+            "rust-analyzer.check.overrideCommand",
+            "rust-analyzer.cargo.buildScripts.overrideCommand",
+            "rust-analyzer.cargo.extraEnv",
+        ],
+    )?;
+    let mut edits = Vec::new();
+    let mut remove_indices = std::collections::HashSet::new();
+    let mut removed_keys = Vec::new();
+    let mut removed_extra_env_whole = false;
+    let mut removed_slot = false;
     let mut changed = false;
     for key in [
         "rust-analyzer.check.overrideCommand",
         "rust-analyzer.cargo.buildScripts.overrideCommand",
     ] {
-        if map.get(key).is_some_and(is_dyrust_override) {
-            map.remove(key);
+        if parsed.get(key).is_some_and(is_dyrust_override)
+            && let Some(idx) = obj.entries.iter().position(|e| e.key == key)
+        {
+            remove_indices.insert(idx);
+            removed_keys.push(key);
             changed = true;
         }
     }
-    if let Some(Value::Object(extra)) = map.get_mut("rust-analyzer.cargo.extraEnv") {
-        if extra.get("DYRUST_STORAGE_SLOT").and_then(Value::as_str) == Some("rust-analyzer") {
-            extra.remove("DYRUST_STORAGE_SLOT");
-            changed = true;
-        }
-        if extra.is_empty() {
-            map.remove("rust-analyzer.cargo.extraEnv");
+    if let Some(extra_entry) = obj
+        .entries
+        .iter()
+        .find(|e| e.key == "rust-analyzer.cargo.extraEnv")
+        && parsed
+            .get("rust-analyzer.cargo.extraEnv")
+            .is_some_and(Value::is_object)
+    {
+        let extra_obj = parse_jsonc_object(raw, extra_entry.val_start)?;
+        ensure_no_duplicate_keys(&extra_obj, &["DYRUST_STORAGE_SLOT"])?;
+        if let Some(extra_val) = parsed
+            .get("rust-analyzer.cargo.extraEnv")
+            .and_then(Value::as_object)
+            && extra_val.get("DYRUST_STORAGE_SLOT").and_then(Value::as_str) == Some("rust-analyzer")
+        {
+            let extra_slice = &raw[extra_entry.val_start..extra_entry.val_end];
+            let has_comments = extra_slice.contains("//") || extra_slice.contains("/*");
+            if extra_obj.entries.len() == 1 && extra_val.len() == 1 && !has_comments {
+                if let Some(extra_idx) = obj
+                    .entries
+                    .iter()
+                    .position(|e| e.key == "rust-analyzer.cargo.extraEnv")
+                {
+                    remove_indices.insert(extra_idx);
+                    removed_extra_env_whole = true;
+                    changed = true;
+                }
+            } else if let Some(slot_idx) = extra_obj
+                .entries
+                .iter()
+                .position(|e| e.key == "DYRUST_STORAGE_SLOT")
+            {
+                let inner_remove = std::collections::HashSet::from([slot_idx]);
+                schedule_remove_entries(&extra_obj, &inner_remove, &mut edits);
+                removed_slot = true;
+                changed = true;
+            }
         }
     }
     if !changed {
         return Ok(None);
     }
-    Ok(Some(format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(map))?
-    )))
+    schedule_remove_entries(&obj, &remove_indices, &mut edits);
+    let updated = apply_text_edits(raw, edits)?;
+    let verify: Value = serde_json::from_str(&strip_jsonc(&updated)?)
+        .context("failed to verify updated settings.json")?;
+    for key in removed_keys {
+        ensure!(
+            verify.get(key).is_none(),
+            "failed to verify removal of `{key}` in settings.json"
+        );
+    }
+    if removed_extra_env_whole {
+        ensure!(
+            verify.get("rust-analyzer.cargo.extraEnv").is_none(),
+            "failed to verify removal of rust-analyzer.cargo.extraEnv"
+        );
+    } else if removed_slot {
+        ensure!(
+            verify["rust-analyzer.cargo.extraEnv"]
+                .get("DYRUST_STORAGE_SLOT")
+                .is_none(),
+            "failed to verify removal of DYRUST_STORAGE_SLOT"
+        );
+    }
+    Ok(Some(updated))
+}
+
+fn merge_ide_settings(existing: Option<&str>, exe: &Path) -> Result<String> {
+    if let Some(raw) = existing
+        && !raw.trim().is_empty()
+    {
+        return merge_ide_settings_jsonc(raw, exe);
+    }
+    merge_ide_settings_jsonc("{}\n", exe)
+}
+
+fn remove_ide_settings(existing: &str) -> Result<Option<String>> {
+    remove_ide_settings_jsonc(existing)
 }
 
 fn print_storage_hint() {
@@ -875,9 +1429,7 @@ fn print_storage_hint() {
     let free = crate::store::free_space_for(&root);
     let env_storage_set = std::env::var_os("DYRUST_STORAGE_DIR").is_some_and(|v| !v.is_empty());
     let home = crate::cargo_home::cargo_home_dir();
-    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let cargo_target_dir = crate::fs_util::env_cargo_target_dir();
     for hint in crate::display::storage_hints(
         &root,
         free,
@@ -939,6 +1491,7 @@ pub(crate) struct SetupState {
     pub shell_target: &'static str,
     pub shell_profile: Option<PathBuf>,
     pub shell_hook_installed: bool,
+    pub shell_hook_outdated: bool,
     pub schedule_installed: bool,
 }
 
@@ -990,39 +1543,51 @@ fn schedule_is_installed() -> bool {
 
 pub(crate) fn inspect_setup_state() -> SetupState {
     let shell_target = detect_shell_target();
-    let (shell_profile, shell_hook_installed) = {
+    let (shell_profile, shell_hook_installed, shell_hook_outdated) = {
         #[cfg(windows)]
         if shell_target == "powershell"
             && let Some(home) = std::env::home_dir()
         {
             let candidates = powershell_profile_candidates_in(&powershell_profile_roots(&home));
-            if let Some(matched) = find_installed_profile(&candidates) {
-                (Some(matched), true)
+            if let Some((matched, text)) = find_installed_profile(&candidates) {
+                let outdated = is_shell_hook_outdated(&text, shell_target);
+                (Some(matched), true, outdated)
             } else {
-                (default_shell_path(shell_target).ok(), false)
+                (default_shell_path(shell_target).ok(), false, false)
             }
         } else {
             let profile = default_shell_path(shell_target).ok();
-            let installed = profile
+            match profile
                 .as_ref()
                 .and_then(|p| find_installed_profile(std::slice::from_ref(p)))
-                .is_some();
-            (profile, installed)
+            {
+                Some((_, text)) => {
+                    let outdated = is_shell_hook_outdated(&text, shell_target);
+                    (profile, true, outdated)
+                }
+                None => (profile, false, false),
+            }
         }
         #[cfg(not(windows))]
         {
             let profile = default_shell_path(shell_target).ok();
-            let installed = profile
+            match profile
                 .as_ref()
                 .and_then(|p| find_installed_profile(std::slice::from_ref(p)))
-                .is_some();
-            (profile, installed)
+            {
+                Some((_, text)) => {
+                    let outdated = is_shell_hook_outdated(&text, shell_target);
+                    (profile, true, outdated)
+                }
+                None => (profile, false, false),
+            }
         }
     };
     SetupState {
         shell_target,
         shell_profile,
         shell_hook_installed,
+        shell_hook_outdated,
         schedule_installed: schedule_is_installed(),
     }
 }
@@ -1102,12 +1667,7 @@ pub(crate) fn run(
         Some(p) => p,
         None => default_shell_path(target)?,
     };
-    let snippet = match target {
-        "powershell" => include_str!("shell.ps1"),
-        "fish" => FISH_HOOK,
-        "nushell" => NUSHELL_HOOK,
-        _ => BASH_HOOK,
-    };
+    let snippet = expected_shell_snippet(target);
     if install {
         let (existing, enc) =
             read_existing_text(&dest)?.unwrap_or_else(|| (String::new(), TextEncoding::Utf8));
@@ -1222,7 +1782,120 @@ mod tests {
                 .is_none()
         );
         assert!(after.get("rust-analyzer.check.overrideCommand").is_none());
-        assert!(merge_ide_settings(Some("{ // comment\n}"), exe).is_err());
+
+        let jsonc = "{\n  // keep this comment\n  \"editor.fontSize\": 16, /* block */\n  \"trailing\": true,\n}\n";
+        let merged_jsonc = merge_ide_settings(Some(jsonc), exe)?;
+        assert!(merged_jsonc.contains("// keep this comment"));
+        assert!(merged_jsonc.contains("/* block */"));
+        let parsed_jsonc: Value = serde_json::from_str(&strip_jsonc(&merged_jsonc)?)?;
+        assert_eq!(parsed_jsonc["editor.fontSize"], 16);
+        assert_eq!(
+            parsed_jsonc["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"],
+            "rust-analyzer"
+        );
+        let remerged_jsonc = merge_ide_settings(Some(&merged_jsonc), exe)?;
+        assert!(remerged_jsonc.contains("// keep this comment"));
+        let removed_jsonc = remove_ide_settings(&remerged_jsonc)?.unwrap();
+        assert!(removed_jsonc.contains("// keep this comment"));
+        let after_jsonc: Value = serde_json::from_str(&strip_jsonc(&removed_jsonc)?)?;
+        assert_eq!(after_jsonc["editor.fontSize"], 16);
+        assert_eq!(after_jsonc["trailing"], true);
+        assert!(
+            after_jsonc
+                .get("rust-analyzer.check.overrideCommand")
+                .is_none()
+        );
+        assert!(after_jsonc.get("rust-analyzer.cargo.extraEnv").is_none());
+
+        let jp_jsonc = "{\n  // 日本語コメント\n  \"editor.fontSize\": 12\n}\n";
+        let merged_jp = merge_ide_settings(Some(jp_jsonc), exe)?;
+        assert!(merged_jp.contains("// 日本語コメント"));
+        let removed_jp = remove_ide_settings(&merged_jp)?.unwrap();
+        assert!(removed_jp.contains("// 日本語コメント"));
+        let after_jp: Value = serde_json::from_str(&strip_jsonc(&removed_jp)?)?;
+        assert_eq!(after_jp["editor.fontSize"], 12);
+        assert!(
+            after_jp
+                .get("rust-analyzer.check.overrideCommand")
+                .is_none()
+        );
+        assert!(after_jp.get("rust-analyzer.cargo.extraEnv").is_none());
+
+        let between_comment = "{\n  \"editor.fontSize\": 14 /* keep me */,\n  \"rust-analyzer.check.overrideCommand\": [\"/usr/local/bin/dyrust\", \"check\"] /* keep2 */,\n  \"rust-analyzer.cargo.buildScripts.overrideCommand\": [\"/usr/local/bin/dyrust\", \"check\"],\n  \"rust-analyzer.cargo.extraEnv\": { \"DYRUST_STORAGE_SLOT\": \"rust-analyzer\" }\n}\n";
+        let removed_between = remove_ide_settings(between_comment)?.unwrap();
+        assert!(removed_between.contains("/* keep me */"));
+        assert!(removed_between.contains("/* keep2 */"));
+        let after_between: Value = serde_json::from_str(&strip_jsonc(&removed_between)?)?;
+        assert_eq!(after_between["editor.fontSize"], 14);
+        assert!(
+            after_between
+                .get("rust-analyzer.check.overrideCommand")
+                .is_none()
+        );
+        assert!(after_between.get("rust-analyzer.cargo.extraEnv").is_none());
+
+        assert!(merge_ide_settings(Some("{ /* unterminated"), exe).is_err());
+        assert!(merge_ide_settings(Some("{ \"a\": }"), exe).is_err());
+
+        let compact = "{\"a\":1} // trailing";
+        let merged_compact = merge_ide_settings(Some(compact), exe)?;
+        assert!(merged_compact.contains("// trailing"));
+        let parsed_compact: Value = serde_json::from_str(&strip_jsonc(&merged_compact)?)?;
+        assert_eq!(parsed_compact["a"], 1);
+        assert_eq!(
+            parsed_compact["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"],
+            "rust-analyzer"
+        );
+        let removed_compact = remove_ide_settings(&merged_compact)?.unwrap();
+        let after_compact: Value = serde_json::from_str(&strip_jsonc(&removed_compact)?)?;
+        assert_eq!(after_compact["a"], 1);
+        assert!(after_compact.get("rust-analyzer.cargo.extraEnv").is_none());
+
+        let compact_extra = "{\"rust-analyzer.cargo.extraEnv\":{\"CUSTOM\":\"1\"}} // comment";
+        let merged_ce = merge_ide_settings(Some(compact_extra), exe)?;
+        let parsed_ce: Value = serde_json::from_str(&strip_jsonc(&merged_ce)?)?;
+        assert_eq!(parsed_ce["rust-analyzer.cargo.extraEnv"]["CUSTOM"], "1");
+        assert_eq!(
+            parsed_ce["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"],
+            "rust-analyzer"
+        );
+        let removed_ce = remove_ide_settings(&merged_ce)?.unwrap();
+        let after_ce: Value = serde_json::from_str(&strip_jsonc(&removed_ce)?)?;
+        assert_eq!(after_ce["rust-analyzer.cargo.extraEnv"]["CUSTOM"], "1");
+        assert!(
+            after_ce["rust-analyzer.cargo.extraEnv"]
+                .get("DYRUST_STORAGE_SLOT")
+                .is_none()
+        );
+
+        let dup_root = "{\n  // comment\n  \"rust-analyzer.check.overrideCommand\": [\"cargo\", \"clippy\"],\n  \"rust-analyzer.check.overrideCommand\": [\"/usr/local/bin/dyrust\", \"check\"]\n}\n";
+        assert!(remove_ide_settings(dup_root).is_err());
+        assert!(merge_ide_settings(Some(dup_root), exe).is_err());
+        let dup_nested = "{\n  // comment\n  \"rust-analyzer.cargo.extraEnv\": { \"DYRUST_STORAGE_SLOT\": \"custom\", \"DYRUST_STORAGE_SLOT\": \"rust-analyzer\" }\n}\n";
+        assert!(remove_ide_settings(dup_nested).is_err());
+        assert!(merge_ide_settings(Some(dup_nested), exe).is_err());
+
+        let strict_dup_root = "{\n  \"rust-analyzer.check.overrideCommand\": [\"cargo\", \"clippy\"],\n  \"rust-analyzer.check.overrideCommand\": [\"/usr/local/bin/dyrust\", \"check\"]\n}\n";
+        assert!(remove_ide_settings(strict_dup_root).is_err());
+        assert!(merge_ide_settings(Some(strict_dup_root), exe).is_err());
+
+        let strict_dup_nested_ra = "{\n  \"rust-analyzer.cargo.extraEnv\": { \"DYRUST_STORAGE_SLOT\": \"custom\", \"DYRUST_STORAGE_SLOT\": \"rust-analyzer\" }\n}\n";
+        assert!(remove_ide_settings(strict_dup_nested_ra).is_err());
+        assert!(merge_ide_settings(Some(strict_dup_nested_ra), exe).is_err());
+
+        let strict_dup_nested_custom = "{\n  \"rust-analyzer.cargo.extraEnv\": { \"DYRUST_STORAGE_SLOT\": \"rust-analyzer\", \"DYRUST_STORAGE_SLOT\": \"custom\" }\n}\n";
+        assert!(remove_ide_settings(strict_dup_nested_custom).is_err());
+        assert!(merge_ide_settings(Some(strict_dup_nested_custom), exe).is_err());
+
+        let empty_merged = merge_ide_settings(Some("{}"), exe)?;
+        let empty_parsed: Value = serde_json::from_str(&empty_merged)?;
+        assert_eq!(
+            empty_parsed["rust-analyzer.cargo.extraEnv"]["DYRUST_STORAGE_SLOT"],
+            "rust-analyzer"
+        );
+        let empty_removed = remove_ide_settings(&empty_merged)?.unwrap();
+        let empty_after: Value = serde_json::from_str(&empty_removed)?;
+        assert_eq!(empty_after, json!({}));
         Ok(())
     }
 
@@ -1474,9 +2147,19 @@ mod tests {
             format!("{START_MARKER}\n# hook\n{END_MARKER}\n"),
         )?;
         assert_eq!(
-            find_installed_profile(&candidates).as_deref(),
+            find_installed_profile(&candidates)
+                .map(|(p, _)| p)
+                .as_deref(),
             Some(candidates[1].as_path())
         );
+        let fresh = install_shell_text("", BASH_HOOK)?;
+        assert!(!is_shell_hook_outdated(&fresh, "bash"));
+        assert!(!is_shell_hook_outdated(
+            &fresh.replace('\n', "\r\n"),
+            "bash"
+        ));
+        let stale = format!("{START_MARKER}\ncargo() {{ command cargo \"$@\"; }}\n{END_MARKER}\n");
+        assert!(is_shell_hook_outdated(&stale, "bash"));
         Ok(())
     }
 }

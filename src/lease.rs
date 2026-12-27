@@ -71,8 +71,10 @@ impl Lease {
             let _ = staged.keep();
         }
         let Some(lease_lock) = try_open_lock_exclusive(&path.join("lease.lock"))? else {
+            crate::store::request_slot_yield(&path);
             return Err(auto::Busy.into());
         };
+        crate::store::clear_slot_yield(&path);
         pack::cleanup_restore(&path)?;
         if !store.recent()
             && let Some(_gc) = try_open_lock_exclusive(&store.gc_lock)?
@@ -137,7 +139,9 @@ impl Lease {
             && target_triples.is_empty()
             && let lock_path = meta.project.join("Cargo.lock")
             && let Ok(Some(lock_hash)) = sha256_file(&lock_path, 16 << 20)
-            && (meta.builds == 0 || meta.lock_hash.as_deref() != Some(lock_hash.as_str()))
+            && (meta.builds == 0
+                || !is_plain_dir(&target.join(profile))
+                || meta.lock_hash.as_deref() != Some(lock_hash.as_str()))
         {
             prev_lock_state = Some((meta.lock_hash.clone(), meta.lock_packages.clone()));
             let lock_packages = lockfile::lock_package_fingerprints(&lock_path).unwrap_or_default();
@@ -195,16 +199,54 @@ impl Lease {
             let gc_lock = store.gc_lock.clone();
             let store_lock = store.store_lock.clone();
             drop(store);
-            Some(std::thread::spawn(move || {
-                crate::store::prune_candidates_detached(
-                    &root,
-                    &objects,
-                    &gc_lock,
-                    &store_lock,
-                    &slot_for_gc,
-                    gc_candidates,
-                );
-            }))
+            {
+                #[cfg(unix)]
+                let spawn_res = {
+                    // SAFETY: blocks SIGTERM only while spawning the background GC thread so it inherits a masked SIGTERM disposition and cannot run the foreground forwarding handler.
+                    unsafe {
+                        let mut mask: libc::sigset_t = std::mem::zeroed();
+                        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut mask);
+                        libc::sigaddset(&mut mask, libc::SIGTERM);
+                        if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask) == 0 {
+                            let handle = std::thread::spawn(move || {
+                                crate::store::prune_candidates_detached(
+                                    &root,
+                                    &objects,
+                                    &gc_lock,
+                                    &store_lock,
+                                    &slot_for_gc,
+                                    gc_candidates,
+                                );
+                            });
+                            libc::pthread_sigmask(
+                                libc::SIG_SETMASK,
+                                &old_mask,
+                                std::ptr::null_mut(),
+                            );
+                            Some(handle)
+                        } else {
+                            crate::fs_util::debug_log(
+                                "lease",
+                                "skipping detached GC thread because SIGTERM masking failed",
+                            );
+                            None
+                        }
+                    }
+                };
+                #[cfg(not(unix))]
+                let spawn_res = Some(std::thread::spawn(move || {
+                    crate::store::prune_candidates_detached(
+                        &root,
+                        &objects,
+                        &gc_lock,
+                        &store_lock,
+                        &slot_for_gc,
+                        gc_candidates,
+                    );
+                }));
+                spawn_res
+            }
         } else {
             None
         };

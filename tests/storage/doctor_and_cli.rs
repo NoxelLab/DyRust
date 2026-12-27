@@ -638,3 +638,108 @@ fn scan_pack_apply_continues_past_project_error_and_exits_nonzero() {
     );
     assert!(!good.join("target/debug/deps").exists());
 }
+
+#[test]
+fn worker_preflight_errors_record_background_status() {
+    let temp = plain_project();
+    let root = temp.path();
+    let _ = cmd(root)
+        .args(["policy", "--background", "--json"])
+        .output()
+        .unwrap();
+    let managed = root.join("store/managed-v1");
+    fs::write(managed.join("policy.json"), b"{corrupt").unwrap();
+
+    let pack_out = cmd(root)
+        .args(["pack", "--apply", "--if-enabled", "--json"])
+        .output()
+        .unwrap();
+    assert!(!pack_out.status.success());
+    let bg_after_pack: Value =
+        serde_json::from_slice(&fs::read(managed.join("bg-status.json")).unwrap()).unwrap();
+    assert_eq!(bg_after_pack["pack"]["ok"], false);
+    assert!(bg_after_pack["pack"]["error"].is_string());
+
+    let prune_out = cmd(root)
+        .args(["prune", "--apply", "--if-enabled", "--json"])
+        .output()
+        .unwrap();
+    assert!(!prune_out.status.success());
+    let bg_after_prune: Value =
+        serde_json::from_slice(&fs::read(managed.join("bg-status.json")).unwrap()).unwrap();
+    assert_eq!(bg_after_prune["pack"]["ok"], false);
+    assert_eq!(bg_after_prune["prune"]["ok"], false);
+    assert!(bg_after_prune["prune"]["error"].is_string());
+}
+
+#[test]
+fn json_schema_keys_match_between_uninitialized_and_initialized_commands() {
+    use std::collections::BTreeSet;
+
+    let temp = plain_project();
+    let root = temp.path();
+
+    let uninit_status = report(root, &["status", "--json"]);
+    let uninit_managed = uninit_status["managed"].as_object().unwrap();
+    assert_eq!(uninit_managed["exists"], false);
+    assert!(uninit_managed["before_bytes"].is_u64());
+    assert!(uninit_managed["quarantine_bytes"].is_u64());
+    assert!(uninit_managed["objects_bytes"].is_u64());
+    assert!(uninit_managed["in_place_supported"].is_boolean());
+    assert!(uninit_managed.contains_key("background_status"));
+    let uninit_keys: BTreeSet<&str> = uninit_managed.keys().map(String::as_str).collect();
+
+    let uninit_doctor = report(root, &["doctor", "--json"]);
+    for key in [
+        "applied",
+        "actions",
+        "managed_root",
+        "cargo_version",
+        "in_place_backend",
+        "in_place_supported",
+        "elapsed_ms",
+        "findings",
+        "summary",
+    ] {
+        assert!(uninit_doctor.get(key).is_some(), "doctor missing {key}");
+    }
+    let uninit_policy = report(root, &["policy", "--json"]);
+    assert_eq!(uninit_policy["exists"], false);
+    assert!(uninit_policy.get("policy").is_some());
+    assert!(uninit_policy.get("root").is_some());
+    let uninit_policy_keys: BTreeSet<&str> = uninit_policy
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let uninit_scan = report(root, &["scan", root.to_str().unwrap(), "--json"]);
+    assert!(uninit_scan["projects"].is_array());
+
+    let _init_pack = report(root, &["pack", "--json"]);
+    let init_status = report(root, &["status", "--json"]);
+    let init_managed = init_status["managed"].as_object().unwrap();
+    assert_eq!(init_managed["exists"], true);
+    let init_keys: BTreeSet<&str> = init_managed.keys().map(String::as_str).collect();
+    assert_eq!(uninit_keys, init_keys);
+
+    let pack_val = report(root, &["pack", "--json"]);
+    assert_eq!(pack_val["applied"], false);
+    assert!(pack_val["actions"].is_array());
+
+    let prune_val = report(root, &["prune", "--json"]);
+    assert_eq!(prune_val["applied"], false);
+    assert!(prune_val["planned_removal_bytes"].is_u64());
+    assert!(prune_val["actions"].is_array());
+
+    let init_policy = report(root, &["policy", "--json"]);
+    assert_eq!(init_policy["exists"], true);
+    assert!(init_policy["policy"]["enabled"].is_boolean());
+    let init_policy_keys: BTreeSet<&str> = init_policy
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(uninit_policy_keys, init_policy_keys);
+}

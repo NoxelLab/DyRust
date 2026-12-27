@@ -362,8 +362,12 @@ fn harvest_archive_to_pool_enforces_pool_max_size_budget() -> Result<()> {
 
     let src_a = store.root.join("a.rlib");
     let src_b = store.root.join("b.rlib");
-    let data_a: Vec<u8> = (0..180).map(|i| ((i * 37) % 251) as u8).collect();
-    let data_b: Vec<u8> = (0..180).map(|i| ((i * 53 + 7) % 251) as u8).collect();
+    let data_a: Vec<u8> = (0u32..180)
+        .map(|i| u8::try_from((i * 37) % 251).unwrap())
+        .collect();
+    let data_b: Vec<u8> = (0u32..180)
+        .map(|i| u8::try_from((i * 53 + 7) % 251).unwrap())
+        .collect();
     fs::write(&src_a, &data_a)?;
     fs::write(&src_b, &data_b)?;
     let ha = blob::publish_file(&store.objects, &src_a, data_a.len() as u64)?;
@@ -758,5 +762,515 @@ fn restore_removes_hot_copy_even_when_gc_lock_is_shared() -> Result<()> {
     store.restore(&slot, &RestoreFilter::All)?;
     assert!(!hot_copy.exists());
     assert!(!slot.join("archive.json").exists());
+    Ok(())
+}
+
+#[test]
+fn restore_removes_corrupt_blob_from_pool_and_prune_clears_quarantine() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let archive = SlotArchive::read(&slot)?;
+    let entry = &archive.buckets["debug"].entries["deps/a.rlib"];
+    let bad_hash = entry.hash.clone();
+    let mut pool = PoolIndex::default();
+    pool.profiles.insert(
+        "debug".to_owned(),
+        BTreeMap::from([(
+            "a".to_owned(),
+            crate::pool::PoolCrate {
+                pkg: "a".to_owned(),
+                hash: bad_hash.clone(),
+                lock_pkgs: vec![1],
+                toolchain_key: Some("tc".to_owned()),
+                last_used: now_secs(),
+                logical_bytes: entry.size,
+                entries: BTreeMap::from([("deps/a.rlib".to_owned(), entry.clone())]),
+            },
+        )]),
+    );
+    pool.save(&store.root)?;
+    fs::write(store.objects.join(&bad_hash), b"corrupt")?;
+
+    store.restore(&slot, &RestoreFilter::All)?;
+    let pool_after = PoolIndex::load(&store.root)?;
+    assert_eq!(pool_after.crate_count(), 0);
+    assert!(store.root.join("quarantine").is_dir());
+
+    let kept = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(kept["quarantine_bytes"], 7);
+    assert!(store.root.join("quarantine").is_dir());
+
+    let cleared = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: false,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(
+        cleared["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "quarantine")
+    );
+    assert_eq!(cleared["quarantine_bytes"], 0);
+    assert!(!store.root.join("quarantine").exists());
+    Ok(())
+}
+
+#[test]
+fn quarantine_retention_uses_filename_timestamp_over_old_mtime() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let hash_recent = "a".repeat(64);
+    let hash_old = "b".repeat(64);
+    let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let old_nanos = now_nanos.saturating_sub(8 * 86_400 * 1_000_000_000);
+    let recent_file = q_dir.join(format!("{hash_recent}-{now_nanos}-0"));
+    let old_file = q_dir.join(format!("{hash_old}-{old_nanos}-0"));
+    fs::write(&recent_file, vec![1u8; 100])?;
+    fs::write(&old_file, vec![2u8; 200])?;
+    let month_ago = SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&recent_file)?
+        .set_modified(month_ago)?;
+
+    let report = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(recent_file.exists());
+    assert!(!old_file.exists());
+    assert_eq!(report["quarantine_bytes"], 100);
+    assert_eq!(report["planned_removal_bytes"], 200);
+    Ok(())
+}
+
+#[test]
+fn record_background_status_rejects_unrecognized_owner_and_keeps_commands_independent() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let base = temp.path();
+    let managed = base.join("managed-v1");
+    fs::create_dir_all(&managed)?;
+
+    record_background_status_at(base, "pack", false, Some("err"));
+    assert!(!managed.join("bg-status.json").exists());
+
+    write_json(&managed.join("owner"), &"other-tool")?;
+    record_background_status_at(base, "pack", false, Some("err"));
+    assert!(!managed.join("bg-status.json").exists());
+
+    write_json(&managed.join("owner"), &"dyrust-managed-v1")?;
+    record_background_status_at(base, "pack", false, Some("pack boom"));
+    record_background_status_at(base, "prune", true, None);
+    let status = read_background_status(&managed).unwrap();
+    assert_eq!(status["pack"]["ok"], false);
+    assert_eq!(status["pack"]["error"], "pack boom");
+    assert_eq!(status["prune"]["ok"], true);
+    Ok(())
+}
+
+#[test]
+fn quarantine_hardlinks_credit_reclaimed_bytes_once() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let hash = "c".repeat(64);
+    let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let old_nanos = now_nanos.saturating_sub(8 * 86_400 * 1_000_000_000);
+    let q1 = q_dir.join(format!("{hash}-{old_nanos}-0"));
+    let q2 = q_dir.join(format!("{hash}-{old_nanos}-1"));
+    fs::write(&q1, vec![7u8; 4096])?;
+    fs::hard_link(&q1, &q2)?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        keep_recent_quarantine: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["quarantine_bytes"], 4096);
+    assert_eq!(preview["planned_removal_bytes"], 4096);
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["planned_removal_bytes"], 4096);
+    assert_eq!(applied["quarantine_bytes"], 0);
+    assert!(!q_dir.exists());
+    Ok(())
+}
+
+#[test]
+fn collect_dry_run_matches_apply_for_missing_pool_blob() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let missing_hash = "d".repeat(64);
+    let mut pool = PoolIndex::default();
+    pool.profiles.insert(
+        "debug".to_owned(),
+        BTreeMap::from([(
+            "dead".to_owned(),
+            crate::pool::PoolCrate {
+                pkg: "dep".to_owned(),
+                hash: missing_hash.clone(),
+                lock_pkgs: vec![1],
+                toolchain_key: Some("tc".to_owned()),
+                last_used: 1,
+                logical_bytes: 123,
+                entries: BTreeMap::from([(
+                    "deps/libdep.rlib".to_owned(),
+                    pack::Entry {
+                        link: None,
+                        hash: missing_hash,
+                        size: 123,
+                        mtime: std::time::Duration::from_secs(1),
+                        #[cfg(unix)]
+                        mode: 0o644,
+                    },
+                )]),
+            },
+        )]),
+    );
+    pool.save(&store.root)?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["pool_crates"], 0);
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 1);
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["pool_crates"], 0);
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn collect_handles_directory_blob_in_both_modes_without_deleting_it() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let dir_hash = "e".repeat(64);
+    let dir_blob = store.objects.join(&dir_hash);
+    fs::create_dir_all(&dir_blob)?;
+    fs::write(dir_blob.join("keep.txt"), b"keep")?;
+
+    let mut pool = PoolIndex::default();
+    pool.profiles.insert(
+        "debug".to_owned(),
+        BTreeMap::from([(
+            "dir_blob".to_owned(),
+            crate::pool::PoolCrate {
+                pkg: "dep".to_owned(),
+                hash: dir_hash.clone(),
+                lock_pkgs: vec![1],
+                toolchain_key: Some("tc".to_owned()),
+                last_used: 1,
+                logical_bytes: 4,
+                entries: BTreeMap::from([(
+                    "deps/libdep.rlib".to_owned(),
+                    pack::Entry {
+                        link: None,
+                        hash: dir_hash,
+                        size: 4,
+                        mtime: std::time::Duration::from_secs(1),
+                        #[cfg(unix)]
+                        mode: 0o644,
+                    },
+                )]),
+            },
+        )]),
+    );
+    pool.save(&store.root)?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["pool_crates"], 0);
+    assert!(
+        preview["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "skip_unsafe_orphan")
+    );
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 1);
+    assert!(dir_blob.is_dir());
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["pool_crates"], 0);
+    assert!(
+        applied["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "skip_unsafe_orphan")
+    );
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 0);
+    assert!(dir_blob.is_dir());
+    Ok(())
+}
+
+#[test]
+fn quarantine_external_hardlink_does_not_inflate_reclaimed_bytes() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let hash = "f".repeat(64);
+    let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let old_nanos = now_nanos.saturating_sub(8 * 86_400 * 1_000_000_000);
+    let q_file = q_dir.join(format!("{hash}-{old_nanos}-0"));
+    let external = store.root.join("external-keep.bin");
+    fs::write(&q_file, vec![9u8; 4096])?;
+    fs::hard_link(&q_file, &external)?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        keep_recent_quarantine: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["quarantine_bytes"], 4096);
+    assert_eq!(preview["planned_removal_bytes"], 0);
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["planned_removal_bytes"], 0);
+    assert_eq!(applied["quarantine_bytes"], 0);
+    assert!(!q_dir.exists());
+    assert!(external.is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_handles_symlink_orphan_in_objects_and_quarantine_safely() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let target = store.root.join("outside-target.bin");
+    fs::write(&target, b"keep-me")?;
+    let sym_hash = "1".repeat(64);
+    let obj_link = store.objects.join(&sym_hash);
+    std::os::unix::fs::symlink(&target, &obj_link)?;
+
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let q_link = q_dir.join(format!("{}-1-0", "2".repeat(64)));
+    std::os::unix::fs::symlink(&target, &q_link)?;
+
+    let mut pool = PoolIndex::default();
+    pool.profiles.insert(
+        "debug".to_owned(),
+        BTreeMap::from([(
+            "sym_blob".to_owned(),
+            crate::pool::PoolCrate {
+                pkg: "dep".to_owned(),
+                hash: sym_hash.clone(),
+                lock_pkgs: vec![1],
+                toolchain_key: Some("tc".to_owned()),
+                last_used: 1,
+                logical_bytes: 7,
+                entries: BTreeMap::from([(
+                    "deps/libdep.rlib".to_owned(),
+                    pack::Entry {
+                        link: None,
+                        hash: sym_hash,
+                        size: 7,
+                        mtime: std::time::Duration::from_secs(1),
+                        mode: 0o644,
+                    },
+                )]),
+            },
+        )]),
+    );
+    pool.save(&store.root)?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["pool_crates"], 0);
+    assert!(
+        preview["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "skip_unsafe_orphan")
+    );
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 1);
+    assert!(obj_link.symlink_metadata()?.file_type().is_symlink());
+    assert!(q_link.symlink_metadata()?.file_type().is_symlink());
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["pool_crates"], 0);
+    assert!(
+        applied["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "skip_unsafe_orphan")
+    );
+    assert_eq!(PoolIndex::load(&store.root)?.crate_count(), 0);
+    assert!(obj_link.symlink_metadata()?.file_type().is_symlink());
+    assert!(q_link.symlink_metadata()?.file_type().is_symlink());
+    assert_eq!(fs::read(&target)?, b"keep-me");
+    Ok(())
+}
+
+#[test]
+fn quarantine_external_hardlink_satisfies_max_size_without_evicting_slot() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    let proj = store.root.join("proj");
+    fs::create_dir_all(&proj)?;
+    let meta = Meta::new(
+        proj.clone(),
+        proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    let deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&deps)?;
+    let slot_bytes = 64 * 1024u64;
+    fs::write(deps.join("liba.rlib"), vec![1u8; 64 * 1024])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let hash = "3".repeat(64);
+    let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let old_nanos = now_nanos.saturating_sub(8 * 86_400 * 1_000_000_000);
+    let q_file = q_dir.join(format!("{hash}-{old_nanos}-0"));
+    let external = store.root.join("external-keep.bin");
+    fs::write(&q_file, vec![9u8; 4096])?;
+    fs::hard_link(&q_file, &external)?;
+
+    store.policy.max_size = Some(slot_bytes);
+    store.policy.min_free_space = None;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        keep_recent_quarantine: true,
+        ..Default::default()
+    })?;
+    assert_eq!(preview["planned_removal_bytes"], 0);
+    assert!(
+        !preview["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "evict")
+    );
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        keep_recent_quarantine: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert_eq!(applied["planned_removal_bytes"], 0);
+    assert_eq!(applied["quarantine_bytes"], 0);
+    assert!(
+        !applied["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "evict")
+    );
+    assert!(deps.join("liba.rlib").is_file());
+    assert!(external.is_file());
+    Ok(())
+}
+
+#[test]
+fn maintain_preserves_protected_incremental_when_external_quarantine_satisfies_max_size()
+-> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    let proj = store.root.join("proj");
+    fs::create_dir_all(&proj)?;
+    let meta = Meta::new(
+        proj.clone(),
+        proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    let deps = slot.join("target/debug/deps");
+    let inc = slot.join("target/debug/incremental");
+    fs::create_dir_all(&deps)?;
+    fs::create_dir_all(&inc)?;
+    fs::write(deps.join("liba.rlib"), vec![1u8; 64 * 1024])?;
+    let inc_file = inc.join("state");
+    fs::write(&inc_file, vec![2u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    fs::write(slot.join("lease.lock"), b"")?;
+
+    let q_dir = store.root.join("quarantine");
+    fs::create_dir_all(&q_dir)?;
+    let hash = "4".repeat(64);
+    let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let old_nanos = now_nanos.saturating_sub(8 * 86_400 * 1_000_000_000);
+    let q_file = q_dir.join(format!("{hash}-{old_nanos}-0"));
+    let external = store.root.join("external-keep.bin");
+    fs::write(&q_file, vec![9u8; 4096])?;
+    fs::hard_link(&q_file, &external)?;
+
+    store.policy.enabled = true;
+    store.policy.max_size = Some(68 * 1024);
+    store.policy.min_free_space = None;
+
+    store.maintain(Some(&slot), true)?;
+    assert!(!q_dir.exists());
+    assert!(inc_file.is_file());
+    assert!(external.is_file());
     Ok(())
 }

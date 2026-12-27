@@ -309,11 +309,21 @@ fn rel_path_name(root: &Path, path: &Path) -> Result<String> {
         .join("/"))
 }
 
-fn snapshot_dir(root: &Path, files_only: bool) -> Result<(Archive, u64)> {
+fn snapshot_dir_interruptible(
+    root: &Path,
+    files_only: bool,
+    should_stop: &impl Fn() -> bool,
+) -> Result<Option<(Archive, u64)>> {
+    if should_stop() {
+        return Ok(None);
+    }
     let mut builder = SnapshotBuilder::default();
     if files_only {
         ensure_dir(root)?;
         for entry in fs::read_dir(root)? {
+            if should_stop() {
+                return Ok(None);
+            }
             let path = entry?.path();
             let meta = path.symlink_metadata()?;
             ensure!(
@@ -327,12 +337,15 @@ fn snapshot_dir(root: &Path, files_only: bool) -> Result<(Archive, u64)> {
             }
         }
     } else {
-        walk(root, |path, meta| {
+        let (_, yielded) = walk_interruptible(root, should_stop, |path, meta| {
             let name = rel_path_name(root, path)?;
             builder.record_entry(name, path, meta)
         })?;
+        if yielded {
+            return Ok(None);
+        }
     }
-    Ok(builder.finish())
+    Ok(Some(builder.finish()))
 }
 
 fn verify_unchanged(before: &Archive, after: &Archive) -> Result<()> {
@@ -362,7 +375,8 @@ fn pack_entries(
     objects: &Path,
     index: &HashIndex,
     jobs: usize,
-) -> Result<(Archive, usize, usize)> {
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Result<(Archive, usize, usize, bool)> {
     let mut primaries: Vec<_> = entries
         .iter_mut()
         .filter(|(_, e)| !e.hash.is_empty() && e.link.is_none())
@@ -370,11 +384,16 @@ fn pack_entries(
     primaries.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.size));
     let hit_flags = std::sync::atomic::AtomicUsize::new(0);
     let hash_flags = std::sync::atomic::AtomicUsize::new(0);
+    let yielded = std::sync::atomic::AtomicBool::new(false);
     parallel_with_init(
         &mut primaries,
         jobs,
         blob::PackScratch::new,
         |scratch, (name, e)| {
+            if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
+                yielded.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
             let cached = index.matches(bucket, name, e).or_else(|| {
                 is_debuginfo_rel_path(name)
                     .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
@@ -399,6 +418,14 @@ fn pack_entries(
             Ok(())
         },
     )?;
+    if yielded.into_inner() {
+        return Ok((
+            entries,
+            hit_flags.into_inner(),
+            hash_flags.into_inner(),
+            true,
+        ));
+    }
     let hits = hit_flags.into_inner();
     let hashed = hash_flags.into_inner();
     let link_targets: Vec<_> = entries
@@ -420,7 +447,7 @@ fn pack_entries(
             entry.hash = hash;
         }
     }
-    Ok((entries, hits, hashed))
+    Ok((entries, hits, hashed, false))
 }
 
 #[cfg(test)]
@@ -762,6 +789,15 @@ pub(crate) fn freeze_slot_filtered(
     objects: &Path,
     cold_only: bool,
 ) -> Result<PackStats> {
+    freeze_slot_filtered_interruptible(slot, objects, cold_only, &|| false)
+}
+
+pub(crate) fn freeze_slot_filtered_interruptible(
+    slot: &Path,
+    objects: &Path,
+    cold_only: bool,
+    should_stop: &(impl Fn() -> bool + Sync),
+) -> Result<PackStats> {
     let target = slot.join("target");
     let archive_path = slot.join("archive.json");
     let mut slot_archive = if archive_path.try_exists()? {
@@ -780,6 +816,10 @@ pub(crate) fn freeze_slot_filtered(
     let jobs = jobs();
     let mut stats = PackStats::default();
     for (bucket, root, files_only) in live {
+        if should_stop() {
+            stats.yielded = true;
+            return Ok(stats);
+        }
         if !root.try_exists()? {
             continue;
         }
@@ -790,7 +830,12 @@ pub(crate) fn freeze_slot_filtered(
                 || !slot_archive.buckets.contains_key(&bucket),
             "bucket already archived: {bucket}"
         );
-        let (entries, logical_bytes) = snapshot_dir(&root, files_only)?;
+        let Some((entries, logical_bytes)) =
+            snapshot_dir_interruptible(&root, files_only, should_stop)?
+        else {
+            stats.yielded = true;
+            return Ok(stats);
+        };
         if entries.is_empty() {
             remove_bucket_files(&target, &root, files_only, &entries)?;
             continue;
@@ -803,8 +848,16 @@ pub(crate) fn freeze_slot_filtered(
                 .all(|name| !prev.entries.contains_key(name) || is_cargo_root_meta_file(name));
             ensure!(safe_merge, "bucket already archived: {bucket}");
         }
-        let (packed, hits, hashed) = pack_entries(&bucket, &root, entries, objects, &index, jobs)?;
-        let (after, _) = snapshot_dir(&root, files_only)?;
+        let (packed, hits, hashed, yielded) =
+            pack_entries(&bucket, &root, entries, objects, &index, jobs, should_stop)?;
+        if yielded {
+            stats.yielded = true;
+            return Ok(stats);
+        }
+        let Some((after, _)) = snapshot_dir_interruptible(&root, files_only, should_stop)? else {
+            stats.yielded = true;
+            return Ok(stats);
+        };
         verify_unchanged(&packed, &after)?;
         let prev_bucket = slot_archive.buckets.get(&bucket).cloned();
         let mut old_hashes: HashSet<String> = prev_bucket
@@ -875,6 +928,10 @@ pub(crate) fn freeze_slot_filtered(
             } else if prev_debug_bucket.is_some() {
                 slot_archive.buckets.remove(dbg_name);
             }
+        }
+        if should_stop() {
+            stats.yielded = true;
+            return Ok(stats);
         }
         write_json_atomic(&archive_path, &slot_archive, true)?;
         if !files_only {
@@ -1040,7 +1097,8 @@ pub(crate) fn freeze_external_buckets(
         if entries.is_empty() {
             continue;
         }
-        let (packed, hits, hashed) = pack_entries(&bucket, &root, entries, objects, &index, jobs)?;
+        let (packed, hits, hashed, _) =
+            pack_entries(&bucket, &root, entries, objects, &index, jobs, &|| false)?;
         let (after, _) = snapshot_selected(&root, &subdirs)?;
         verify_unchanged(&packed, &after)?;
         index.record_bucket(&bucket, &packed);

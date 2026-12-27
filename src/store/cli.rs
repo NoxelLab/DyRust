@@ -208,6 +208,7 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
             host_volume_override: None,
             pool_max_size_override: None,
             require_enabled: true,
+            yield_on_demand: false,
         })?;
         actions.extend(outcome.plans);
     } else if !disabled {
@@ -246,10 +247,13 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         let _ = STORAGE_DIR_OVERRIDE.set(dir.clone());
     }
     if let CommandKind::Pack {
+        apply,
+        background,
         if_enabled: true,
         json,
         ..
     } = &command
+        && (!*apply || *background)
         && (!settings::Settings::load()?.enabled
             || uninitialized_root()?.is_some()
             || is_policy_disabled_readonly()?)
@@ -287,7 +291,13 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             *include_target,
         );
         let age = min_age_days.to_string();
-        let mut args = vec!["pack", "--apply", "--min-age-days", &age];
+        let mut args = vec![
+            "pack",
+            "--apply",
+            "--background-worker",
+            "--min-age-days",
+            &age,
+        ];
         if *if_enabled {
             args.push("--if-enabled");
         }
@@ -332,6 +342,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         return Ok(0);
     }
     if let CommandKind::Prune {
+        apply: false,
         if_enabled: true,
         json,
         ..
@@ -400,54 +411,216 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         background: false,
         slot_id,
         if_enabled,
+        background_worker,
         json,
         ..
     } = &command
     {
-        let (root, report) = execute_pack_apply(PackApplyOpts {
-            min_age_days: *min_age_days,
-            archive: *archive,
-            cold_only: *cold_only,
-            in_place: *in_place,
-            in_place_fast: *in_place_fast,
-            include_target: *include_target,
-            only_slot: slot_id.as_deref(),
-            require_enabled: *if_enabled,
-        })?;
-        if *json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print!("{}", display::render(ReportKind::Pack, &root, &report));
+        let is_worker = *if_enabled || *background_worker;
+        let run_pack = || -> Result<Option<(PathBuf, Value)>> {
+            if *if_enabled
+                && (!settings::Settings::load()?.enabled
+                    || uninitialized_root()?.is_some()
+                    || is_policy_disabled_readonly()?)
+            {
+                return Ok(None);
+            }
+            execute_pack_apply(PackApplyOpts {
+                min_age_days: *min_age_days,
+                archive: *archive,
+                cold_only: *cold_only,
+                in_place: *in_place,
+                in_place_fast: *in_place_fast,
+                include_target: *include_target,
+                only_slot: slot_id.as_deref(),
+                require_enabled: *if_enabled,
+                yield_on_demand: is_worker,
+            })
+            .map(Some)
+        };
+        let res = run_pack();
+        if is_worker {
+            match &res {
+                Ok(Some(_)) => record_background_status("pack", true, None),
+                Ok(None) => {}
+                Err(err) => record_background_status("pack", false, Some(&format!("{err:#}"))),
+            }
+        }
+        match res? {
+            None => {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"skipped": true}))?
+                    );
+                }
+            }
+            Some((root, mut report)) => {
+                if is_worker {
+                    report["background_status"] = json!(read_background_status(&root));
+                }
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", display::render(ReportKind::Pack, &root, &report));
+                }
+            }
         }
         return Ok(0);
     }
     if let CommandKind::Prune {
         apply: true,
-        if_enabled: true,
+        limits,
+        cargo_cache,
+        all,
+        if_enabled,
+        background_worker,
+        protect_slot,
         json,
         ..
-    } = &command
+    } = command
     {
-        let mut check = Store::open()?;
-        check.apply_default_policy();
-        if !check.policy.enabled {
-            if *json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({"skipped": true}))?
-                );
+        let is_worker = if_enabled || background_worker;
+        let run_prune = || -> Result<Option<(PathBuf, Value)>> {
+            if if_enabled
+                && (!settings::Settings::load()?.enabled
+                    || uninitialized_root()?.is_some()
+                    || is_policy_disabled_readonly()?)
+            {
+                return Ok(None);
             }
-            return Ok(0);
+            if let Some(ref id) = protect_slot {
+                ensure!(valid_key(id), "invalid slot id");
+            }
+            if if_enabled {
+                let mut check = Store::open()?;
+                check.apply_default_policy();
+                if !check.policy.enabled {
+                    return Ok(None);
+                }
+            }
+            let init = Store::open()?;
+            let gc_path = init.gc_lock.clone();
+            drop(init);
+            let _gc_ex = open_lock(&gc_path)?;
+            let mut store = Store::open()?;
+            if if_enabled {
+                store.apply_default_policy();
+                if !store.policy.enabled {
+                    return Ok(None);
+                }
+            }
+            let protected_path = protect_slot.as_deref().map(|id| store.slots.join(id));
+            if all {
+                store.policy = Policy {
+                    enabled: true,
+                    inactive_days: Some(0),
+                    ..Policy::default()
+                };
+            } else if limits.any_retention_limit_set()
+                || limits.pool_max_size.is_some()
+                || limits.hot_max_size.is_some()
+            {
+                store.policy = Policy::default();
+                store.policy.merge(limits.into_limits())?;
+            } else if limits.host_volume.is_some() {
+                store.apply_default_policy();
+                store.policy.merge(limits.into_limits())?;
+            } else {
+                store.apply_default_policy();
+            }
+            let mut report = store.collect(CollectOpts {
+                apply: true,
+                pack_days: None,
+                prune: true,
+                clear_pool: all,
+                keep_recent_quarantine: if_enabled && !all,
+                gc_exclusive: true,
+                protected: protected_path.as_deref(),
+                ..Default::default()
+            })?;
+            let pack_days = if all { None } else { store.policy.cold_days };
+            let host_volume = store.policy.host_volume.clone();
+            let pool_max_size = store.policy.effective_pool_max_size();
+            let root = store.root.clone();
+            let initial_last_auto = if if_enabled {
+                read_json::<u64>(&store.root.join("last-auto.json")).ok()
+            } else {
+                None
+            };
+            drop(store);
+            drop(_gc_ex);
+            if let Some(days) = pack_days {
+                let outcome = pack_slots_unlocked(PackUnlockedOpts {
+                    gc_lock_path: &gc_path,
+                    min_age_days: days,
+                    cold_only: false,
+                    in_place: false,
+                    in_place_fast: false,
+                    include_target: false,
+                    include_cargo_home: false,
+                    only_slot: None,
+                    skip_slot: protect_slot.as_deref(),
+                    host_volume_override: host_volume,
+                    pool_max_size_override: Some(pool_max_size),
+                    require_enabled: if_enabled,
+                    yield_on_demand: is_worker,
+                })?;
+                if let Some(actions) = report["actions"].as_array_mut() {
+                    actions.extend(outcome.plans);
+                }
+                if outcome.harvested
+                    && let Ok(updated_pool) = PoolIndex::load(&root)
+                {
+                    report["pool_crates"] = json!(updated_pool.crate_count());
+                    report["pool_logical_bytes"] = json!(updated_pool.total_logical_bytes());
+                }
+                report["free_after_bytes"] = json!(available_space(&root)?);
+            }
+            if if_enabled && let Ok(mut after) = Store::open() {
+                after.apply_default_policy();
+                if after.policy.enabled
+                    && read_json::<u64>(&after.root.join("last-auto.json")).ok()
+                        == initial_last_auto
+                {
+                    let _ = write_json(&after.root.join("last-auto.json"), &now_secs());
+                }
+            }
+            if cargo_cache {
+                merge_cargo_cache_report(&mut report, cargo_home::prune_cache(true)?);
+            }
+            Ok(Some((root, report)))
+        };
+        let res = run_prune();
+        if is_worker {
+            match &res {
+                Ok(Some(_)) => record_background_status("prune", true, None),
+                Ok(None) => {}
+                Err(err) => record_background_status("prune", false, Some(&format!("{err:#}"))),
+            }
         }
+        match res? {
+            None => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"skipped": true}))?
+                    );
+                }
+            }
+            Some((root, mut report)) => {
+                if is_worker {
+                    report["background_status"] = json!(read_background_status(&root));
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", display::render(ReportKind::Prune, &root, &report));
+                }
+            }
+        }
+        return Ok(0);
     }
-    let _gc_ex = if matches!(command, CommandKind::Prune { apply: true, .. }) {
-        let init = Store::open()?;
-        let gc_path = init.gc_lock.clone();
-        drop(init);
-        Some(open_lock(&gc_path)?)
-    } else {
-        None
-    };
     let mut store = Store::open()?;
     if let CommandKind::Prune {
         if_enabled: true,
@@ -515,7 +688,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             )
         }
         CommandKind::Prune {
-            apply,
+            apply: false,
             limits,
             cargo_cache,
             all,
@@ -546,78 +719,12 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             } else {
                 store.apply_default_policy();
             }
-            if apply {
-                let mut report = store.collect(CollectOpts {
-                    apply: true,
-                    pack_days: None,
-                    prune: true,
-                    clear_pool: all,
-                    gc_exclusive: true,
-                    protected: protected_path.as_deref(),
-                    ..Default::default()
-                })?;
-                let pack_days = if all { None } else { store.policy.cold_days };
-                let host_volume = store.policy.host_volume.clone();
-                let pool_max_size = store.policy.effective_pool_max_size();
-                let root = store.root.clone();
-                let gc_path = store.gc_lock.clone();
-                let initial_last_auto = if if_enabled {
-                    read_json::<u64>(&store.root.join("last-auto.json")).ok()
-                } else {
-                    None
-                };
-                drop(store);
-                drop(_gc_ex);
-                if let Some(days) = pack_days {
-                    let outcome = pack_slots_unlocked(PackUnlockedOpts {
-                        gc_lock_path: &gc_path,
-                        min_age_days: days,
-                        cold_only: false,
-                        in_place: false,
-                        in_place_fast: false,
-                        include_target: false,
-                        include_cargo_home: false,
-                        only_slot: None,
-                        skip_slot: protect_slot.as_deref(),
-                        host_volume_override: host_volume,
-                        pool_max_size_override: Some(pool_max_size),
-                        require_enabled: if_enabled,
-                    })?;
-                    if let Some(actions) = report["actions"].as_array_mut() {
-                        actions.extend(outcome.plans);
-                    }
-                    if outcome.harvested
-                        && let Ok(updated_pool) = PoolIndex::load(&root)
-                    {
-                        report["pool_crates"] = json!(updated_pool.crate_count());
-                        report["pool_logical_bytes"] = json!(updated_pool.total_logical_bytes());
-                    }
-                    report["free_after_bytes"] = json!(available_space(&root)?);
-                }
-                if if_enabled && let Ok(mut after) = Store::open() {
-                    after.apply_default_policy();
-                    if after.policy.enabled
-                        && read_json::<u64>(&after.root.join("last-auto.json")).ok()
-                            == initial_last_auto
-                    {
-                        let _ = write_json(&after.root.join("last-auto.json"), &now_secs());
-                    }
-                }
-                if cargo_cache {
-                    merge_cargo_cache_report(&mut report, cargo_home::prune_cache(true)?);
-                }
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                } else {
-                    print!("{}", display::render(ReportKind::Prune, &root, &report));
-                }
-                return Ok(0);
-            }
             let mut report = store.collect(CollectOpts {
                 apply: false,
                 pack_days: store.policy.cold_days,
                 prune: true,
                 clear_pool: all,
+                keep_recent_quarantine: if_enabled && !all,
                 protected: protected_path.as_deref(),
                 ..Default::default()
             })?;
@@ -625,6 +732,9 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 merge_cargo_cache_report(&mut report, cargo_home::prune_cache(false)?);
             }
             (ReportKind::Prune, report, json)
+        }
+        CommandKind::Prune { apply: true, .. } => {
+            anyhow::bail!("internal error: prune --apply handled earlier");
         }
         CommandKind::Policy {
             limits,
@@ -671,7 +781,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             }
             (
                 ReportKind::Policy,
-                json!({"root": store.root, "policy": store.policy}),
+                json!({"root": store.root, "policy": store.policy, "exists": true}),
                 json,
             )
         }

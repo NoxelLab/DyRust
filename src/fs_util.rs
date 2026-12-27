@@ -834,6 +834,32 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
     }
 }
 
+pub(crate) fn path_link_count(path: &Path, meta: &Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some(meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let _ = meta;
+        OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .and_then(|f| file_link_count(&f))
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
 pub(crate) fn single_link(file: &File) -> Result<bool> {
     #[cfg(any(unix, windows))]
     {
@@ -1248,6 +1274,16 @@ pub(crate) fn env_cargo_target_dir_with_source() -> Option<(PathBuf, &'static st
 
 pub(crate) fn env_cargo_target_dir() -> Option<PathBuf> {
     env_cargo_target_dir_with_source().map(|(path, _)| path)
+}
+
+pub(crate) fn debug_enabled() -> bool {
+    std::env::var_os("DYRUST_DEBUG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn debug_log(area: &str, msg: impl std::fmt::Display) {
+    if debug_enabled() {
+        eprintln!("dyrust[debug][{area}]: {msg}");
+    }
 }
 
 #[cfg(test)]
