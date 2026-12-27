@@ -616,6 +616,7 @@ pub(crate) fn compress_idle_entries(
     }
     let files_scanned = keys.len();
     let files_compressed = AtomicUsize::new(0);
+    let before_logical_total = AtomicU64::new(0);
     let before_disk_total = AtomicU64::new(0);
     let after_disk_total = AtomicU64::new(0);
     let jobs = pack::jobs().min(4);
@@ -734,6 +735,7 @@ pub(crate) fn compress_idle_entries(
         match tmp_path.persist(path) {
             Ok(_) => {
                 files_compressed.fetch_add(1, Ordering::Relaxed);
+                before_logical_total.fetch_add(opened_meta.len(), Ordering::Relaxed);
                 before_disk_total.fetch_add(before_disk, Ordering::Relaxed);
                 after_disk_total.fetch_add(after_disk, Ordering::Relaxed);
             }
@@ -746,6 +748,7 @@ pub(crate) fn compress_idle_entries(
         files_scanned,
         files_compressed: files_compressed.into_inner(),
         skipped_external_links: 0,
+        before_logical_bytes: before_logical_total.into_inner(),
         before_disk_bytes: before_disk_total.into_inner(),
         after_disk_bytes: after_disk_total.into_inner(),
     })

@@ -44,6 +44,7 @@ pub(crate) struct InPlaceCompressStats {
     pub files_scanned: usize,
     pub files_compressed: usize,
     pub skipped_external_links: usize,
+    pub before_logical_bytes: u64,
     pub before_disk_bytes: u64,
     pub after_disk_bytes: u64,
 }
@@ -914,6 +915,7 @@ pub(crate) fn compress_tree_in_place_filtered(
     }
     let (_, extras) = dedup_roots(&[root], extra_roots);
     let mut seen: HashMap<crate::scan::Id, (Vec<PathBuf>, u64)> = HashMap::new();
+    let mut before_logical = 0u64;
     let mut before_disk = 0u64;
     walk_plain_files(root, |path, meta| {
         if skip_file(path) {
@@ -927,6 +929,7 @@ pub(crate) fn compress_tree_in_place_filtered(
         if let Some((peers, _)) = seen.get_mut(&id) {
             peers.push(path.to_owned());
         } else {
+            before_logical = before_logical.saturating_add(meta.len());
             before_disk = before_disk.saturating_add(file_disk_bytes(path, meta));
             seen.insert(id, (vec![path.to_owned()], meta.len()));
         }
@@ -984,6 +987,7 @@ pub(crate) fn compress_tree_in_place_filtered(
         files_scanned,
         files_compressed: compressed_count.into_inner(),
         skipped_external_links: skipped_external.into_inner(),
+        before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
     })
@@ -1003,6 +1007,7 @@ pub(crate) fn compress_shared_trees_in_place(
     }
     struct SharedEntry {
         peers: Vec<PathBuf>,
+        before_logical: u64,
         before_disk: u64,
         first_root: usize,
         multi_root: bool,
@@ -1028,6 +1033,7 @@ pub(crate) fn compress_shared_trees_in_place(
                     id,
                     SharedEntry {
                         peers: vec![path.to_owned()],
+                        before_logical: meta.len(),
                         before_disk: file_disk_bytes(path, meta),
                         first_root: root_idx,
                         multi_root: false,
@@ -1051,20 +1057,29 @@ pub(crate) fn compress_shared_trees_in_place(
             Ok(())
         })?;
     }
-    let mut files: Vec<(Vec<PathBuf>, u64)> = seen
+    let mut files: Vec<(Vec<PathBuf>, u64, u64)> = seen
         .into_values()
-        .filter_map(|e| (e.multi_root && e.peers.len() >= 2).then_some((e.peers, e.before_disk)))
+        .filter_map(|e| {
+            (e.multi_root && e.peers.len() >= 2).then_some((
+                e.peers,
+                e.before_logical,
+                e.before_disk,
+            ))
+        })
         .collect();
     if files.is_empty() {
         return Ok(InPlaceCompressStats::default());
     }
+    let before_logical = files
+        .iter()
+        .fold(0u64, |sum, (_, l, _)| sum.saturating_add(*l));
     let before_disk = files
         .iter()
-        .fold(0u64, |sum, (_, b)| sum.saturating_add(*b));
+        .fold(0u64, |sum, (_, _, b)| sum.saturating_add(*b));
     let files_scanned = files.len();
     let compressed_count = std::sync::atomic::AtomicUsize::new(0);
     let skipped_external = std::sync::atomic::AtomicUsize::new(0);
-    crate::pack::parallel(&mut files, compress_jobs(backend), |(peers, _)| {
+    crate::pack::parallel(&mut files, compress_jobs(backend), |(peers, _, _)| {
         match compress_peers_in_place(peers, backend)? {
             CompressFileOutcome::Compressed => {
                 compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1077,7 +1092,7 @@ pub(crate) fn compress_shared_trees_in_place(
         Ok(())
     })?;
     let mut after_disk = 0u64;
-    for (peers, before) in &files {
+    for (peers, _, before) in &files {
         let disk = peers
             .first()
             .and_then(|p| p.symlink_metadata().ok().map(|m| file_disk_bytes(p, &m)))
@@ -1088,6 +1103,7 @@ pub(crate) fn compress_shared_trees_in_place(
         files_scanned,
         files_compressed: compressed_count.into_inner(),
         skipped_external_links: skipped_external.into_inner(),
+        before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
     })

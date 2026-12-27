@@ -410,10 +410,20 @@ pub(crate) fn ci_env_active() -> bool {
 }
 
 pub(crate) fn inspect_target(
+    paths: Vec<PathBuf>,
+    manifest_path: Option<PathBuf>,
+    duplicates: bool,
+    limit: usize,
+) -> Result<Option<Value>> {
+    inspect_target_opts(paths, manifest_path, duplicates, limit, true)
+}
+
+pub(crate) fn inspect_target_opts(
     mut paths: Vec<PathBuf>,
     manifest_path: Option<PathBuf>,
     duplicates: bool,
     limit: usize,
+    with_disk_bytes: bool,
 ) -> Result<Option<Value>> {
     if paths.is_empty() {
         let explicit_manifest = manifest_path.is_some();
@@ -449,15 +459,12 @@ pub(crate) fn inspect_target(
     }
     paths.sort();
     paths.dedup();
-    let mut report = scan::analyze(&paths, duplicates, limit)?;
-    for (root, path) in report["roots"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .zip(&paths)
-    {
-        if let Ok(available) = fs_util::available_space(path) {
-            root["available_bytes"] = json!(available);
+    let mut report = scan::analyze_with_options(&paths, duplicates, limit, with_disk_bytes)?;
+    if let Some(roots) = report["roots"].as_array_mut() {
+        for (root, path) in roots.iter_mut().zip(&paths) {
+            if let Ok(available) = fs_util::available_space(path) {
+                root["available_bytes"] = json!(available);
+            }
         }
     }
     Ok(Some(report))
@@ -621,6 +628,47 @@ mod tests {
         assert_eq!(parse_bytes("2GB").unwrap(), 2_000_000_000);
         for s in ["", "-1", "1.5", "18446744073709551615TiB", "1x"] {
             assert!(parse_bytes(s).is_err());
+        }
+    }
+
+    #[test]
+    fn size_parser_covers_all_units_case_and_boundaries() {
+        for zero in ["0", "0b", "0B", "0GiB"] {
+            assert_eq!(parse_bytes(zero).unwrap(), 0, "{zero:?}");
+        }
+        for (input, expected) in [
+            ("42", 42),
+            ("42b", 42),
+            ("42B", 42),
+            ("2kib", 2 << 10),
+            ("2KiB", 2 << 10),
+            ("2KIB", 2 << 10),
+            ("3mib", 3 << 20),
+            ("3MiB", 3 << 20),
+            ("4gib", 4 << 30),
+            ("4GiB", 4 << 30),
+            ("5tib", 5u64 << 40),
+            ("5TiB", 5u64 << 40),
+            ("2kb", 2_000),
+            ("2KB", 2_000),
+            ("3mb", 3_000_000),
+            ("3MB", 3_000_000),
+            ("4gb", 4_000_000_000),
+            ("4GB", 4_000_000_000),
+        ] {
+            assert_eq!(parse_bytes(input).unwrap(), expected, "{input:?}");
+        }
+        assert_eq!(parse_bytes(&u64::MAX.to_string()).unwrap(), u64::MAX);
+        let max_kib = u64::MAX / 1024;
+        assert_eq!(
+            parse_bytes(&format!("{max_kib}KiB")).unwrap(),
+            max_kib * 1024
+        );
+        assert!(parse_bytes(&format!("{}KiB", max_kib + 1)).is_err());
+        for bad in [
+            " 1GiB", "1GiB ", "GiB", "B", "-0", "1.5GiB", "1TB", "1PiB", "1K", "1M", "1G",
+        ] {
+            assert!(parse_bytes(bad).is_err(), "{bad:?}");
         }
     }
 

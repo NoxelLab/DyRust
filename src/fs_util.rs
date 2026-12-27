@@ -78,7 +78,7 @@ fn is_wof_file_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn handle_file_id(file: &File) -> io::Result<(u64, u128)> {
+pub(crate) fn handle_file_id(file: &File) -> io::Result<(u64, u128)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
@@ -152,6 +152,75 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
     clean
         .symlink_metadata()
         .is_ok_and(|m| is_plain(&m) && m.is_dir())
+}
+
+pub(crate) fn entry_metadata_no_follow(entry: &fs::DirEntry, path: &Path) -> Option<Metadata> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let _ = path;
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file() {
+            return None;
+        }
+        entry.metadata().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        fs::symlink_metadata(path).ok()
+    }
+}
+
+pub(crate) fn parallel_walk_dirs<T, F>(root: &Path, visit_dir: F) -> Vec<T>
+where
+    T: Send + Default,
+    F: Fn(&Path, &mut T, &mut Vec<PathBuf>) + Sync,
+{
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    let state = std::sync::Mutex::new((vec![root.to_owned()], 0usize));
+    let cvar = std::sync::Condvar::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = T::default();
+                    let mut new_dirs = Vec::new();
+                    loop {
+                        let dir = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(d) = guard.0.pop() {
+                                    guard.1 += 1;
+                                    break Some(d);
+                                }
+                                if guard.1 == 0 {
+                                    break None;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(dir) = dir else {
+                            break;
+                        };
+                        new_dirs.clear();
+                        visit_dir(&dir, &mut local, &mut new_dirs);
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.1 -= 1;
+                        let pushed = !new_dirs.is_empty();
+                        guard.0.append(&mut new_dirs);
+                        let done = guard.0.is_empty() && guard.1 == 0;
+                        drop(guard);
+                        if pushed || done {
+                            cvar.notify_all();
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {

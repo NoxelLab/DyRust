@@ -8,6 +8,10 @@
 - Report file-ID-deduplicated actual `on disk` bytes alongside logical bytes across `target/`, `CARGO_HOME`, and `managed-v1` in `dyrust status` (text and `--json`).
 - Add `dyrust doctor [--apply] [--json]` providing read-only diagnostics across debuginfo bloat, volume placement, compression/automation health, stale state, and Cargo/environment compatibility, with non-destructive, reversible `--apply` optimizations.
 - Extend `benches/bench_real_world.py` with the `workspace_worktrees` scenario plus `live_dedup_*` and `doctor_ms` metrics.
+- Harden workspace seeding by including `.gitignore`d files (`git status --ignored=matching`) so ignored `include_str!` assets fall back to SHA-256 verification.
+- Harden concurrency and read-only inspection: tolerate disappearing temp files during concurrent `pack` walks, add lock-free/write-free `Store::open_readonly` for `status` and `doctor`, and report legacy or corrupt `incompatible_slots` without mutating the store while keeping write operations fail-closed.
+- Optimize `dyrust doctor` on large shared `CARGO_TARGET_DIR` and `CARGO_HOME` installations (skipping redundant disk-size/handle queries and `registry/cache` walks) and eliminate redundant full-tree walks in `pack`.
+- Deduplicate shared filesystem and parallel walker helpers into `src/fs_util.rs`, modularize `src/pack/`, `src/store/`, and `tests/storage/`, enforce `unsafe_op_in_unsafe_fn = "deny"` and `undocumented_unsafe_blocks = "deny"`, remove all non-test `.unwrap()`/`.expect()`/`panic!` calls from `src/`, and expand parser boundary and malformed-input unit tests.
 
 ## 0.3.0 - 2026-12-27
 

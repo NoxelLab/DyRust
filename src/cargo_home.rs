@@ -1,5 +1,6 @@
 use crate::fs_util::{
-    ensure_dir, is_plain_dir, is_plain_path, remove_dir_all_safe, try_open_lock_exclusive,
+    ensure_dir, entry_metadata_no_follow, file_disk_bytes, is_plain_dir, is_plain_path,
+    parallel_walk_dirs, remove_dir_all_safe, try_open_lock_exclusive,
 };
 #[cfg(not(windows))]
 use crate::scan;
@@ -10,7 +11,6 @@ use std::collections::HashSet;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex},
 };
 
 const CACHE_DIRS: [(&str, &str); 3] = [
@@ -42,95 +42,30 @@ pub(crate) fn cargo_home_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join(".cargo"))
 }
 
-fn entry_metadata_no_follow(entry: &fs::DirEntry, path: &Path) -> Option<fs::Metadata> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        let _ = path;
-        let ft = entry.file_type().ok()?;
-        if ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file() {
-            return None;
-        }
-        entry.metadata().ok()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = entry;
-        path.symlink_metadata().ok()
-    }
-}
-
 fn dir_size_pair_readonly(root: &Path) -> (u64, u64) {
     if !is_plain_dir(root) {
         return (0, 0);
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-    let state = Mutex::new((vec![root.to_owned()], 0usize));
-    let cvar = Condvar::new();
     #[cfg(windows)]
     {
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut total = 0u64;
-                        let mut total_disk = 0u64;
-                        let mut new_dirs = Vec::new();
-                        loop {
-                            let dir = {
-                                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                                loop {
-                                    if let Some(d) = guard.0.pop() {
-                                        guard.1 += 1;
-                                        break Some(d);
-                                    }
-                                    if guard.1 == 0 {
-                                        break None;
-                                    }
-                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                }
-                            };
-                            let Some(dir) = dir else {
-                                break;
-                            };
-                            new_dirs.clear();
-                            if let Ok(entries) = fs::read_dir(&dir) {
-                                for entry in entries.flatten() {
-                                    let path = entry.path();
-                                    let Some(m) = entry_metadata_no_follow(&entry, &path) else {
-                                        continue;
-                                    };
-                                    if !is_plain_path(&path, &m) {
-                                        continue;
-                                    }
-                                    if m.is_dir() {
-                                        new_dirs.push(path);
-                                    } else if m.is_file() {
-                                        total = total.saturating_add(m.len());
-                                        total_disk = total_disk.saturating_add(
-                                            crate::fs_util::file_disk_bytes(&path, &m),
-                                        );
-                                    }
-                                }
-                            }
-                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.1 -= 1;
-                            let pushed = !new_dirs.is_empty();
-                            guard.0.append(&mut new_dirs);
-                            let done = guard.0.is_empty() && guard.1 == 0;
-                            drop(guard);
-                            if pushed || done {
-                                cvar.notify_all();
-                            }
-                        }
-                        (total, total_disk)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cargo_home scan worker panicked"))
-                .collect::<Vec<_>>()
+        let results = parallel_walk_dirs(root, |dir, local: &mut (u64, u64), new_dirs| {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(m) = entry_metadata_no_follow(&entry, &path) else {
+                        continue;
+                    };
+                    if !is_plain_path(&path, &m) {
+                        continue;
+                    }
+                    if m.is_dir() {
+                        new_dirs.push(path);
+                    } else if m.is_file() {
+                        local.0 = local.0.saturating_add(m.len());
+                        local.1 = local.1.saturating_add(file_disk_bytes(&path, &m));
+                    }
+                }
+            }
         });
         results
             .into_iter()
@@ -140,71 +75,29 @@ fn dir_size_pair_readonly(root: &Path) -> (u64, u64) {
     }
     #[cfg(not(windows))]
     {
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut out = Vec::new();
-                        let mut new_dirs = Vec::new();
-                        loop {
-                            let dir = {
-                                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                                loop {
-                                    if let Some(d) = guard.0.pop() {
-                                        guard.1 += 1;
-                                        break Some(d);
-                                    }
-                                    if guard.1 == 0 {
-                                        break None;
-                                    }
-                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                }
-                            };
-                            let Some(dir) = dir else {
-                                break;
-                            };
-                            new_dirs.clear();
-                            if let Ok(entries) = fs::read_dir(&dir) {
-                                for entry in entries.flatten() {
-                                    let path = entry.path();
-                                    let Some(m) = entry_metadata_no_follow(&entry, &path) else {
-                                        continue;
-                                    };
-                                    if !is_plain_path(&path, &m) {
-                                        continue;
-                                    }
-                                    if m.is_dir() {
-                                        new_dirs.push(path);
-                                    } else if m.is_file()
-                                        && let Ok(id) = scan::identity(&path, &m)
-                                    {
-                                        out.push((
-                                            id,
-                                            m.len(),
-                                            crate::fs_util::file_disk_bytes(&path, &m),
-                                        ));
-                                    }
-                                }
-                            }
-                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.1 -= 1;
-                            let pushed = !new_dirs.is_empty();
-                            guard.0.append(&mut new_dirs);
-                            let done = guard.0.is_empty() && guard.1 == 0;
-                            drop(guard);
-                            if pushed || done {
-                                cvar.notify_all();
-                            }
+        let results = parallel_walk_dirs(
+            root,
+            |dir, out: &mut Vec<(scan::Id, u64, u64)>, new_dirs| {
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Some(m) = entry_metadata_no_follow(&entry, &path) else {
+                            continue;
+                        };
+                        if !is_plain_path(&path, &m) {
+                            continue;
                         }
-                        out
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("cargo_home scan worker panicked"))
-                .collect::<Vec<_>>()
-        });
+                        if m.is_dir() {
+                            new_dirs.push(path);
+                        } else if m.is_file()
+                            && let Ok(id) = scan::identity(&path, &m)
+                        {
+                            out.push((id, m.len(), file_disk_bytes(&path, &m)));
+                        }
+                    }
+                }
+            },
+        );
         let total_items: usize = results.iter().map(Vec::len).sum();
         let mut seen = HashSet::with_capacity(total_items);
         let mut total = 0u64;
@@ -231,6 +124,26 @@ pub(crate) fn inspect() -> Result<Option<Value>> {
         return Ok(None);
     };
     inspect_in(&home)
+}
+
+pub(crate) fn inspect_for_doctor() -> Result<Option<Value>> {
+    let Some(home) = cargo_home_dir() else {
+        return Ok(None);
+    };
+    if !is_plain_dir(&home) {
+        return Ok(None);
+    }
+    let (registry_src, registry_src_disk) =
+        dir_size_pair_readonly(&home.join("registry").join("src"));
+    let (git_checkouts, git_checkouts_disk) =
+        dir_size_pair_readonly(&home.join("git").join("checkouts"));
+    Ok(Some(json!({
+        "path": home,
+        "registry_src_bytes": registry_src,
+        "registry_src_disk_bytes": registry_src_disk,
+        "git_checkouts_bytes": git_checkouts,
+        "git_checkouts_disk_bytes": git_checkouts_disk,
+    })))
 }
 
 fn inspect_in(home: &Path) -> Result<Option<Value>> {

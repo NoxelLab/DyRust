@@ -1,0 +1,762 @@
+use super::*;
+
+#[test]
+fn can_pack_estimates_scratch_without_blocking_on_min_free_space() -> Result<()> {
+    assert_eq!(estimated_pack_bytes(1024), 1024 + (1 << 20));
+    assert_eq!(estimated_pack_bytes(4 << 20), 5 << 20);
+    assert_eq!(estimated_pack_bytes(100 << 20), 66 << 20);
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let slots = root.join("slots");
+    let objects = root.join("objects");
+    let hot = root.join("hot");
+    fs::create_dir(&slots)?;
+    fs::create_dir(&objects)?;
+    fs::create_dir(&hot)?;
+    let store_lock = root.join("lock");
+    let guard = open_lock(&store_lock)?;
+    let gc_lock = root.join("gc.lock");
+    let store = Store {
+        configured: true,
+        root,
+        slots,
+        objects,
+        hot,
+        gc_lock,
+        store_lock,
+        policy: Policy {
+            enabled: true,
+            min_free_space: Some(u64::MAX),
+            ..Policy::default()
+        },
+        read_only: false,
+        _guard: Some(guard),
+    };
+    assert!(store.can_pack(1024)?);
+    assert!(!store.can_pack(u64::MAX)?);
+    Ok(())
+}
+
+fn temp_store() -> Result<(tempfile::TempDir, Store)> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::temp_at(temp.path().to_owned())?;
+    Ok((temp, store))
+}
+
+#[test]
+fn needs_maintenance_checks_combined_max_size_even_when_unconfigured() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    write_json(&store.root.join("last-auto.json"), &now_secs())?;
+    store.policy.min_free_space = None;
+    store.policy.max_size = Some(1000);
+    for (name, bytes) in [("p1", 600u64), ("p2", 600u64)] {
+        let mut meta = Meta::new(
+            store.root.join(name),
+            store.root.join(name).to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        meta.bytes = bytes;
+        let slot = store.slots.join(meta.id()?);
+        fs::create_dir(&slot)?;
+        write_json(&slot.join("meta.json"), &meta)?;
+    }
+    assert!(!store.configured);
+    assert!(store.needs_maintenance(Some(600)));
+    store.policy.max_size = Some(1500);
+    assert!(!store.needs_maintenance(Some(600)));
+    Ok(())
+}
+
+#[test]
+fn incremental_discovers_custom_profiles_under_triples() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().join("target");
+    let plain_inc = target.join("debug/incremental");
+    let triple_inc = target.join("x86_64-unknown-linux-gnu/custom/incremental");
+    fs::create_dir_all(&plain_inc)?;
+    fs::create_dir_all(target.join("x86_64-unknown-linux-gnu/custom/deps"))?;
+    fs::create_dir_all(&triple_inc)?;
+    fs::create_dir_all(target.join("doc/incremental"))?;
+    let found = incremental(&target)?;
+    assert_eq!(found, vec![plain_inc, triple_inc]);
+    Ok(())
+}
+
+#[test]
+fn restore_drops_expired_incremental_bucket_without_decompressing() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut meta = Meta::new(
+        store.root.join("proj"),
+        store
+            .root
+            .join("proj/target")
+            .to_string_lossy()
+            .into_owned(),
+        "default".to_owned(),
+    );
+    meta.last_used = now_secs().saturating_sub(10 * 86_400);
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::create_dir_all(slot.join("target/debug/incremental"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+    fs::write(slot.join("target/debug/incremental/old"), vec![2u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let filter = RestoreFilter::Profiles {
+        profile: Some("debug".to_owned()),
+        target_triples: Vec::new(),
+        include_doc: false,
+        include_incremental: true,
+        include_debuginfo: true,
+        include_host_for_targets: true,
+    };
+    store.restore(&slot, &filter)?;
+    assert!(slot.join("target/debug/deps/a.rlib").is_file());
+    assert!(!slot.join("target/debug/incremental").exists());
+    assert!(!slot.join("archive.json").exists());
+    Ok(())
+}
+
+#[test]
+fn cleanup_slot_temps_and_remove_slot_leave_no_residues() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let stale = store.slots.join(format!("{SLOT_STAGING}123456789abc"));
+    let keep = store.slots.join("other-dir");
+    fs::create_dir_all(stale.join("target"))?;
+    fs::write(stale.join("meta.json"), b"{}")?;
+    fs::create_dir(&keep)?;
+    cleanup_slot_temps(&store.slots)?;
+    assert!(!stale.exists());
+    assert!(keep.is_dir());
+
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug"))?;
+    fs::write(slot.join("target/debug/a"), b"x")?;
+    fs::write(slot.join(".tmpabcdef"), b"partial")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    remove_slot(&slot)?;
+    assert!(!slot.exists());
+    assert!(store.inventories()?.is_empty());
+    assert!(
+        fs::read_dir(&store.slots)?
+            .filter_map(Result::ok)
+            .all(|e| e.file_name() == "other-dir")
+    );
+    Ok(())
+}
+
+#[test]
+fn drop_archived_buckets_removes_only_matching_buckets_and_unreferenced_blobs() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::create_dir_all(slot.join("target/release/deps"))?;
+    fs::write(
+        slot.join("target/CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55",
+    )?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+    fs::write(slot.join("target/release/deps/b.rlib"), vec![2u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let before = SlotArchive::read(&slot)?;
+    let release_hash = before.buckets["release"].entries["deps/b.rlib"]
+        .hash
+        .clone();
+    let debug_hash = before.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+
+    let filter = RestoreFilter::Profiles {
+        profile: Some("release".into()),
+        target_triples: Vec::new(),
+        include_doc: false,
+        include_incremental: true,
+        include_debuginfo: true,
+        include_host_for_targets: true,
+    };
+    store.drop_archived_buckets(&slot, &filter)?;
+
+    let after = SlotArchive::read(&slot)?;
+    assert!(!after.buckets.contains_key("release"));
+    assert!(after.buckets.contains_key("debug"));
+    assert!(after.buckets.contains_key(pack::ROOT_BUCKET));
+    assert!(!store.objects.join(release_hash).exists());
+    assert!(store.objects.join(debug_hash).exists());
+    Ok(())
+}
+
+#[test]
+fn shared_gc_and_lease_locks_do_not_block_status_or_skip_unsafe_gc() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target"))?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    let blob_hash = "a".repeat(64);
+    let blob_path = store.objects.join(&blob_hash);
+    fs::write(&blob_path, b"keep")?;
+
+    let _gc_sh = open_lock_shared(&store.gc_lock)?;
+    let _lease_ex = open_lock(&slot.join("lease.lock"))?;
+
+    let report = store.collect(CollectOpts::default())?;
+    assert_eq!(report["slots"][0]["active"], true);
+    let candidates: HashSet<String> = [blob_hash.clone()].into_iter().collect();
+    store.prune_unreferenced_objects(
+        &slot,
+        candidates.clone(),
+        &slot.join("archive.json"),
+        false,
+    )?;
+    assert!(blob_path.exists());
+    store.prune_unreferenced_objects(&slot, candidates, &slot.join("archive.json"), true)?;
+    assert!(!blob_path.exists());
+    Ok(())
+}
+
+#[test]
+fn recover_clears_running_slot_when_child_json_missing_and_lock_free() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.running = true;
+    meta.recoverable = true;
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target"))?;
+    fs::write(slot.join("lease.lock"), b"")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    meta.recover(&slot)?;
+    assert!(!meta.running);
+    Ok(())
+}
+
+#[test]
+fn recover_protects_running_slot_when_child_json_missing_and_target_locked() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.running = true;
+    meta.recoverable = true;
+    let slot = store.slots.join(meta.id()?);
+    let debug_dir = slot.join("target/debug");
+    fs::create_dir_all(&debug_dir)?;
+    fs::write(slot.join("lease.lock"), b"")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    let _cargo_lock = open_lock(&debug_dir.join(".cargo-lock"))?;
+
+    meta.recover(&slot)?;
+    assert!(meta.running);
+    Ok(())
+}
+
+#[test]
+fn restore_size_mismatch_does_not_quarantine_healthy_shared_blob() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![3u8; 64])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let meta2 = Meta::new(
+        store.root.join("p2"),
+        store.root.join("p2/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot2 = store.slots.join(meta2.id()?);
+    fs::create_dir_all(slot2.join("target/debug/deps"))?;
+    fs::write(slot2.join("target/debug/deps/a.rlib"), vec![3u8; 64])?;
+    write_json(&slot2.join("meta.json"), &meta2)?;
+    pack::freeze_slot_filtered(&slot2, &store.objects, false)?;
+
+    let mut archive = SlotArchive::read(&slot)?;
+    let hash = archive.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+    archive
+        .buckets
+        .get_mut("debug")
+        .unwrap()
+        .entries
+        .get_mut("deps/a.rlib")
+        .unwrap()
+        .size = 128;
+    write_json(&slot.join("archive.json"), &archive)?;
+
+    store.restore(&slot, &RestoreFilter::All)?;
+    assert!(store.objects.join(&hash).exists());
+    assert!(!store.root.join("quarantine").exists());
+    assert!(!slot.join("archive.json").exists());
+    store.restore(&slot2, &RestoreFilter::All)?;
+    assert!(slot2.join("target/debug/deps/a.rlib").is_file());
+    Ok(())
+}
+
+#[test]
+fn collect_defers_eviction_and_pool_gc_when_gc_shared_lock_is_held() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut meta = Meta::new(
+        store.root.join("missing-proj"),
+        store
+            .root
+            .join("missing-proj/target")
+            .to_string_lossy()
+            .into_owned(),
+        "default".into(),
+    );
+    meta.last_used = 0;
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 1024])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    let _gc_sh = open_lock_shared(&store.gc_lock)?;
+    let report = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        ..Default::default()
+    })?;
+    assert_eq!(report["gc_deferred"], true);
+    assert_eq!(report["planned_removal_bytes"], 0);
+    assert!(slot.exists());
+    Ok(())
+}
+
+#[test]
+fn harvest_archive_to_pool_enforces_pool_max_size_budget() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    store.policy.pool_max_size = Some(100);
+    let proj = store.root.join("proj");
+    fs::create_dir_all(&proj)?;
+    let lock_text = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep_a\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111\"\n\n[[package]]\nname = \"dep_b\"\nversion = \"1.0.0\"\nchecksum = \"2222222222222222\"\n";
+    let lock_path = proj.join("Cargo.lock");
+    fs::write(&lock_path, lock_text)?;
+    let lock_hash = crate::fs_util::sha256_file(&lock_path, 1 << 20)?.unwrap();
+
+    let src_a = store.root.join("a.rlib");
+    let src_b = store.root.join("b.rlib");
+    let data_a: Vec<u8> = (0..180).map(|i| ((i * 37) % 251) as u8).collect();
+    let data_b: Vec<u8> = (0..180).map(|i| ((i * 53 + 7) % 251) as u8).collect();
+    fs::write(&src_a, &data_a)?;
+    fs::write(&src_b, &data_b)?;
+    let ha = blob::publish_file(&store.objects, &src_a, data_a.len() as u64)?;
+    let hb = blob::publish_file(&store.objects, &src_b, data_b.len() as u64)?;
+    let size_a = fs::metadata(store.objects.join(&ha))?.len();
+    let size_b = fs::metadata(store.objects.join(&hb))?.len();
+    assert!(size_a > 100 && size_b > 100);
+
+    let mut archive = SlotArchive::empty();
+    let mut entries = std::collections::BTreeMap::new();
+    for (pkg, h, key, len) in [
+        ("dep_a", "0123456789abcdef", ha, data_a.len() as u64),
+        ("dep_b", "fedcba9876543210", hb, data_b.len() as u64),
+    ] {
+        entries.insert(
+            format!(".fingerprint/{pkg}-{h}/lib-{pkg}"),
+            pack::Entry {
+                link: None,
+                hash: key.clone(),
+                size: len,
+                mtime: std::time::Duration::from_secs(1),
+                #[cfg(unix)]
+                mode: 0o644,
+            },
+        );
+        entries.insert(
+            format!("deps/lib{pkg}-{h}.rlib"),
+            pack::Entry {
+                link: None,
+                hash: key,
+                size: len,
+                mtime: std::time::Duration::from_secs(1),
+                #[cfg(unix)]
+                mode: 0o644,
+            },
+        );
+    }
+    archive.buckets.insert(
+        "debug".into(),
+        pack::BucketManifest {
+            logical_bytes: 360,
+            entries,
+        },
+    );
+    let mut meta = Meta::new(
+        proj.clone(),
+        proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.workspace_members = vec!["app".into()];
+    meta.lock_hash = Some(lock_hash);
+    meta.toolchain_key = Some("0123456789abcdef".into());
+
+    let _ = store.harvest_archive_to_pool(&archive, &meta)?;
+    let pool = PoolIndex::load(&store.root)?;
+    assert_eq!(pool.crate_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn collect_refreshes_meta_bytes_after_removing_live_incremental() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    store.policy.incremental_days = Some(0);
+    let proj = store.root.join("app");
+    fs::create_dir_all(&proj)?;
+    let mut meta = Meta::new(
+        proj.clone(),
+        proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.last_used = now_secs().saturating_sub(5 * 86_400);
+    meta.bytes = 2048;
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::create_dir_all(slot.join("target/debug/incremental"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 512])?;
+    fs::write(slot.join("target/debug/incremental/state"), vec![2u8; 1536])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    let _ = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        ..Default::default()
+    })?;
+    let updated: Meta = read_json(&slot.join("meta.json"))?;
+    assert_eq!(updated.bytes, 512);
+    Ok(())
+}
+
+#[test]
+fn collect_reports_pool_only_objects_and_disk_bytes() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let proj = store.root.join("app");
+    fs::create_dir_all(&proj)?;
+    let lock_path = proj.join("Cargo.lock");
+    fs::write(
+        &lock_path,
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111\"\n",
+    )?;
+    let lock_hash = crate::fs_util::sha256_file(&lock_path, 1 << 20)?.unwrap();
+
+    let src = proj.join("libfoo.rlib");
+    let payload = vec![42u8; 4096];
+    fs::write(&src, &payload)?;
+    let key = blob::publish_file(&store.objects, &src, payload.len() as u64)?;
+    let obj_len = fs::metadata(store.objects.join(&key))?.len();
+
+    let mut entries = BTreeMap::new();
+    let fp = "0123456789abcdef";
+    entries.insert(
+        format!(".fingerprint/foo-{fp}/lib-foo"),
+        pack::Entry {
+            link: None,
+            hash: key.clone(),
+            size: payload.len() as u64,
+            mtime: std::time::Duration::from_secs(1),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    entries.insert(
+        format!("deps/libfoo-{fp}.rlib"),
+        pack::Entry {
+            link: None,
+            hash: key,
+            size: payload.len() as u64,
+            mtime: std::time::Duration::from_secs(1),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    let mut archive = SlotArchive::empty();
+    archive.buckets.insert(
+        "debug".into(),
+        pack::BucketManifest {
+            logical_bytes: (payload.len() * 2) as u64,
+            entries,
+        },
+    );
+    let mut meta = Meta::new(
+        proj.clone(),
+        proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.workspace_members = vec!["app".into()];
+    meta.lock_hash = Some(lock_hash);
+    meta.toolchain_key = Some("0123456789abcdef".into());
+    assert!(store.harvest_archive_to_pool(&archive, &meta)?);
+
+    let report = store.collect(CollectOpts::default())?;
+    assert_eq!(report["archive_objects_bytes"], 0);
+    assert_eq!(report["pool_objects_bytes"], obj_len);
+    assert_eq!(report["pool_only_objects_bytes"], obj_len);
+    let before = report["before_bytes"].as_u64().unwrap();
+    let disk = report["before_disk_bytes"].as_u64().unwrap();
+    assert!(disk <= before);
+    Ok(())
+}
+
+#[test]
+fn prune_candidates_detached_skips_when_store_lock_held_or_archive_unreadable() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let slot_a = store.slots.join("a".repeat(64));
+    let slot_b = store.slots.join("b".repeat(64));
+    fs::create_dir_all(&slot_a)?;
+    fs::create_dir_all(&slot_b)?;
+    let hash = "c".repeat(64);
+    let obj = store.objects.join(&hash);
+    fs::write(&obj, b"keep-me")?;
+    let candidates: HashSet<String> = [hash.clone()].into_iter().collect();
+
+    prune_candidates_detached(
+        &store.root,
+        &store.objects,
+        &store.gc_lock,
+        &store.store_lock,
+        &slot_a,
+        candidates.clone(),
+    );
+    assert!(obj.exists());
+
+    let Store {
+        root,
+        objects,
+        gc_lock,
+        store_lock,
+        _guard,
+        ..
+    } = store;
+    drop(_guard);
+
+    fs::write(slot_b.join("archive.json"), b"{corrupt")?;
+    prune_candidates_detached(
+        &root,
+        &objects,
+        &gc_lock,
+        &store_lock,
+        &slot_a,
+        candidates.clone(),
+    );
+    assert!(obj.exists());
+
+    fs::remove_file(slot_b.join("archive.json"))?;
+    prune_candidates_detached(&root, &objects, &gc_lock, &store_lock, &slot_a, candidates);
+    assert!(!obj.exists());
+    Ok(())
+}
+
+#[test]
+fn restore_quarantines_dependent_sub_buckets_when_parent_corrupt() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::create_dir_all(slot.join("target/debug/incremental"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+    fs::write(slot.join("target/debug/deps/a.pdb"), vec![2u8; 4096])?;
+    fs::write(slot.join("target/debug/incremental/state"), vec![3u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let archive = SlotArchive::read(&slot)?;
+    let parent_hash = archive.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+    fs::write(store.objects.join(&parent_hash), b"corrupt")?;
+
+    store.restore(&slot, &RestoreFilter::All)?;
+    assert!(!slot.join("archive.json").exists());
+    assert!(!slot.join("target/debug/deps/a.pdb").exists());
+    assert!(!slot.join("target/debug/incremental/state").exists());
+    Ok(())
+}
+
+#[test]
+fn collect_evicts_zero_ref_hot_entries_and_preserves_per_slot_bytes() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    store.policy.inactive_days = Some(0);
+    let proj_a = store.root.join("proj_a");
+    let proj_b = store.root.join("proj_b");
+    fs::create_dir_all(&proj_a)?;
+    fs::create_dir_all(&proj_b)?;
+    let meta_a = Meta::new(
+        proj_a.clone(),
+        proj_a.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let meta_b = Meta::new(
+        proj_b.clone(),
+        proj_b.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot_a = store.slots.join(meta_a.id()?);
+    let slot_b = store.slots.join(meta_b.id()?);
+    fs::create_dir_all(slot_a.join("target/debug/deps"))?;
+    fs::create_dir_all(slot_b.join("target/debug/deps"))?;
+    let file_a = slot_a.join("target/debug/deps/shared.rlib");
+    let file_b = slot_b.join("target/debug/deps/shared.rlib");
+    fs::write(&file_a, vec![7u8; 4096])?;
+    fs::hard_link(&file_a, &file_b)?;
+    write_json(&slot_a.join("meta.json"), &meta_a)?;
+    write_json(&slot_b.join("meta.json"), &meta_b)?;
+
+    let status = store.collect(CollectOpts::default())?;
+    assert_eq!(status["slots"][0]["bytes"], 4096);
+    assert_eq!(status["slots"][1]["bytes"], 4096);
+    assert_eq!(status["before_bytes"], 4096);
+
+    let src = store.root.join("evict.rlib");
+    fs::write(&src, vec![9u8; 128 * 1024])?;
+    let key = blob::publish_file(&store.objects, &src, 128 * 1024)?;
+    let hot_file = store.hot.join(&key);
+    fs::copy(&src, &hot_file)?;
+    let mut archive = SlotArchive::empty();
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "deps/libevict-0123456789abcdef.rlib".into(),
+        pack::Entry {
+            link: None,
+            hash: key.clone(),
+            size: 128 * 1024,
+            mtime: std::time::Duration::from_secs(1),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    archive.buckets.insert(
+        "debug".into(),
+        pack::BucketManifest {
+            logical_bytes: 128 * 1024,
+            entries,
+        },
+    );
+    let mut meta_c = Meta::new(
+        store.root.join("proj_c"),
+        store
+            .root
+            .join("proj_c/target")
+            .to_string_lossy()
+            .into_owned(),
+        "default".into(),
+    );
+    meta_c.last_used = 0;
+    let slot_c = store.slots.join(meta_c.id()?);
+    fs::create_dir_all(&slot_c)?;
+    write_json(&slot_c.join("meta.json"), &meta_c)?;
+    write_json(&slot_c.join("archive.json"), &archive)?;
+
+    let _ = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(!hot_file.exists());
+    Ok(())
+}
+
+#[test]
+fn collect_evicts_all_hardlinked_slots_and_hot_when_over_max_size() -> Result<()> {
+    let (_temp, mut store) = temp_store()?;
+    store.policy.max_size = Some(1024);
+    store.policy.min_free_space = None;
+    store.policy.inactive_days = None;
+    store.policy.incremental_days = None;
+
+    let proj_a = store.root.join("proj_a");
+    let proj_b = store.root.join("proj_b");
+    fs::create_dir_all(&proj_a)?;
+    fs::create_dir_all(&proj_b)?;
+    let meta_a = Meta::new(
+        proj_a.clone(),
+        proj_a.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let meta_b = Meta::new(
+        proj_b.clone(),
+        proj_b.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot_a = store.slots.join(meta_a.id()?);
+    let slot_b = store.slots.join(meta_b.id()?);
+    fs::create_dir_all(slot_a.join("target/debug/deps"))?;
+    fs::create_dir_all(slot_b.join("target/debug/deps"))?;
+
+    let file_a = slot_a.join("target/debug/deps/shared.rlib");
+    let file_b = slot_b.join("target/debug/deps/shared.rlib");
+    let hot_file = store.hot.join("e".repeat(64));
+    fs::write(&file_a, vec![0x7Au8; 128 * 1024])?;
+    fs::hard_link(&file_a, &file_b)?;
+    fs::hard_link(&file_a, &hot_file)?;
+    write_json(&slot_a.join("meta.json"), &meta_a)?;
+    write_json(&slot_b.join("meta.json"), &meta_b)?;
+
+    let report = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(!slot_a.exists());
+    assert!(!slot_b.exists());
+    assert!(!hot_file.exists());
+    assert_eq!(report["planned_removal_bytes"], 128 * 1024);
+    assert_eq!(report["hot_bytes"], 0);
+    Ok(())
+}
+
+#[test]
+fn restore_removes_hot_copy_even_when_gc_lock_is_shared() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug/deps"))?;
+    fs::write(slot.join("target/debug/deps/a.rlib"), vec![1u8; 4096])?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let archive = SlotArchive::read(&slot)?;
+    let parent_hash = archive.buckets["debug"].entries["deps/a.rlib"].hash.clone();
+    let hot_copy = store.hot.join(&parent_hash);
+    fs::write(&hot_copy, vec![1u8; 4096])?;
+    fs::write(store.objects.join(&parent_hash), b"corrupt")?;
+
+    let _gc_shared = open_lock_shared(&store.gc_lock)?;
+    store.restore(&slot, &RestoreFilter::All)?;
+    assert!(!hot_copy.exists());
+    assert!(!slot.join("archive.json").exists());
+    Ok(())
+}

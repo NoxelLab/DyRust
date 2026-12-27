@@ -39,7 +39,9 @@ fn fingerprint_package(
         }
     }
     let digest = hasher.finalize();
-    u64::from_le_bytes(digest[..8].try_into().unwrap())
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 fn parse_quoted_value(raw: &str) -> Option<&str> {
@@ -409,5 +411,51 @@ version = "0.1.0"
         let mut deps2 = Vec::new();
         extract_dep_strings(" \"foo\", # \"old\"", &mut deps2);
         assert_eq!(deps2, vec!["foo"]);
+    }
+
+    #[test]
+    fn parse_lock_text_handles_malformed_crlf_and_table_boundaries() -> Result<()> {
+        assert!(parse_lock_text("").is_empty());
+        assert!(parse_lock_text("# comment only\nversion = 3\n").is_empty());
+
+        let missing_and_empty = "[[package]]\nversion = \"1.0.0\"\n\n[[package]]\nname = \"\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"real\"\nversion = \"0.1.0\"\n";
+        let parsed = parse_lock_text(missing_and_empty);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "real");
+
+        let mut malformed_deps = Vec::new();
+        extract_dep_strings("\"unterminated", &mut malformed_deps);
+        extract_dep_strings("\"abc\\", &mut malformed_deps);
+        assert!(malformed_deps.is_empty());
+
+        let unclosed_and_tables = "[[package]]\nname = \"first\"\nversion = \"0.1.0\"\ndependencies = [\n\"dep_a\",\n[[package]]\nname = \"second\"\nversion = \"0.2.0\"\n[metadata]\nname = \"ignored\"\n[patch.crates-io]\nname = \"also_ignored\"\n";
+        let table_parsed = parse_lock_text(unclosed_and_tables);
+        assert_eq!(table_parsed.len(), 2);
+        assert_eq!(table_parsed[0].0, "first");
+        assert_eq!(table_parsed[1].0, "second");
+
+        let lf = "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\n \"b\",\n \"c\",\n]\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(parse_lock_text(lf), parse_lock_text(&crlf));
+
+        let reg_a = "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"abc\"\ndependencies = [\"a\"]\n";
+        let reg_b = "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"abc\"\ndependencies = [\"b\"]\n";
+        assert_eq!(parse_lock_text(reg_a), parse_lock_text(reg_b));
+
+        let local_a = "[[package]]\nname = \"loc\"\nversion = \"0.1.0\"\ndependencies = [\"b\", \"a\", \"a\"]\n";
+        let local_b =
+            "[[package]]\nname = \"loc\"\nversion = \"0.1.0\"\ndependencies = [\"a\", \"b\"]\n";
+        assert_eq!(parse_lock_text(local_a), parse_lock_text(local_b));
+
+        let root = tempfile::tempdir()?;
+        assert!(read_lock_with_hash(&root.path().join("nope.lock"))?.is_none());
+        let bad_utf8 = root.path().join("bad.lock");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE])?;
+        assert!(read_lock_with_hash(&bad_utf8).is_err());
+
+        assert_eq!(lock_overlap(&[], &[1, 2]), 0);
+        assert_eq!(lock_overlap(&[1, 3], &[2, 4]), 0);
+        assert_eq!(lock_overlap(&[1, 2, 3], &[1, 2, 3]), 3);
+        Ok(())
     }
 }

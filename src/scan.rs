@@ -1,4 +1,7 @@
-use crate::fs_util::{format_bytes, is_plain_path, open_regular_read};
+use crate::fs_util::{
+    entry_metadata_no_follow, file_disk_bytes, format_bytes, is_plain_path, open_regular_read,
+    parallel_walk_dirs,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,7 +10,6 @@ use std::{
     fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex},
 };
 
 #[cfg(unix)]
@@ -48,46 +50,6 @@ pub(crate) fn identity(_: &Path, meta: &Metadata) -> io::Result<Id> {
 }
 
 #[cfg(windows)]
-fn handle_id(file: &fs::File) -> io::Result<Id> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
-    };
-    let mut fid = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
-    // SAFETY: file owns a live handle and fid is writable for the entire call.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            fid.as_mut_ptr().cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0
-    {
-        // SAFETY: the successful call initialized the entire structure.
-        let fid = unsafe { fid.assume_init() };
-        return Ok((
-            fid.VolumeSerialNumber,
-            u128::from_le_bytes(fid.FileId.Identifier),
-        ));
-    }
-    let err = io::Error::last_os_error();
-    if !matches!(err.raw_os_error(), Some(1 | 50 | 87 | 120)) {
-        return Err(err);
-    }
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: file owns a live handle and info is writable for the entire call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful call initialized the entire structure.
-    let info = unsafe { info.assume_init() };
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Ok((u64::from(info.dwVolumeSerialNumber), u128::from(index)))
-}
-
-#[cfg(windows)]
 pub(crate) fn identity_path(path: &Path) -> io::Result<Id> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -97,7 +59,7 @@ pub(crate) fn identity_path(path: &Path) -> io::Result<Id> {
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    handle_id(&file)
+    crate::fs_util::handle_file_id(&file)
 }
 
 #[cfg(windows)]
@@ -110,24 +72,6 @@ pub(crate) fn identity(path: &Path, _: &Metadata) -> io::Result<Id> {
     Ok(path.to_owned())
 }
 
-fn entry_metadata_no_follow(entry: &fs::DirEntry, path: &Path) -> Option<Metadata> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        let _ = path;
-        let ft = entry.file_type().ok()?;
-        if ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file() {
-            return None;
-        }
-        entry.metadata().ok()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = entry;
-        fs::symlink_metadata(path).ok()
-    }
-}
-
 fn digest(path: &Path, expected: &Id, size: u64) -> io::Result<[u8; 32]> {
     if !checked_metadata(path)?.is_file() {
         return Err(io::Error::other("candidate changed"));
@@ -135,7 +79,7 @@ fn digest(path: &Path, expected: &Id, size: u64) -> io::Result<[u8; 32]> {
     let mut file = open_regular_read(path).map_err(io::Error::other)?;
     let meta = file.metadata()?;
     #[cfg(windows)]
-    let actual = handle_id(&file)?;
+    let actual = crate::fs_util::handle_file_id(&file)?;
     #[cfg(not(windows))]
     let actual = identity(path, &meta)?;
     if !is_plain_path(path, &meta) || !meta.is_file() || &actual != expected || meta.len() != size {
@@ -194,99 +138,58 @@ struct ScannedFile {
     id: Option<Id>,
 }
 
-fn collect_files_single_root(root: &Path) -> (Vec<ScannedFile>, u64) {
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-    let state = Mutex::new((vec![root.to_owned()], 0usize));
-    let cvar = Condvar::new();
-    let results = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut local_files = Vec::new();
-                    let mut local_skipped = 0u64;
-                    let mut new_dirs = Vec::new();
-                    loop {
-                        let dir = {
-                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if let Some(d) = guard.0.pop() {
-                                    guard.1 += 1;
-                                    break Some(d);
-                                }
-                                if guard.1 == 0 {
-                                    break None;
-                                }
-                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-                        let Some(dir) = dir else {
-                            break;
-                        };
-                        new_dirs.clear();
-                        match fs::read_dir(&dir) {
-                            Ok(entries) => {
-                                for entry in entries {
-                                    let Ok(entry) = entry else {
-                                        local_skipped += 1;
-                                        continue;
-                                    };
-                                    let path = entry.path();
-                                    let Some(meta) = entry_metadata_no_follow(&entry, &path) else {
-                                        local_skipped += 1;
-                                        continue;
-                                    };
-                                    if !is_plain_path(&path, &meta) {
-                                        local_skipped += 1;
-                                        continue;
-                                    }
-                                    if meta.is_dir() {
-                                        new_dirs.push(path);
-                                    } else if meta.is_file() {
-                                        #[cfg(windows)]
-                                        let id = None;
-                                        #[cfg(not(windows))]
-                                        let id = match identity(&path, &meta) {
-                                            Ok(id) => Some(id),
-                                            Err(_) => {
-                                                local_skipped += 1;
-                                                continue;
-                                            }
-                                        };
-                                        let size = meta.len();
-                                        let disk_size =
-                                            crate::fs_util::file_disk_bytes(&path, &meta);
-                                        local_files.push(ScannedFile {
-                                            path,
-                                            size,
-                                            disk_size,
-                                            id,
-                                        });
-                                    } else {
-                                        local_skipped += 1;
-                                    }
-                                }
-                            }
-                            Err(_) => local_skipped += 1,
-                        }
-                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.1 -= 1;
-                        let pushed = !new_dirs.is_empty();
-                        guard.0.append(&mut new_dirs);
-                        let done = guard.0.is_empty() && guard.1 == 0;
-                        drop(guard);
-                        if pushed || done {
-                            cvar.notify_all();
-                        }
+fn collect_files_single_root(root: &Path, with_disk_bytes: bool) -> (Vec<ScannedFile>, u64) {
+    let results = parallel_walk_dirs(
+        root,
+        |dir, local: &mut (Vec<ScannedFile>, u64), new_dirs| match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        local.1 += 1;
+                        continue;
+                    };
+                    let path = entry.path();
+                    let Some(meta) = entry_metadata_no_follow(&entry, &path) else {
+                        local.1 += 1;
+                        continue;
+                    };
+                    if !is_plain_path(&path, &meta) {
+                        local.1 += 1;
+                        continue;
                     }
-                    (local_files, local_skipped)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("scan worker panicked"))
-            .collect::<Vec<_>>()
-    });
+                    if meta.is_dir() {
+                        new_dirs.push(path);
+                    } else if meta.is_file() {
+                        #[cfg(windows)]
+                        let id = None;
+                        #[cfg(not(windows))]
+                        let id = match identity(&path, &meta) {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                local.1 += 1;
+                                continue;
+                            }
+                        };
+                        let size = meta.len();
+                        let disk_size = if with_disk_bytes {
+                            file_disk_bytes(&path, &meta)
+                        } else {
+                            size
+                        };
+                        local.0.push(ScannedFile {
+                            path,
+                            size,
+                            disk_size,
+                            id,
+                        });
+                    } else {
+                        local.1 += 1;
+                    }
+                }
+            }
+            Err(_) => local.1 += 1,
+        },
+    );
     let mut files = Vec::new();
     let mut skipped = 0u64;
     for (sub_files, sub_skipped) in results {
@@ -362,7 +265,13 @@ impl Scan {
         }
     }
 
-    fn walk(&mut self, root: &Path, duplicates: bool, multi_root: bool) -> Totals {
+    fn walk(
+        &mut self,
+        root: &Path,
+        duplicates: bool,
+        multi_root: bool,
+        with_disk_bytes: bool,
+    ) -> Totals {
         let mut totals = Totals::default();
         let Ok(root_meta) = checked_metadata(root) else {
             self.skipped += 1;
@@ -380,10 +289,10 @@ impl Scan {
             return totals;
         }
         if !multi_root {
-            let (files, skipped) = collect_files_single_root(root);
+            let (files, skipped) = collect_files_single_root(root, with_disk_bytes);
             self.skipped = self.skipped.saturating_add(skipped);
             #[cfg(windows)]
-            let files: Vec<ScannedFile> = {
+            let files: Vec<ScannedFile> = if with_disk_bytes || duplicates {
                 let mut files = files;
                 let mut size_counts: HashMap<u64, u32> = HashMap::new();
                 for f in &files {
@@ -417,10 +326,7 @@ impl Scan {
                                 })
                             })
                             .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("scan identity worker panicked"))
-                            .collect()
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
                     });
                     for batch in resolved {
                         for (idx, id) in batch {
@@ -439,6 +345,8 @@ impl Scan {
                     .enumerate()
                     .filter_map(|(idx, f)| (!drop_flags[idx]).then_some(f))
                     .collect()
+            } else {
+                files
             };
             let mut files = files;
             files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -495,7 +403,11 @@ impl Scan {
                 continue;
             }
             let size = meta.len();
-            let disk_size = crate::fs_util::file_disk_bytes(&path, &meta);
+            let disk_size = if with_disk_bytes {
+                crate::fs_util::file_disk_bytes(&path, &meta)
+            } else {
+                size
+            };
             self.record_file(
                 root,
                 ScannedFile {
@@ -545,12 +457,22 @@ impl Scan {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn analyze(roots: &[PathBuf], duplicates: bool, limit: usize) -> anyhow::Result<Value> {
+    analyze_with_options(roots, duplicates, limit, true)
+}
+
+pub(crate) fn analyze_with_options(
+    roots: &[PathBuf],
+    duplicates: bool,
+    limit: usize,
+    with_disk_bytes: bool,
+) -> anyhow::Result<Value> {
     let mut scan = Scan::default();
     let mut by_root = Vec::new();
     let multi_root = roots.len() > 1;
     for root in roots {
-        let totals = scan.walk(root, duplicates, multi_root);
+        let totals = scan.walk(root, duplicates, multi_root, with_disk_bytes);
         by_root.push(json!({"path": root.to_string_lossy(), "totals": totals}));
     }
     let duplicate_report = duplicates.then(|| scan.duplicates(limit));

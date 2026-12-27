@@ -223,6 +223,16 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
                 slot["slot"].as_str().unwrap_or_default(),
             );
         }
+        if let Some(incompat) = report["incompatible_slots"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            let _ = writeln!(
+                out,
+                "Incompatible/corrupt slot(s): {} (excluded from managed summary; inspect or reset store)",
+                incompat.len(),
+            );
+        }
         let actions = report["actions"].as_array().cloned().unwrap_or_default();
         let applied = report["applied"] == true;
         match kind {

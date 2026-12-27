@@ -430,6 +430,23 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             suggested_command: Some("dyrust prune --apply".to_owned()),
         });
     }
+    if let Some(incompat) = input.managed["incompatible_slots"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        findings.push(Finding {
+            id: "incompatible_slots",
+            severity: "warn",
+            category: "stale_state",
+            message: format!(
+                "{} incompatible or corrupt managed slot(s) found (e.g. legacy metadata format).",
+                incompat.len(),
+            ),
+            estimated_reclaim_bytes: 0,
+            auto_fixable: false,
+            suggested_command: Some("DYRUST_STORAGE_DIR=<fresh-dir>".to_owned()),
+        });
+    }
 
     if let Some(ref ver_text) = input.cargo_version
         && let Some((major, minor)) = parse_cargo_version(ver_text)
@@ -537,23 +554,27 @@ pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
     let settings = Settings::load()?;
     let (managed, target, cargo_home, setup_state, cargo_version) = std::thread::scope(|s| {
         let managed_h = s.spawn(|| store::inspect_readonly(&settings));
-        let target_h = s.spawn(|| crate::inspect_target(Vec::new(), None, false, 10));
-        let cargo_home_h = s.spawn(cargo_home::inspect);
+        let target_h = s.spawn(|| crate::inspect_target_opts(Vec::new(), None, false, 10, false));
+        let cargo_home_h = s.spawn(cargo_home::inspect_for_doctor);
         let setup_h = s.spawn(setup::inspect_setup_state);
         let ver_h = s.spawn(detect_cargo_version);
-        (
-            managed_h.join().expect("doctor store thread panicked"),
-            target_h.join().expect("doctor target thread panicked"),
-            cargo_home_h
-                .join()
-                .expect("doctor cargo_home thread panicked"),
-            setup_h.join().expect("doctor setup thread panicked"),
-            ver_h.join().expect("doctor cargo_version thread panicked"),
-        )
-    });
-    let managed = managed?;
-    let target = target?;
-    let cargo_home = cargo_home?;
+        let managed = managed_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("doctor store thread panicked"))??;
+        let target = target_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("doctor target thread panicked"))??;
+        let cargo_home = cargo_home_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("doctor cargo_home thread panicked"))??;
+        let setup_state = setup_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("doctor setup thread panicked"))?;
+        let cargo_version = ver_h
+            .join()
+            .map_err(|_| anyhow::anyhow!("doctor cargo_version thread panicked"))?;
+        Ok::<_, anyhow::Error>((managed, target, cargo_home, setup_state, cargo_version))
+    })?;
     let managed_root = PathBuf::from(managed["root"].as_str().unwrap_or_default());
     let cargo_home_dir = cargo_home::cargo_home_dir();
     let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
@@ -667,6 +688,7 @@ mod tests {
                 "before_bytes": 25 * GIB,
                 "quarantine_bytes": 1024,
                 "free_before_bytes": 3 * GIB,
+                "incompatible_slots": [{"slot": "a", "reason": "legacy"}],
                 "policy": {
                     "enabled": true,
                     "max_size": 20 * GIB,
@@ -755,6 +777,7 @@ mod tests {
             "orphaned_slots",
             "expired_incremental_buckets",
             "budget_or_quarantine_state",
+            "incompatible_slots",
             "cargo_too_old",
             "build_dir_override",
             "rustc_wrapper_present",

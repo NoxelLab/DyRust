@@ -907,7 +907,7 @@ fn adopt_project(
     crate::fs_util::sync_parent_dir(&slot_path);
     let mut moved = Vec::new();
     let move_res = (|| -> Result<()> {
-        let trash_dir = trash.as_ref().unwrap().path();
+        let trash_dir = trash.as_ref().context("missing adopt staging dir")?.path();
         for (bucket, root) in &cleanup_list {
             if bucket == "doc" || bucket.ends_with("/doc") || pack::is_incremental_bucket(bucket) {
                 if root.try_exists()? {
@@ -952,7 +952,7 @@ fn adopt_project(
         }
         return Err(err).with_context(|| format!("adopt {}", item.project.display()));
     }
-    let trash_path = trash.take().unwrap().keep();
+    let trash_path = trash.take().context("missing adopt staging dir")?.keep();
     if let Err(err) = remove_dir_all_safe(&trash_path) {
         eprintln!(
             "dyrust: deferred cleanup of {}: {err}",
@@ -1395,5 +1395,59 @@ target-dir = "nope"
             fs::remove_file(&lock_path)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn parse_config_target_dir_handles_boundaries_and_malformed_toml() {
+        assert_eq!(parse_config_target_dir(""), None);
+        assert_eq!(
+            parse_config_target_dir("[build]\r\ntarget-dir = \"out\"\r\n").as_deref(),
+            Some("out")
+        );
+        assert_eq!(
+            parse_config_target_dir(
+                "[build]\njobs = 4\n[target.x86_64-unknown-linux-gnu]\ntarget-dir = \"wrong\"\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_config_target_dir("[env]\nbuild.target-dir = \"wrong\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_config_target_dir("[build\ntarget-dir = \"wrong\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_config_target_dir("[build]\ntarget-dir = \"a # b\" # comment\n").as_deref(),
+            Some("a # b")
+        );
+        assert_eq!(
+            parse_config_target_dir(
+                r#"[build]
+target-dir = "q\"s\\n\n\t\r"
+"#
+            )
+            .as_deref(),
+            Some("q\"s\\n\n\t\r")
+        );
+        for bad in [
+            "[build]\ntarget-dir = \"bad\\q\"",
+            "[build]\ntarget-dir = \"a\"b\"",
+            "[build]\ntarget-dir = \"abc\\",
+            "[build]\ntarget-dir = 'a'b'",
+            "[build]\ntarget-dir = \"abc",
+            "[build]\ntarget-dir = 'abc",
+        ] {
+            assert_eq!(parse_config_target_dir(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_config_target_dir("[build]\ntarget-dir = \"\"").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse_config_target_dir("[build]\ntarget-dir = ''").as_deref(),
+            Some("")
+        );
     }
 }
