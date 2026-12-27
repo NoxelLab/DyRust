@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-27
 
 - Add unchanged workspace crate instant seeding across sibling Git worktrees sharing repository lineage, `toolchain_key`, root manifests, and external `Cargo.lock` fingerprints (layout v1 and v2), using strict `.d`/`dep-*`/`CheckDepInfo` validation, Git tree hash fast path with a 2-second racy-clean margin and SHA-256 fallback, transitive dependency closure checks, and CoW/copy-only projection (no cross-slot hardlinks for mutable member outputs).
 - Add non-destructive `CARGO_HOME` transparent compression (`registry/src`, `git/checkouts`, and uncompressed files in `registry/cache`, skipping precompressed archives and `bin/`) under non-blocking exclusive `.package-cache` / `.package-cache-mutate` locks during default auto-optimal `pack --apply`.
@@ -16,6 +16,10 @@
 - Cache destination Git tree queries in `workspace_seed` (with per-sibling `src_git_rel`), enforce panic-free production Clippy lints (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`) in CI, add MSRV `1.88` CI verification, upgrade GitHub Actions workflows to Node 24, trim `Cargo.toml` packaging excludes, add unit tests for `lease`, `store::pack_ops`, and `store::cli`, and split `store`, `pack`, `seed`, and `workspace_seed` into focused submodules.
 - Make `doctor --apply` orphan reclamation fail-closed on corrupt `pool/index.json` (checked before rewriting `policy.json`), eliminate the redundant pre-lock `CARGO_HOME` walk during `pack --apply` (locking first and reporting locked `before_logical_bytes`), and roll back replaced macOS APFS hardlink peers if a multi-peer replacement fails mid-way.
 - Fix `low_free_space` reporting `0 B` when only `host_free_bytes` is present, let `scan --pack --apply` continue past per-project errors while exiting non-zero, unify `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` resolution, detect installed hooks across both PowerShell 7 and 5.1 profiles on Windows, replace truncating integer casts with checked/saturating conversions (enforced in CI via `cast_possible_truncation`, `cast_sign_loss`, and `cast_possible_wrap`), and add `v0.4.0` `workspace_worktrees` and `doctor` measurements to `BENCHMARKS.md`.
+- Add cooperative foreground preemption for background packing (`.dyrust-yield`, interruptible size/snapshot/dedup/compression walks, `DYRUST_BUSY_WAIT_SECS` with wait notice, lightweight yielded reporting, fail-closed `bg-status.json` recording surfaced by `dyrust doctor`, and `DYRUST_DEBUG=1` tracing).
+- Add `quarantine/` retention and reclamation lifecycle in `prune` (filename-timestamp age tracking, inode-refcounted and external-hardlink-safe reclamation separated from managed `max_size` reduction, safe skipping of non-file/symlink orphan entries) and `pool/index.json` missing-blob repair preserving crates on transient I/O errors.
+- Protect stale-slot recovery against PID reuse (`ChildRecord { pid, start_time }` in `child.json`, backward-compatible with legacy bare PIDs), keep recovery O(1) without scanning `target/` under the global lock, mask `SIGTERM` on detached GC threads, and forward Unix `SIGTERM` (via `waitid(..., WNOWAIT)` with safe `try_wait()` fallback) and Windows `CTRL_BREAK_EVENT`.
+- Align uninitialized and initialized JSON schemas (`status --json`, `policy --json`), add a multi-process concurrency stress test (`tests/storage/stress.rs`), add native ARM64 `macos-15` CI and `actions/attest@v4` release provenance attestation, trigger first-time per-profile seeding, preserve comments and reject duplicate keys in VS Code JSONC/JSON editing, detect `shell_hook_outdated` in `setup`/`doctor`, and deduplicate `windows-sys` to `0.61`.
 
 ## 0.3.0 - 2026-12-27
 
