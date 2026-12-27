@@ -471,6 +471,74 @@ fn interrupted_wrapper_protects_live_child_and_recovers_after_exit() {
     ok(root, &["test", "--lib", "--offline"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn sigint_to_process_group_lets_wrapper_reap_child_and_finish_lease() {
+    use std::os::unix::process::CommandExt;
+
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main(){
+        std::fs::write("ready","").unwrap();
+        for _ in 0..500 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }"#,
+    )
+    .unwrap();
+    let mut command = cmd(root);
+    command
+        .args(["check", "--offline"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: libc::setpgid(0, 0) is async-signal-safe and isolates the test process group.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    while !root.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: sends SIGINT only to the isolated process group created for this test child.
+    let rc = unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
+    assert_eq!(rc, 0);
+    let wait_start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(wait_start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+
+    let slots_dir = root.join("store/managed-v1/slots");
+    let slot = fs::read_dir(&slots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let meta: Value = serde_json::from_slice(&fs::read(slot.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["running"], false, "{meta}");
+    assert!(!slot.join("child.json").exists());
+    assert_eq!(
+        report(root, &["status", "--json"])["managed"]["active_excluded"],
+        0
+    );
+}
+
 #[test]
 fn compact_mode_packs_after_passing_tests_and_keeps_requested_executables() {
     let project = project();

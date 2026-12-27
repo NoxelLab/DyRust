@@ -849,3 +849,121 @@ pub(super) fn estimated_pack_bytes(size: u64) -> u64 {
         (size / 2).saturating_add(16 << 20)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pack_mode_covers_explicit_flags_and_auto_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+
+        assert_eq!(
+            resolve_pack_mode(root, true, true, true, true, true),
+            ResolvedPackMode {
+                cold_only: false,
+                in_place: false,
+                in_place_fast: false,
+                include_target: false,
+                include_cargo_home: false,
+            }
+        );
+        assert_eq!(
+            resolve_pack_mode(root, false, true, true, true, true),
+            ResolvedPackMode {
+                cold_only: true,
+                in_place: false,
+                in_place_fast: false,
+                include_target: false,
+                include_cargo_home: false,
+            }
+        );
+        assert_eq!(
+            resolve_pack_mode(root, false, false, true, true, true),
+            ResolvedPackMode {
+                cold_only: false,
+                in_place: true,
+                in_place_fast: true,
+                include_target: true,
+                include_cargo_home: false,
+            }
+        );
+        let supported = os_compress::detect_backend(root).is_supported();
+        assert_eq!(
+            resolve_pack_mode(root, false, false, false, false, false),
+            ResolvedPackMode {
+                cold_only: false,
+                in_place: supported,
+                in_place_fast: false,
+                include_target: supported,
+                include_cargo_home: supported,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn can_pack_at_respects_available_space_and_overflow() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert!(can_pack_at(temp.path(), None, 0)?);
+        assert!(!can_pack_at(temp.path(), None, u64::MAX)?);
+        Ok(())
+    }
+
+    #[test]
+    fn collect_safe_final_target_dirs_filters_orphans_busy_store_internal_and_dedups() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let store_root = temp.path().join("store");
+        let t_ok = temp.path().join("target-ok");
+        let t_internal = store_root.join("internal-target");
+        let t_busy = temp.path().join("target-busy");
+        let t_recent = temp.path().join("target-recent");
+        for dir in [&t_ok, &t_internal, &t_busy, &t_recent] {
+            fs::create_dir_all(dir.join("debug/deps"))?;
+        }
+        let make_meta = |target: &Path, last_used: u64| {
+            let mut m = Meta::new(
+                temp.path().to_owned(),
+                target.to_string_lossy().into_owned(),
+                "default".to_owned(),
+            );
+            m.last_used = last_used;
+            m
+        };
+        let p1 = temp.path().join("slots/slot1");
+        let p2 = temp.path().join("slots/slot2");
+        let p3 = temp.path().join("slots/slot3");
+        let p4 = temp.path().join("slots/slot4");
+        let p5 = temp.path().join("slots/slot5");
+        let p6 = temp.path().join("slots/slot6");
+
+        let m1 = make_meta(&t_ok, 1);
+        let m2 = make_meta(&t_ok, 1);
+        let m3 = make_meta(&t_ok, 1);
+        let m4 = make_meta(&t_internal, 1);
+        let m5 = make_meta(&t_busy, 1);
+        let m6 = make_meta(&t_recent, now_secs());
+        let busy = HashSet::from([t_busy.canonicalize()?]);
+
+        let rows = [
+            (p1.as_path(), &m1, false),
+            (p2.as_path(), &m2, false),
+            (p3.as_path(), &m3, true),
+            (p4.as_path(), &m4, false),
+            (p5.as_path(), &m5, false),
+            (p6.as_path(), &m6, false),
+        ];
+        let collected = collect_safe_final_target_dirs(&store_root, rows, &busy, 1, None);
+        assert_eq!(collected, vec![t_ok.clone()]);
+
+        let only_slot2 = collect_safe_final_target_dirs(&store_root, rows, &busy, 1, Some("slot2"));
+        assert_eq!(only_slot2, vec![t_ok]);
+
+        let only_missing =
+            collect_safe_final_target_dirs(&store_root, rows, &busy, 1, Some("slot3"));
+        assert!(only_missing.is_empty());
+        Ok(())
+    }
+}

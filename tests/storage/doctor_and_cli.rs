@@ -491,4 +491,49 @@ fn readonly_status_and_doctor_do_not_mutate_store_and_report_incompatible_slots(
         !prune_out.status.success(),
         "prune must fail closed on legacy slot"
     );
+
+    let doctor_apply_out = cmd(root).args(["doctor", "--apply"]).output().unwrap();
+    assert!(
+        !doctor_apply_out.status.success(),
+        "doctor --apply must fail closed on legacy slot"
+    );
+    assert!(!root.join("store/managed-v1/policy.json").exists());
+    assert_eq!(fs::read(&meta_path).unwrap(), meta_bytes);
+}
+
+#[test]
+fn doctor_apply_on_uninitialized_store_does_not_create_managed_dir() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let cargo_home = holder.path().join("cargo-home");
+    let proj = holder.path().join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"init_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::create_dir_all(cargo_home.join("registry/src/idx")).unwrap();
+    fs::write(
+        cargo_home.join("registry/src/idx/lib.rs"),
+        vec![0x5Au8; 64 * 1024],
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .current_dir(&proj)
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env("CARGO_HOME", &cargo_home)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .args(["doctor", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!store.join("managed-v1").exists());
 }

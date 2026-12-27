@@ -117,6 +117,46 @@ pub(crate) fn handle_file_id(file: &File) -> io::Result<(u64, u128)> {
     Ok((u64::from(info.dwVolumeSerialNumber), u128::from(index)))
 }
 
+#[cfg(windows)]
+fn windows_volume_serial(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    for anc in path.ancestors() {
+        if let Ok(file) = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(anc)
+        {
+            return handle_file_id(&file).ok().map(|(vol, _)| vol);
+        }
+    }
+    None
+}
+
+pub(crate) fn same_volume(a: &Path, b: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        if let (Some(va), Some(vb)) = (windows_volume_serial(a), windows_volume_serial(b)) {
+            return Some(va == vb);
+        }
+        let da = crate::display::windows_drive_letter(a)?;
+        let db = crate::display::windows_drive_letter(b)?;
+        Some(da.eq_ignore_ascii_case(&db))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev_a = a.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
+        let dev_b = b.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
+        Some(dev_a == dev_b)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 pub(crate) fn is_plain(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -1361,6 +1401,15 @@ mod tests {
         let alias = temp.path().join("alias");
         fs::hard_link(&blob_path, &alias)?;
         assert!(open_blob_read(&blob_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn same_volume_handles_nested_nonexistent_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("nested/dir/a");
+        let b = temp.path().join("other/b");
+        assert_eq!(same_volume(&a, &b), Some(true));
         Ok(())
     }
 }

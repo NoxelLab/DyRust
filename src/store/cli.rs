@@ -58,7 +58,8 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
         if slot_busy {
             continue;
         }
-        let size_report = pack::size_pair_with_inodes(&path.join("target"), &mut live_ids)?;
+        let size_report =
+            pack::size_pair_with_inodes_tolerant(&path.join("target"), &mut live_ids)?;
         for (id, len) in &size_report.inodes {
             #[cfg(not(any(unix, windows)))]
             let key = id.clone();
@@ -106,7 +107,7 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
             let mut removed_inc = false;
             for path in incremental(&target)? {
                 let mut inc_seen = HashSet::new();
-                let inc_report = pack::size_pair_with_inodes(&path, &mut inc_seen)?;
+                let inc_report = pack::size_pair_with_inodes_tolerant(&path, &mut inc_seen)?;
                 if inc_report.slot_logical == 0 {
                     continue;
                 }
@@ -140,6 +141,21 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
 
 pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
     let mut actions = Vec::new();
+    if uninitialized_root()?.is_some() {
+        if let Some(home) = cargo_home::cargo_home_dir()
+            && os_compress::detect_backend(&home).is_supported()
+            && let Some(action) = cargo_home::compress_cache(true, false)?
+        {
+            actions.push(action);
+        }
+        return Ok(actions);
+    }
+    let (_, incompatible) = Store::open_readonly()?.inventories_readonly()?;
+    ensure!(
+        incompatible.is_empty(),
+        "managed storage contains {} incompatible slot(s); use a fresh DYRUST_STORAGE_DIR or remove legacy slots first",
+        incompatible.len()
+    );
     let disabled = is_policy_disabled_readonly()?;
     if !disabled {
         let mut store = Store::open()?;
@@ -170,56 +186,49 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
         }
     }
     actions.extend(reclaim_orphans_and_expired_incrementals()?);
-    if uninitialized_root()?.is_none() {
-        let init = Store::open()?;
-        let root = init.root.clone();
-        let gc_lock_path = init.gc_lock.clone();
-        let backend = os_compress::detect_backend(&root);
-        if backend.is_supported() {
-            drop(init);
-            let outcome = pack_slots_unlocked(PackUnlockedOpts {
-                gc_lock_path: &gc_lock_path,
-                min_age_days: 0,
-                cold_only: false,
-                in_place: true,
-                in_place_fast: false,
-                include_target: true,
-                include_cargo_home: true,
-                only_slot: None,
-                skip_slot: None,
-                host_volume_override: None,
-                pool_max_size_override: None,
-                require_enabled: true,
-            })?;
-            actions.extend(outcome.plans);
-        } else if !disabled {
-            let idle_slots: Vec<PathBuf> = init
-                .inventories()?
-                .into_iter()
-                .filter(|(_, m)| !m.running)
-                .map(|(p, _)| p)
-                .collect();
-            drop(init);
-            if idle_slots.len() >= 2
-                && let Ok((dedup_stats, _)) =
-                    hot::dedup_live_slots(&idle_slots, &root.join(".dyrust-hot.lock"))
-                && dedup_stats.files_deduplicated > 0
-            {
-                actions.push(json!({
-                    "action": "dedup_live",
-                    "path": root.join("slots"),
-                    "files_deduplicated": dedup_stats.files_deduplicated,
-                    "reflinked": dedup_stats.reflinked,
-                    "hardlinked": dedup_stats.hardlinked,
-                    "bytes": dedup_stats.saved_bytes,
-                }));
-            }
+    let init = Store::open()?;
+    let root = init.root.clone();
+    let gc_lock_path = init.gc_lock.clone();
+    let backend = os_compress::detect_backend(&root);
+    if backend.is_supported() {
+        drop(init);
+        let outcome = pack_slots_unlocked(PackUnlockedOpts {
+            gc_lock_path: &gc_lock_path,
+            min_age_days: 0,
+            cold_only: false,
+            in_place: true,
+            in_place_fast: false,
+            include_target: true,
+            include_cargo_home: true,
+            only_slot: None,
+            skip_slot: None,
+            host_volume_override: None,
+            pool_max_size_override: None,
+            require_enabled: true,
+        })?;
+        actions.extend(outcome.plans);
+    } else if !disabled {
+        let idle_slots: Vec<PathBuf> = init
+            .inventories()?
+            .into_iter()
+            .filter(|(_, m)| !m.running)
+            .map(|(p, _)| p)
+            .collect();
+        drop(init);
+        if idle_slots.len() >= 2
+            && let Ok((dedup_stats, _)) =
+                hot::dedup_live_slots(&idle_slots, &root.join(".dyrust-hot.lock"))
+            && dedup_stats.files_deduplicated > 0
+        {
+            actions.push(json!({
+                "action": "dedup_live",
+                "path": root.join("slots"),
+                "files_deduplicated": dedup_stats.files_deduplicated,
+                "reflinked": dedup_stats.reflinked,
+                "hardlinked": dedup_stats.hardlinked,
+                "bytes": dedup_stats.saved_bytes,
+            }));
         }
-    } else if let Some(home) = cargo_home::cargo_home_dir()
-        && os_compress::detect_backend(&home).is_supported()
-        && let Some(action) = cargo_home::compress_cache(true, false)?
-    {
-        actions.push(action);
     }
     Ok(actions)
 }
@@ -671,4 +680,35 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         print!("{}", display::render(kind, &store.root, &report));
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_cargo_cache_report_accumulates_bytes_and_appends_actions() {
+        let mut report = json!({
+            "planned_removal_bytes": 100u64,
+            "actions": [{ "action": "slot_evict" }],
+        });
+        let cache = json!({
+            "planned_removal_bytes": 250u64,
+            "actions": [{ "action": "cargo_cache_rm" }],
+        });
+        merge_cargo_cache_report(&mut report, cache.clone());
+        assert_eq!(report["planned_removal_bytes"], 350);
+        assert_eq!(report["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(report["cargo_cache"], cache);
+
+        let mut max_report = json!({
+            "planned_removal_bytes": u64::MAX - 5,
+            "actions": [],
+        });
+        merge_cargo_cache_report(
+            &mut max_report,
+            json!({ "planned_removal_bytes": 100u64, "actions": [] }),
+        );
+        assert_eq!(max_report["planned_removal_bytes"], u64::MAX);
+    }
 }

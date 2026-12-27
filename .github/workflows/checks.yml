@@ -10,14 +10,26 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
       - run: cargo test --locked
-      - uses: actions/setup-python@v5
+      - run: cargo test --doc --locked
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -B -m unittest discover -s benches -p "test_*.py"
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo check --all-targets --locked
+      - run: cargo test --lib --locked
+      - run: cargo package --list --locked

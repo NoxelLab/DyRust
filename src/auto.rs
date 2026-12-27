@@ -703,6 +703,89 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
     Ok(Some((lease, lean_active)))
 }
 
+struct ChildInterruptGuard {
+    #[cfg(unix)]
+    prev: Option<libc::sigaction>,
+    #[cfg(windows)]
+    installed: bool,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ignore_ctrl_c_handler(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::CTRL_C_EVENT;
+    i32::from(ctrl_type == CTRL_C_EVENT)
+}
+
+impl ChildInterruptGuard {
+    fn install(cmd: &mut Command) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: libc::sigaction queries the current SIGINT disposition into a zeroed struct.
+            let prev = unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current) == 0
+                    && current.sa_sigaction != libc::SIG_IGN
+                {
+                    let mut ignore: libc::sigaction = std::mem::zeroed();
+                    ignore.sa_sigaction = libc::SIG_IGN;
+                    libc::sigemptyset(&mut ignore.sa_mask);
+                    if libc::sigaction(libc::SIGINT, &ignore, std::ptr::null_mut()) == 0 {
+                        Some(current)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if prev.is_some() {
+                // SAFETY: libc::signal with SIG_DFL is async-signal-safe and performs no allocations.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::signal(libc::SIGINT, libc::SIG_DFL);
+                        Ok(())
+                    });
+                }
+            }
+            Self { prev }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            let _ = cmd;
+            // SAFETY: ignore_ctrl_c_handler has the required system ABI and touches no shared state.
+            let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 1) != 0 };
+            Self { installed }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = cmd;
+            Self {}
+        }
+    }
+}
+
+impl Drop for ChildInterruptGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(prev) = self.prev.take() {
+            // SAFETY: prev was captured directly from libc::sigaction for SIGINT.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &prev, std::ptr::null_mut());
+            }
+        }
+        #[cfg(windows)]
+        if self.installed {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            // SAFETY: removes the exact handler installed by ChildInterruptGuard::install.
+            unsafe {
+                SetConsoleCtrlHandler(Some(ignore_ctrl_c_handler), 0);
+            }
+        }
+    }
+}
+
 fn execute(
     cmd: &mut Command,
     lease_info: Option<(Lease, bool)>,
@@ -711,6 +794,7 @@ fn execute(
     if lease_info.as_ref().is_some_and(|(_, lean)| *lean) {
         configure_lean_test(cmd);
     }
+    let _ctrl_guard = ChildInterruptGuard::install(cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {

@@ -10,7 +10,14 @@ readme = "README.md"
 keywords = ["cargo", "disk-usage", "storage", "compression", "deduplication"]
 categories = ["development-tools::build-utils", "filesystem", "compression"]
 description = "Inspect Cargo disk usage, deduplicate and compress idle build artifacts, and restore them automatically"
-exclude = [".antigravityignore"]
+exclude = [
+    ".antigravityignore",
+    ".github/",
+    "BENCHMARKS.md",
+    "benches/",
+    "docs/assets/",
+    "docs/*.json",
+]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/dyrust-v{ version }-{ target }.tar.gz"
@@ -40,6 +47,7 @@ zstd = "0.13"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_SystemServices",

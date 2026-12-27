@@ -1,6 +1,6 @@
 use crate::{
     cargo_home, display,
-    fs_util::{format_bytes, now_secs},
+    fs_util::{format_bytes, now_secs, same_volume, strip_trailing_sep},
     os_compress,
     settings::{Mode, Settings},
     setup::{self, SetupState},
@@ -84,24 +84,14 @@ fn detect_wsl() -> bool {
     }
 }
 
-fn same_volume(a: &Path, b: &Path) -> Option<bool> {
-    #[cfg(windows)]
-    {
-        let da = display::windows_drive_letter(a)?;
-        let db = display::windows_drive_letter(b)?;
-        Some(da.eq_ignore_ascii_case(&db))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let dev_a = a.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
-        let dev_b = b.ancestors().find_map(|p| p.symlink_metadata().ok())?.dev();
-        Some(dev_a == dev_b)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (a, b);
-        None
+fn normalize_target_key(raw: &str) -> String {
+    let trimmed = strip_trailing_sep(Path::new(raw))
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed
     }
 }
 
@@ -145,6 +135,19 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             .as_u64()
             .unwrap_or(0);
         if inc_bytes >= 128 * MIB || doc_bytes >= 64 * MIB {
+            let managed_targets: std::collections::HashSet<String> = input.managed["slots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["target_dir"].as_str())
+                .map(normalize_target_key)
+                .collect();
+            let is_managed = target["roots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["path"].as_str())
+                .any(|p| managed_targets.contains(&normalize_target_key(p)));
             findings.push(Finding {
                 id: "incremental_or_doc_bloat",
                 severity: "info",
@@ -155,8 +158,12 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
                     format_bytes(doc_bytes),
                 ),
                 estimated_reclaim_bytes: (inc_bytes.saturating_add(doc_bytes)) * 60 / 100,
-                auto_fixable: true,
-                suggested_command: Some("dyrust pack --apply".to_owned()),
+                auto_fixable: is_managed,
+                suggested_command: Some(if is_managed {
+                    "dyrust pack --apply".to_owned()
+                } else {
+                    "dyrust scan --pack --apply".to_owned()
+                }),
             });
         }
     }
@@ -789,5 +796,82 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(ids.contains(&"cross_volume_storage"));
+    }
+
+    #[test]
+    fn incremental_or_doc_bloat_auto_fixable_depends_on_managed_target() {
+        let now = 1_800_000_000u64;
+        let root_path = if cfg!(windows) {
+            r"D:\proj\target"
+        } else {
+            "/tmp/proj/target"
+        };
+        let slot_path = if cfg!(windows) {
+            "d:/proj/target/"
+        } else {
+            "/tmp/proj/target/"
+        };
+        let make_input = |managed_slots: Value| DoctorInput {
+            managed_root: PathBuf::from(if cfg!(windows) {
+                r"D:\store\managed-v1"
+            } else {
+                "/tmp/store/managed-v1"
+            }),
+            managed: json!({
+                "exists": true,
+                "policy": { "enabled": true },
+                "slots": managed_slots,
+            }),
+            target: Some(json!({
+                "unique_bytes": 200 * MIB,
+                "debuginfo_bytes": 0,
+                "categories": {
+                    "cargo.incremental": { "bytes": 150 * MIB },
+                    "cargo.doc": { "bytes": 0 }
+                },
+                "roots": [{ "path": root_path }]
+            })),
+            cargo_home: None,
+            cargo_home_dir: None,
+            cargo_target_dir: None,
+            setup: SetupState {
+                shell_target: "powershell",
+                shell_profile: None,
+                shell_hook_installed: true,
+                schedule_installed: true,
+            },
+            cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
+            mode: Mode::Lean,
+            in_place_backend: "none",
+            in_place_supported: false,
+            build_dir_env_set: false,
+            rustc_wrapper: None,
+            cargo_incremental_env: None,
+            is_wsl: false,
+            is_windows: cfg!(windows),
+            now_secs: now,
+        };
+
+        let unmanaged = evaluate_findings(&make_input(json!([])));
+        let f_unmanaged = unmanaged
+            .iter()
+            .find(|f| f.id == "incremental_or_doc_bloat")
+            .unwrap();
+        assert!(!f_unmanaged.auto_fixable);
+        assert_eq!(
+            f_unmanaged.suggested_command.as_deref(),
+            Some("dyrust scan --pack --apply")
+        );
+
+        let managed = evaluate_findings(&make_input(json!([{ "target_dir": slot_path }])));
+        let f_managed = managed
+            .iter()
+            .find(|f| f.id == "incremental_or_doc_bloat")
+            .unwrap();
+        assert!(f_managed.auto_fixable);
+        assert_eq!(
+            f_managed.suggested_command.as_deref(),
+            Some("dyrust pack --apply")
+        );
     }
 }

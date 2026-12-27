@@ -242,6 +242,10 @@ impl Lease {
         }
         meta.running = false;
         write_json(&path.join("meta.json"), &meta)?;
+        let child = path.join("child.json");
+        if ensure_regular(&child).is_ok() {
+            let _ = fs::remove_file(child);
+        }
         Ok(())
     }
 
@@ -281,6 +285,10 @@ impl Lease {
         meta.builds = meta.builds.saturating_add(1);
         meta.cost_ms = meta.cost_ms.max(start.elapsed().as_millis() as u64);
         write_json(&path.join("meta.json"), &meta)?;
+        let child = path.join("child.json");
+        if ensure_regular(&child).is_ok() {
+            let _ = fs::remove_file(child);
+        }
         let finished_builds = meta.builds;
         let finished_last_used = meta.last_used;
         let slot_id = path
@@ -393,5 +401,113 @@ fn reserve_bytes(
             .context("size overflow")
     } else {
         Ok(min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::{BucketManifest, Entry};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    fn test_entry(size: u64, link: Option<&str>) -> Entry {
+        Entry {
+            link: link.map(str::to_owned),
+            hash: "a".repeat(64),
+            size,
+            mtime: Duration::from_secs(1),
+            #[cfg(unix)]
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn reserve_bytes_sums_matching_nonlinked_entries_skips_expired_inc_and_guards_overflow()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let slot = temp.path();
+        let filter = RestoreFilter::Profiles {
+            profile: Some("debug".to_owned()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: true,
+            include_debuginfo: true,
+            include_host_for_targets: false,
+        };
+        assert_eq!(reserve_bytes(slot, 100, &filter, false)?, 100);
+
+        let mut archive = SlotArchive::empty();
+        archive.buckets.insert(
+            "debug".to_owned(),
+            BucketManifest {
+                logical_bytes: 500,
+                entries: BTreeMap::from([
+                    ("deps/a.rlib".to_owned(), test_entry(300, None)),
+                    (
+                        "deps/b.rlib".to_owned(),
+                        test_entry(200, Some("deps/a.rlib")),
+                    ),
+                ]),
+            },
+        );
+        archive.buckets.insert(
+            "debug@incremental".to_owned(),
+            BucketManifest {
+                logical_bytes: 70,
+                entries: BTreeMap::from([("incremental/x".to_owned(), test_entry(70, None))]),
+            },
+        );
+        archive.buckets.insert(
+            "release".to_owned(),
+            BucketManifest {
+                logical_bytes: 900,
+                entries: BTreeMap::from([("deps/c.rlib".to_owned(), test_entry(900, None))]),
+            },
+        );
+        write_json(&slot.join("archive.json"), &archive)?;
+
+        assert_eq!(reserve_bytes(slot, 100, &filter, false)?, 470);
+        assert_eq!(reserve_bytes(slot, 100, &filter, true)?, 400);
+        assert!(reserve_bytes(slot, u64::MAX, &filter, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lease_abort_restores_previous_metadata_and_removes_child_json() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let slot = temp.path();
+        fs::create_dir_all(slot.join("target"))?;
+        fs::write(slot.join("child.json"), "12345")?;
+        let lock = try_open_lock_exclusive(&slot.join("lease.lock"))?.unwrap();
+
+        let mut meta = Meta::new(
+            slot.to_owned(),
+            slot.to_string_lossy().into_owned(),
+            "default".to_owned(),
+        );
+        meta.running = true;
+        meta.lock_hash = Some("new_hash".to_owned());
+        meta.lock_packages = vec![9];
+        meta.toolchain_key = Some("new_tc".to_owned());
+
+        let lease = Lease {
+            _lock: lock,
+            target: slot.join("target"),
+            meta,
+            start: Instant::now(),
+            prev_lock_state: Some((Some("old_hash".to_owned()), vec![1, 2])),
+            prev_toolchain_key: Some(Some("old_tc".to_owned())),
+            gc_thread: None,
+        };
+        lease.abort()?;
+
+        let persisted: Meta = read_json(&slot.join("meta.json"))?;
+        assert!(!persisted.running);
+        assert_eq!(persisted.lock_hash.as_deref(), Some("old_hash"));
+        assert_eq!(persisted.lock_packages, vec![1, 2]);
+        assert_eq!(persisted.toolchain_key.as_deref(), Some("old_tc"));
+        assert!(!slot.join("child.json").exists());
+        Ok(())
     }
 }
