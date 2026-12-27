@@ -295,10 +295,23 @@ pub(crate) fn discover(roots: &[PathBuf], max_depth: usize) -> Result<Vec<Discov
     Ok(discover_all(roots, max_depth, None)?.0)
 }
 
+#[cfg(test)]
 pub(crate) fn discover_all(
     roots: &[PathBuf],
     max_depth: usize,
     env_target_dir: Option<&Path>,
+) -> Result<(Vec<DiscoveredProject>, Vec<ExternalTarget>)> {
+    discover_all_with_source(
+        roots,
+        max_depth,
+        env_target_dir.map(|p| (p, "CARGO_TARGET_DIR")),
+    )
+}
+
+fn discover_all_with_source(
+    roots: &[PathBuf],
+    max_depth: usize,
+    env_target: Option<(&Path, &str)>,
 ) -> Result<(Vec<DiscoveredProject>, Vec<ExternalTarget>)> {
     let mut visited = HashSet::new();
     let mut found = Vec::new();
@@ -388,18 +401,20 @@ pub(crate) fn discover_all(
         {
             continue;
         }
-        let env_hit = env_target_dir
-            .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|raw| resolve_external_target(project, raw, &mut measure_cache));
+        let env_hit = env_target
+            .filter(|(p, _)| !p.as_os_str().is_empty())
+            .and_then(|(raw, src)| {
+                resolve_external_target(project, raw, &mut measure_cache).map(|res| (res, src))
+            });
         let cfg_hit = find_config_target_dir(project).and_then(|(raw, source)| {
             resolve_external_target(project, &raw, &mut measure_cache).map(|res| (res, source))
         });
         match (env_hit, cfg_hit) {
-            (Some((et, etot, ead, eprof)), Some(((ct, ctot, cad, cprof), source))) => {
+            (Some(((et, etot, ead, eprof), env_src)), Some(((ct, ctot, cad, cprof), source))) => {
                 external.push(ExternalTarget {
                     project: project.clone(),
                     target_dir: et.clone(),
-                    source: "CARGO_TARGET_DIR".to_owned(),
+                    source: env_src.to_owned(),
                     overridden_by: None,
                     total_bytes: etot,
                     adoptable_bytes: ead,
@@ -410,18 +425,18 @@ pub(crate) fn discover_all(
                         project: project.clone(),
                         target_dir: ct,
                         source,
-                        overridden_by: Some("CARGO_TARGET_DIR".to_owned()),
+                        overridden_by: Some(env_src.to_owned()),
                         total_bytes: ctot,
                         adoptable_bytes: cad,
                         profiles: cprof,
                     });
                 }
             }
-            (Some((et, etot, ead, eprof)), None) => {
+            (Some(((et, etot, ead, eprof), env_src)), None) => {
                 external.push(ExternalTarget {
                     project: project.clone(),
                     target_dir: et,
-                    source: "CARGO_TARGET_DIR".to_owned(),
+                    source: env_src.to_owned(),
                     overridden_by: None,
                     total_bytes: etot,
                     adoptable_bytes: ead,
@@ -984,13 +999,15 @@ pub(crate) fn run_scan(
     } else {
         roots
     };
-    let env_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let (projects, external_targets) =
-        discover_all(&search_roots, max_depth, env_target_dir.as_deref())?;
+    let env_target = crate::fs_util::env_cargo_target_dir_with_source();
+    let (projects, external_targets) = discover_all_with_source(
+        &search_roots,
+        max_depth,
+        env_target.as_ref().map(|(p, s)| (p.as_path(), *s)),
+    )?;
     let mut actions = Vec::new();
     let mut adopted_bytes = 0u64;
+    let mut errors = 0usize;
 
     if pack_flag {
         if apply {
@@ -1000,9 +1017,21 @@ pub(crate) fn run_scan(
                 if item.idle_days < min_age_days || item.adoptable_bytes == 0 {
                     continue;
                 }
-                let (action, bytes) = adopt_project(&store, item, min_age_days)?;
-                adopted_bytes = adopted_bytes.saturating_add(bytes);
-                actions.push(action);
+                match adopt_project(&store, item, min_age_days) {
+                    Ok((action, bytes)) => {
+                        adopted_bytes = adopted_bytes.saturating_add(bytes);
+                        actions.push(action);
+                    }
+                    Err(err) => {
+                        errors += 1;
+                        actions.push(json!({
+                            "action": "error",
+                            "project": item.project,
+                            "bytes": 0,
+                            "error": format!("{err:#}"),
+                        }));
+                    }
+                }
             }
         } else {
             for item in &projects {
@@ -1042,6 +1071,7 @@ pub(crate) fn run_scan(
         "adopted_bytes": adopted_bytes,
         "applied": pack_flag && apply,
         "pack_requested": pack_flag,
+        "errors": errors,
         "actions": actions,
     });
     if json {
@@ -1049,7 +1079,7 @@ pub(crate) fn run_scan(
     } else {
         print!("{}", display::render_scan(&report));
     }
-    Ok(0)
+    Ok(if errors > 0 { 1 } else { 0 })
 }
 
 #[cfg(test)]

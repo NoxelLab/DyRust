@@ -440,12 +440,21 @@ pub(crate) fn render_scan(report: &Value) -> String {
             format_bytes(report["adopted_bytes"].as_u64().unwrap_or(0))
         );
         for action in report["actions"].as_array().into_iter().flatten() {
-            let _ = writeln!(
-                out,
-                "  {} {}",
-                action["action"].as_str().unwrap_or_default(),
-                action["project"].as_str().unwrap_or_default()
-            );
+            if let Some(err) = action["error"].as_str() {
+                let _ = writeln!(
+                    out,
+                    "  {} {} ({err})",
+                    action["action"].as_str().unwrap_or_default(),
+                    action["project"].as_str().unwrap_or_default()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    action["action"].as_str().unwrap_or_default(),
+                    action["project"].as_str().unwrap_or_default()
+                );
+            }
         }
     }
     let external = report["external_targets"]
@@ -770,6 +779,24 @@ mod tests {
         ));
         assert!(text.contains("overridden by CARGO_TARGET_DIR"));
         assert!(text.contains("dyrust status --target-dir <path>"));
+
+        let err_report = json!({
+            "projects": [],
+            "total_bytes": 0,
+            "adoptable_bytes": 0,
+            "adopted_bytes": 1024,
+            "applied": true,
+            "pack_requested": true,
+            "errors": 1,
+            "actions": [
+                { "action": "adopt", "project": "ok-app", "bytes": 1024 },
+                { "action": "error", "project": "bad-app", "bytes": 0, "error": "permission denied" }
+            ],
+            "external_targets": []
+        });
+        let err_text = render_scan(&err_report);
+        assert!(err_text.contains("  adopt ok-app"));
+        assert!(err_text.contains("  error bad-app (permission denied)"));
     }
 
     #[test]

@@ -535,6 +535,47 @@ fn windows_documents_dir() -> Option<PathBuf> {
     result
 }
 
+#[cfg(any(windows, test))]
+fn powershell_profile_candidates_in(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(roots.len() * 2);
+    for docs in roots {
+        out.push(docs.join("PowerShell/Microsoft.PowerShell_profile.ps1"));
+        out.push(docs.join("WindowsPowerShell/Microsoft.PowerShell_profile.ps1"));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn powershell_profile_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(known) = windows_documents_dir() {
+        roots.push(known);
+    }
+    let home_docs = home.join("Documents");
+    if !roots.contains(&home_docs) {
+        roots.push(home_docs);
+    }
+    for key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Some(base) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(base).join("Documents");
+            if !roots.contains(&cand) {
+                roots.push(cand);
+            }
+        }
+    }
+    roots
+}
+
+fn find_installed_profile(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find_map(|path| {
+        read_existing_text(path)
+            .ok()
+            .flatten()
+            .is_some_and(|(text, _)| text.contains(START_MARKER) && text.contains(END_MARKER))
+            .then(|| path.clone())
+    })
+}
+
 fn default_shell_path(target: &str) -> Result<PathBuf> {
     let home = std::env::home_dir().context("missing home directory")?;
     match target {
@@ -579,39 +620,9 @@ fn default_shell_path(target: &str) -> Result<PathBuf> {
         "powershell" => {
             #[cfg(windows)]
             {
-                let mut roots = Vec::new();
-                if let Some(known) = windows_documents_dir() {
-                    roots.push(known);
-                }
-                let home_docs = home.join("Documents");
-                if !roots.contains(&home_docs) {
-                    roots.push(home_docs);
-                }
-                for key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-                    if let Some(base) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                        let cand = PathBuf::from(base).join("Documents");
-                        if !roots.contains(&cand) {
-                            roots.push(cand);
-                        }
-                    }
-                }
-                let mut found = None;
-                for docs in &roots {
-                    for rel in [
-                        "PowerShell/Microsoft.PowerShell_profile.ps1",
-                        "WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
-                    ] {
-                        let candidate = docs.join(rel);
-                        if candidate.exists() {
-                            found = Some(candidate);
-                            break;
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                if let Some(existing) = found {
+                let roots = powershell_profile_roots(&home);
+                let candidates = powershell_profile_candidates_in(&roots);
+                if let Some(existing) = candidates.into_iter().find(|p| p.exists()) {
                     Ok(existing)
                 } else if !roots[0].join("PowerShell").exists()
                     && !roots[0].join("WindowsPowerShell").exists()
@@ -979,13 +990,35 @@ fn schedule_is_installed() -> bool {
 
 pub(crate) fn inspect_setup_state() -> SetupState {
     let shell_target = detect_shell_target();
-    let shell_profile = default_shell_path(shell_target).ok();
-    let shell_hook_installed = shell_profile.as_deref().is_some_and(|path| {
-        read_existing_text(path)
-            .ok()
-            .flatten()
-            .is_some_and(|(text, _)| text.contains(START_MARKER) && text.contains(END_MARKER))
-    });
+    let (shell_profile, shell_hook_installed) = {
+        #[cfg(windows)]
+        if shell_target == "powershell"
+            && let Some(home) = std::env::home_dir()
+        {
+            let candidates = powershell_profile_candidates_in(&powershell_profile_roots(&home));
+            if let Some(matched) = find_installed_profile(&candidates) {
+                (Some(matched), true)
+            } else {
+                (default_shell_path(shell_target).ok(), false)
+            }
+        } else {
+            let profile = default_shell_path(shell_target).ok();
+            let installed = profile
+                .as_ref()
+                .and_then(|p| find_installed_profile(std::slice::from_ref(p)))
+                .is_some();
+            (profile, installed)
+        }
+        #[cfg(not(windows))]
+        {
+            let profile = default_shell_path(shell_target).ok();
+            let installed = profile
+                .as_ref()
+                .and_then(|p| find_installed_profile(std::slice::from_ref(p)))
+                .is_some();
+            (profile, installed)
+        }
+    };
     SetupState {
         shell_target,
         shell_profile,
@@ -1425,5 +1458,25 @@ mod tests {
             detect_shell_from_env(None, false, false, false, false, false),
             "bash"
         );
+    }
+
+    #[test]
+    fn find_installed_profile_detects_secondary_powershell_candidate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let candidates = powershell_profile_candidates_in(&[temp.path().to_owned()]);
+        assert_eq!(candidates.len(), 2);
+        fs::create_dir_all(candidates[0].parent().unwrap())?;
+        fs::create_dir_all(candidates[1].parent().unwrap())?;
+        fs::write(&candidates[0], "# empty pwsh7 profile\n")?;
+        assert_eq!(find_installed_profile(&candidates), None);
+        fs::write(
+            &candidates[1],
+            format!("{START_MARKER}\n# hook\n{END_MARKER}\n"),
+        )?;
+        assert_eq!(
+            find_installed_profile(&candidates).as_deref(),
+            Some(candidates[1].as_path())
+        );
+        Ok(())
     }
 }

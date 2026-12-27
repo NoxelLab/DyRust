@@ -283,7 +283,9 @@ impl Lease {
         };
         meta.last_used = now_secs();
         meta.builds = meta.builds.saturating_add(1);
-        meta.cost_ms = meta.cost_ms.max(start.elapsed().as_millis() as u64);
+        meta.cost_ms = meta
+            .cost_ms
+            .max(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
         write_json(&path.join("meta.json"), &meta)?;
         let child = path.join("child.json");
         if ensure_regular(&child).is_ok() {

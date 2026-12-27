@@ -216,7 +216,7 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
     let free = input.managed["free_before_bytes"].as_u64();
     let host_free = input.managed["host_free_bytes"].as_u64();
     if free.is_some_and(|f| f < low_floor) || host_free.is_some_and(|f| f < low_floor) {
-        let reported = free.unwrap_or(0).min(host_free.unwrap_or(u64::MAX));
+        let reported = free.unwrap_or(u64::MAX).min(host_free.unwrap_or(u64::MAX));
         findings.push(Finding {
             id: "low_free_space",
             severity: "warn",
@@ -584,9 +584,7 @@ pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
     })?;
     let managed_root = PathBuf::from(managed["root"].as_str().unwrap_or_default());
     let cargo_home_dir = cargo_home::cargo_home_dir();
-    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let cargo_target_dir = crate::fs_util::env_cargo_target_dir();
     let backend = os_compress::detect_backend(&managed_root);
 
     let input = DoctorInput {
@@ -619,7 +617,7 @@ pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
     let est_reclaim: u64 = findings
         .iter()
         .fold(0u64, |acc, f| acc.saturating_add(f.estimated_reclaim_bytes));
-    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let report = json!({
         "applied": apply,
@@ -873,5 +871,46 @@ mod tests {
             f_managed.suggested_command.as_deref(),
             Some("dyrust pack --apply")
         );
+    }
+
+    #[test]
+    fn low_free_space_reports_host_free_when_store_free_is_missing() {
+        let input = DoctorInput {
+            managed_root: PathBuf::from(if cfg!(windows) {
+                r"D:\store\managed-v1"
+            } else {
+                "/tmp/store/managed-v1"
+            }),
+            managed: json!({
+                "exists": true,
+                "host_free_bytes": 3 * GIB,
+                "policy": { "enabled": true, "min_free_space": 2 * GIB },
+                "slots": [],
+            }),
+            target: None,
+            cargo_home: None,
+            cargo_home_dir: None,
+            cargo_target_dir: None,
+            setup: SetupState {
+                shell_target: "powershell",
+                shell_profile: None,
+                shell_hook_installed: true,
+                schedule_installed: true,
+            },
+            cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
+            mode: Mode::Auto,
+            in_place_backend: "none",
+            in_place_supported: false,
+            build_dir_env_set: false,
+            rustc_wrapper: None,
+            cargo_incremental_env: None,
+            is_wsl: true,
+            is_windows: false,
+            now_secs: 1_800_000_000,
+        };
+        let findings = evaluate_findings(&input);
+        let low = findings.iter().find(|f| f.id == "low_free_space").unwrap();
+        assert!(low.message.contains("3.00 GiB"), "{}", low.message);
+        assert!(!low.message.contains("0 B"), "{}", low.message);
     }
 }

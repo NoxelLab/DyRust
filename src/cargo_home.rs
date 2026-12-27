@@ -226,20 +226,20 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
     if dirs.is_empty() {
         return Ok(None);
     }
-    let mut logical = 0u64;
-    let mut disk = 0u64;
-    let mut uncompressed_count = 0usize;
-    for dir in &dirs {
-        let (l, d, c) =
-            crate::os_compress::count_uncompressed_tree(dir, backend, is_precompressed_archive);
-        logical = logical.saturating_add(l);
-        disk = disk.saturating_add(d);
-        uncompressed_count = uncompressed_count.saturating_add(c);
-    }
-    if uncompressed_count == 0 {
-        return Ok(None);
-    }
     if !apply {
+        let mut logical = 0u64;
+        let mut disk = 0u64;
+        let mut uncompressed_count = 0usize;
+        for dir in &dirs {
+            let (l, d, c) =
+                crate::os_compress::count_uncompressed_tree(dir, backend, is_precompressed_archive);
+            logical = logical.saturating_add(l);
+            disk = disk.saturating_add(d);
+            uncompressed_count = uncompressed_count.saturating_add(c);
+        }
+        if uncompressed_count == 0 {
+            return Ok(None);
+        }
         return Ok(Some(json!({
             "action": "compress_in_place",
             "scope": "cargo_home",
@@ -260,6 +260,7 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
         };
         _cache_locks.push(file);
     }
+    let mut logical = 0u64;
     let mut files_compressed = 0usize;
     let mut before_disk = 0u64;
     let mut after_disk = 0u64;
@@ -270,6 +271,7 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
             backend,
             is_precompressed_archive,
         )?;
+        logical = logical.saturating_add(st.before_logical_bytes);
         files_compressed = files_compressed.saturating_add(st.files_compressed);
         before_disk = before_disk.saturating_add(st.before_disk_bytes);
         after_disk = after_disk.saturating_add(st.after_disk_bytes);

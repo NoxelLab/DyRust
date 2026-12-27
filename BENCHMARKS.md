@@ -72,6 +72,18 @@ Measured with `DyRust v0.3.0` on a single multi-crate Rust workspace in a develo
 - **`lean` pre-pack baseline**: `lean` omitted test debuginfo and reduced uncompressed usage to `796.5 MiB` (`-65.5%` vs. `auto`), then `pack --apply` shrank it by another `69.0%` (`-549.7 MiB`) to `246.8 MiB`.
 - **Pack duration & zero unpack wait**: Default `pack --apply` took `19.2 s` (`auto`) and `13.4 s` (`lean`), and subsequent tests ran with zero unpack wait (`2.62 s` / `2.01 s` total, `~0.2 s` build).
 
+## Workspace worktree seeding & doctor diagnostics (`v0.4.0`)
+
+Measured using `python benches/bench_real_world.py --scenarios workspace_worktrees --offline` (2 sibling Git worktrees, 17 workspace crates, isolated temporary directories).
+
+| OS | Toolchain | `wt1 check` (Cargo → DyRust) | `wt1 test` (Cargo → DyRust) | Seeded (`test`) | `doctor` (bench) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Windows 11 (NTFS) | `rustc 1.93.0` (layout v1) | `435.2 ms → 515.2 ms` (`-18.4%`) | **`4,417.8 ms → 2,035.1 ms` (-53.9%)** | 86.2 MiB | `626 ms` |
+| WSL2 Ubuntu-24.04 (ext4) | `rustc 1.100.1` (layout v2) | **`186.1 ms → 90.6 ms` (-51.3%)** | **`991.7 ms → 392.9 ms` (-60.4%)** | 132.9 MiB | **`12 ms`** |
+
+- **Real developer-scale `dyrust doctor --json` (Windows 11)**: Against a large shared `CARGO_TARGET_DIR`, `CARGO_HOME`, and 642 legacy incompatible slots (read-only, non-destructive), `doctor` completed in `899 ms` cold / `736 ms` warm (`731 ms` / `721 ms` internal elapsed).
+- **Single-run variability**: Sub-second `check` timings on Windows NTFS are sensitive to process startup and AV scanning; across repeated runs on the same `workspace_worktrees` fixture, `wt1 test` speedup ranged from `53.9%` to `79.7%` depending on OS cache state.
+
 ---
 
 ## Upstream crate benchmarks (1–3 copies, historical)

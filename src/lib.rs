@@ -532,9 +532,7 @@ fn execute(command: CommandKind) -> Result<i32> {
                 );
                 let env_storage_set =
                     std::env::var_os("DYRUST_STORAGE_DIR").is_some_and(|v| !v.is_empty());
-                let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from);
+                let cargo_target_dir = fs_util::env_cargo_target_dir();
                 let cargo_target_bytes = cargo_target_dir.as_deref().and_then(|td| {
                     let needle = fs_util::strip_trailing_sep(td)
                         .canonicalize()

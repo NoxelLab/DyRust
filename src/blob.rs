@@ -148,7 +148,7 @@ pub(crate) fn publish_file_with_scratch(
 ) -> Result<String> {
     let mut input = open_regular_read(source)?;
     if size <= LARGE_IO_BUF as u64 {
-        let len = size as usize;
+        let len = usize::try_from(size).context("buffer size overflow")?;
         input.read_exact(&mut scratch.in_buf[..len])?;
         ensure!(
             input.read(&mut scratch.out_buf[..1])? == 0,
@@ -203,7 +203,9 @@ pub(crate) fn publish_file_with_scratch(
     let mut left = size;
     let mut written = 0u64;
     while left != 0 {
-        let want = left.min(scratch.in_buf.len() as u64) as usize;
+        let want = usize::try_from(left)
+            .unwrap_or(scratch.in_buf.len())
+            .min(scratch.in_buf.len());
         input.read_exact(&mut scratch.in_buf[..want])?;
         hasher.update(&scratch.in_buf[..want]);
         left -= want as u64;
@@ -333,7 +335,9 @@ fn decode_with_scratch(
             left -= prefilled.len() as u64;
         }
         while left != 0 {
-            let want = left.min(scratch.in_buf.len() as u64) as usize;
+            let want = usize::try_from(left)
+                .unwrap_or(scratch.in_buf.len())
+                .min(scratch.in_buf.len());
             let n = file.read(&mut scratch.in_buf[..want])?;
             ensure!(n > 0, "unexpected eof in blob {key}");
             hasher.update(&scratch.in_buf[..n]);
@@ -659,7 +663,7 @@ fn copy_hashed_with_buf(
 ) -> Result<String> {
     let mut hash = Sha256::new();
     while left != 0 {
-        let n = left.min(buf.len() as u64) as usize;
+        let n = usize::try_from(left).unwrap_or(buf.len()).min(buf.len());
         input.read_exact(&mut buf[..n])?;
         hash.update(&buf[..n]);
         output.write_all(&buf[..n])?;

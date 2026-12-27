@@ -537,3 +537,104 @@ fn doctor_apply_on_uninitialized_store_does_not_create_managed_dir() {
     );
     assert!(!store.join("managed-v1").exists());
 }
+
+#[test]
+fn doctor_apply_fails_closed_on_corrupt_pool_index_without_deleting_blobs() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    ok(
+        root,
+        &["pack", "--archive", "--apply", "--min-age-days", "0"],
+    );
+
+    let managed = root.join("store/managed-v1");
+    let pool_index = managed.join("pool/index.json");
+    let objects_dir = managed.join("objects");
+    let mut before_blobs: Vec<_> = fs::read_dir(&objects_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    before_blobs.sort();
+    assert!(!before_blobs.is_empty());
+
+    fs::create_dir_all(pool_index.parent().unwrap()).unwrap();
+    fs::write(&pool_index, "{corrupt").unwrap();
+    let policy_path = managed.join("policy.json");
+    assert!(!policy_path.exists());
+
+    let out = cmd(root).args(["doctor", "--apply"]).output().unwrap();
+    assert!(
+        !out.status.success(),
+        "doctor --apply must fail closed on corrupt pool/index.json"
+    );
+    assert!(!policy_path.exists());
+
+    let mut after_blobs: Vec<_> = fs::read_dir(&objects_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    after_blobs.sort();
+    assert_eq!(after_blobs, before_blobs);
+}
+
+#[test]
+fn scan_pack_apply_continues_past_project_error_and_exits_nonzero() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = root.join("store");
+    let bad = root.join("bad_proj");
+    let good = root.join("good_proj");
+
+    fs::create_dir_all(bad.join("target/debug/deps")).unwrap();
+    fs::create_dir_all(bad.join("target/debug/.cargo-lock")).unwrap();
+    fs::write(bad.join("Cargo.toml"), "[package]\nname='bad'\n").unwrap();
+    fs::write(bad.join("target/debug/deps/libbad.rlib"), vec![1u8; 4096]).unwrap();
+
+    fs::create_dir_all(good.join("target/debug/deps")).unwrap();
+    fs::write(good.join("Cargo.toml"), "[package]\nname='good'\n").unwrap();
+    fs::write(good.join("target/debug/deps/libgood.rlib"), vec![2u8; 2048]).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dyrust"))
+        .env("DYRUST_STORAGE_DIR", &store)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .args([
+            "scan",
+            root.to_str().unwrap(),
+            "--pack",
+            "--min-age-days",
+            "0",
+            "--apply",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when one project errors"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["errors"], 1, "{val}");
+    let actions = val["actions"].as_array().unwrap();
+    assert!(
+        actions.iter().any(|a| a["action"] == "error"
+            && a["project"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("bad_proj"))),
+        "{val}"
+    );
+    assert!(
+        actions.iter().any(|a| a["action"] == "adopt"
+            && a["project"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("good_proj"))),
+        "{val}"
+    );
+    assert!(!good.join("target/debug/deps").exists());
+}

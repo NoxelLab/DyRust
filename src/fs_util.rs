@@ -46,13 +46,16 @@ fn is_wof_file_handle(file: &File) -> bool {
         System::SystemServices::IO_REPARSE_TAG_WOF,
     };
     let mut info = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::uninit();
+    let Ok(info_size) = u32::try_from(std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>()) else {
+        return false;
+    };
     // SAFETY: file owns a live handle and info is writable for the entire call.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FileAttributeTagInfo,
             info.as_mut_ptr().cast(),
-            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            info_size,
         )
     } == 0
     {
@@ -85,13 +88,15 @@ pub(crate) fn handle_file_id(file: &File) -> io::Result<(u64, u128)> {
         GetFileInformationByHandleEx,
     };
     let mut fid = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    let info_size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "struct size overflow"))?;
     // SAFETY: file owns a live handle and fid is writable for the entire call.
     if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FileIdInfo,
             fid.as_mut_ptr().cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
+            info_size,
         )
     } != 0
     {
@@ -336,13 +341,16 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
         let info = FILE_ALLOCATION_INFO {
             AllocationSize: alloc,
         };
+        let Ok(info_size) = u32::try_from(std::mem::size_of::<FILE_ALLOCATION_INFO>()) else {
+            return;
+        };
         // SAFETY: file owns a live handle and info lives for the duration of the synchronous call.
         unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
                 FileAllocationInfo,
                 std::ptr::from_ref(&info).cast(),
-                std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+                info_size,
             );
         }
     }
@@ -873,7 +881,7 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
     let file = open_regular_read(path)?;
     let meta = file.metadata()?;
     ensure!(meta.len() <= 64 << 20, "invalid metadata");
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take((64 << 20) + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 64 << 20, "oversize metadata");
     Ok(serde_json::from_slice(&bytes)?)
@@ -1227,6 +1235,19 @@ pub(crate) fn sha256_file(path: &Path, max_bytes: u64) -> Result<Option<String>>
         hasher.update(&buf[..n]);
     }
     Ok(Some(hex::encode(hasher.finalize())))
+}
+
+pub(crate) fn env_cargo_target_dir_with_source() -> Option<(PathBuf, &'static str)> {
+    for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            return Some((PathBuf::from(val), key));
+        }
+    }
+    None
+}
+
+pub(crate) fn env_cargo_target_dir() -> Option<PathBuf> {
+    env_cargo_target_dir_with_source().map(|(path, _)| path)
 }
 
 #[cfg(test)]

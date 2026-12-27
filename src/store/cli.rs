@@ -30,7 +30,7 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
 
     let slots = store.inventories()?;
     let mut refs = BTreeMap::<String, usize>::new();
-    let pool = PoolIndex::load(&store.root).unwrap_or_default();
+    let pool = PoolIndex::load(&store.root)?;
     for item in pool.profiles.values().flat_map(BTreeMap::values) {
         for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
             *refs.entry(e.hash.clone()).or_default() += 1;
@@ -150,12 +150,15 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
         }
         return Ok(actions);
     }
-    let (_, incompatible) = Store::open_readonly()?.inventories_readonly()?;
+    let readonly = Store::open_readonly()?;
+    let (_, incompatible) = readonly.inventories_readonly()?;
     ensure!(
         incompatible.is_empty(),
         "managed storage contains {} incompatible slot(s); use a fresh DYRUST_STORAGE_DIR or remove legacy slots first",
         incompatible.len()
     );
+    let _ = PoolIndex::load(&readonly.root)?;
+    drop(readonly);
     let disabled = is_policy_disabled_readonly()?;
     if !disabled {
         let mut store = Store::open()?;

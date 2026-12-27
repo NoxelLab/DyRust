@@ -105,6 +105,9 @@ pub(crate) fn detect_backend_with_mode(path: &Path, fast: bool) -> CompressionBa
         };
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut fs_name = [0u16; 64];
+        let Ok(fs_name_len) = u32::try_from(fs_name.len()) else {
+            return CompressionBackend::None;
+        };
         // SAFETY: wide is NUL-terminated UTF-16 and fs_name is a valid writable buffer.
         let ok = unsafe {
             GetVolumeInformationW(
@@ -115,7 +118,7 @@ pub(crate) fn detect_backend_with_mode(path: &Path, fast: bool) -> CompressionBa
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
+                fs_name_len,
             )
         };
         if ok == 0 {
@@ -201,6 +204,9 @@ fn is_wof_backed(file: &fs::File) -> bool {
     use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_GET_EXTERNAL_BACKING};
     let mut out = [0u8; 64];
     let mut returned = 0u32;
+    let Ok(out_len) = u32::try_from(out.len()) else {
+        return false;
+    };
     // SAFETY: file owns a live handle and out is writable for the synchronous call.
     unsafe {
         DeviceIoControl(
@@ -209,7 +215,7 @@ fn is_wof_backed(file: &fs::File) -> bool {
             std::ptr::null(),
             0,
             out.as_mut_ptr().cast(),
-            out.len() as u32,
+            out_len,
             &mut returned,
             std::ptr::null_mut(),
         ) != 0
@@ -380,13 +386,16 @@ fn compress_peers_in_place(
                 },
             };
             let mut returned = 0u32;
+            let Ok(input_size) = u32::try_from(std::mem::size_of::<WofFileProviderInput>()) else {
+                return Ok(CompressFileOutcome::Skipped);
+            };
             // SAFETY: live handle and input struct live for the duration of the synchronous call.
             let ok = unsafe {
                 DeviceIoControl(
                     file.as_raw_handle(),
                     FSCTL_SET_EXTERNAL_BACKING,
                     std::ptr::from_ref(&input).cast(),
-                    std::mem::size_of::<WofFileProviderInput>() as u32,
+                    input_size,
                     std::ptr::null_mut(),
                     0,
                     &mut returned,
@@ -651,14 +660,31 @@ fn compress_peers_in_place(
                     return Ok(CompressFileOutcome::Skipped);
                 }
             }
+            let rollback_peers = |replaced: &[&PathBuf], orig: &Path| {
+                let pid = std::process::id();
+                for peer in replaced {
+                    let Some(peer_parent) = peer.parent() else {
+                        continue;
+                    };
+                    let seq = APFS_LINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let rb_link = peer_parent.join(format!(".dyrust-apfs-link-{pid}-{seq}"));
+                    if fs::hard_link(orig, &rb_link).is_ok() && fs::rename(&rb_link, peer).is_err()
+                    {
+                        let _ = fs::remove_file(&rb_link);
+                    }
+                }
+            };
+            let mut replaced_peers: Vec<&PathBuf> = Vec::new();
             if peers.len() > 1 {
                 for (idx, peer) in peers[1..].iter().enumerate() {
                     let Some(link_path) = temp_links.0[idx].as_deref() else {
+                        rollback_peers(&replaced_peers, path);
                         return Ok(CompressFileOutcome::Skipped);
                     };
                     match fs::rename(link_path, peer) {
                         Ok(()) => {
                             temp_links.0[idx] = None;
+                            replaced_peers.push(peer);
                         }
                         Err(err)
                             if matches!(
@@ -666,9 +692,13 @@ fn compress_peers_in_place(
                                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                             ) =>
                         {
+                            rollback_peers(&replaced_peers, path);
                             return Ok(CompressFileOutcome::Skipped);
                         }
-                        Err(err) => return Err(err.into()),
+                        Err(err) => {
+                            rollback_peers(&replaced_peers, path);
+                            return Err(err.into());
+                        }
                     }
                 }
             }
@@ -680,9 +710,13 @@ fn compress_peers_in_place(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                     ) =>
                 {
+                    rollback_peers(&replaced_peers, path);
                     Ok(CompressFileOutcome::Skipped)
                 }
-                Err(err) => Err(err.error.into()),
+                Err(err) => {
+                    rollback_peers(&replaced_peers, path);
+                    Err(err.error.into())
+                }
             }
         }
         CompressionBackend::None => {
