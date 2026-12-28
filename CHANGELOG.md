@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 - 2026-12-28
+
+- Record and verify exact workspace build-input provenance (`workspace-provenance.json` v2 with per-unit artifact/fingerprint SHA-256 `file_digests`, tracked input SHA-256 verification, and transitive workspace dependency digests); failed builds invalidate provenance and incomplete pre-build snapshots suppress fresh attribution.
+- Enforce unconditional SHA-256 verification on CAS restore and hot reuse, hash live source files before accepting `index.json` hits during default packing, and run full existing-blob verification under `DYRUST_VERIFY_PACK=1`.
+- Harden child registration and generation-guarded recovery, add transactional deferred `clean`, and quarantine unsafe seed/restore rollbacks with `seed-pending.json` and `restore-pending.json` (excluded from donor selection, packing, shared compression, live dedup, pool harvesting, and automatic eviction/reclamation) until strictly unscoped `dyrust clean` or `prune --all --apply`.
+- Add CAS and adoption durability barriers with identity-verified atomic no-replace publication (`fsync` directory barriers on Unix; `FILE_ATTRIBUTE_TEMPORARY` clear, `FlushFileBuffers`, and `MOVEFILE_WRITE_THROUGH` on Windows), plus ownership-checked staging and safe cleanup guards.
+- Introduce typed store reporting (`src/store/model.rs`), add deterministic parser and blob-decode fuzz tests (`src/fuzz_tests.rs`), pin release workflow builds to immutable tag commit SHAs, and add Cargo 1.91 boundary CI checks.
+- Split `src/fs_util.rs` into `src/fs_util/{mod,locks,reflink,atomic,remove,tests}.rs`, simplify redundant guards, deduplicate shared atomic/CLI/pack/compression/lock/seeding helpers, and decompose long functions across `auto`, `doctor`, `display`, and `setup`.
+- Fix `verify_pack_rehashes_source_replaced_with_same_size_and_mtime` to locate `.rmeta` artifacts recursively under `target/debug` for Cargo layout v2 compatibility.
+
 ## 0.4.0 - 2026-12-27
 
 - Add unchanged workspace crate instant seeding across sibling Git worktrees sharing repository lineage, `toolchain_key`, root manifests, and external `Cargo.lock` fingerprints (layout v1 and v2), using strict `.d`/`dep-*`/`CheckDepInfo` validation, Git tree hash fast path with a 2-second racy-clean margin and SHA-256 fallback, transitive dependency closure checks, and CoW/copy-only projection (no cross-slot hardlinks for mutable member outputs).

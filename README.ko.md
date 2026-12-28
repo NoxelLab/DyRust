@@ -215,7 +215,7 @@ cargo uninstall dyrust
 ## 문서
 
 - [스토리지 가이드](docs/storage.md) (모드, 프로파일 분리, 공유 풀, 백그라운드 압축, 스케줄러, 정책, OS 투명 압축 (NTFS / APFS / Btrfs))
-- [로드맵](docs/roadmap.md) (`v0.4.0` 구현 완료: 미변경 워크스페이스 크레이트 시딩, `CARGO_HOME` 투명 압축, 라이브 교차 저장소 중복 제거, `dyrust doctor` / 향후 계획: 원격 CAS 동기화 및 CI 양방향 시딩)
+- [로드맵](docs/roadmap.md) (`v0.4.0` 구현 완료: 미변경 워크스페이스 크레이트 시딩, `CARGO_HOME` 투명 압축, 라이브 교차 저장소 중복 제거, `dyrust doctor`; `v0.5.0` 구현 완료: provenance v2, SHA-256 복원/패킹 검증, 내구성/격리 강화, 퍼즈 테스트 / 향후 계획: 원격 CAS 동기화 및 CI 양방향 시딩)
 - [벤치마크](BENCHMARKS.md)
 - [기여 안내](CONTRIBUTING.md) · [보안](SECURITY.md) · [변경 기록](CHANGELOG.md)
 

@@ -215,7 +215,7 @@ cargo uninstall dyrust
 ## 文档
 
 - [存储管理指南](docs/storage.md)（模式、profile 拆分、共享池、后台压缩、定时任务、策略、OS 透明压缩（NTFS / APFS / Btrfs））
-- [路线图](docs/roadmap.md)（`v0.4.0` 已实现：未修改工作区 crate 预热、`CARGO_HOME` 透明压缩、在线跨仓库去重、`dyrust doctor` / 未来规划：远程 CAS 同步与 CI 双向预热）
+- [路线图](docs/roadmap.md)（`v0.4.0` 已实现：未修改工作区 crate 预热、`CARGO_HOME` 透明压缩、在线跨仓库去重、`dyrust doctor`；`v0.5.0` 已实现：provenance v2、SHA-256 恢复/打包校验、持久性/隔离加固、模糊测试 / 未来规划：远程 CAS 同步与 CI 双向预热）
 - [基准测试](BENCHMARKS.md)
 - [参与贡献](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [更新日志](CHANGELOG.md)
 

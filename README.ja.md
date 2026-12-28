@@ -215,7 +215,7 @@ cargo uninstall dyrust
 ## ドキュメント
 
 - [ストレージ管理ガイド](docs/storage.md)（モード、プロファイル分離、共有プール、非同期パック、定期実行、ポリシー、OS 透過圧縮（NTFS / APFS / Btrfs））
-- [ロードマップ](docs/roadmap.md)（`v0.4.0` 実装済み: ワークスペース未変更クレートシード・`CARGO_HOME` 透過圧縮・ライブ重複排除・`dyrust doctor` / 将来案: リモート CAS 同期・CI 双方向シード）
+- [ロードマップ](docs/roadmap.md)（`v0.4.0` 実装済み: ワークスペース未変更クレートシード・`CARGO_HOME` 透過圧縮・ライブ重複排除・`dyrust doctor`、`v0.5.0` 実装済み: provenance v2・SHA-256 復元/パック検証・永続化/隔離強化・ファズテスト / 将来案: リモート CAS 同期・CI 双方向シード）
 - [ベンチマーク](BENCHMARKS.md)
 - [コントリビューション](CONTRIBUTING.md) · [セキュリティ](SECURITY.md) · [変更履歴](CHANGELOG.md)
 

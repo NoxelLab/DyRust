@@ -1299,11 +1299,10 @@ fn verify_pack_rehashes_source_replaced_with_same_size_and_mtime() {
         .map(|e| e.path())
         .find(|p| p.is_dir())
         .unwrap();
-    let deps_dir = slot.join("target/debug/deps");
-    let target_file = fs::read_dir(&deps_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
+    let mut artifacts = Vec::new();
+    collect_crate_artifacts(&slot.join("target/debug"), "", &mut artifacts);
+    let target_file = artifacts
+        .into_iter()
         .find(|p| p.extension().and_then(|s| s.to_str()) == Some("rmeta"))
         .unwrap();
     let orig_bytes = fs::read(&target_file).unwrap();

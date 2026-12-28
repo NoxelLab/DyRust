@@ -215,7 +215,7 @@ cargo uninstall dyrust
 ## Documentation
 
 - [Storage guide](docs/storage.md) (modes, profiles, shared pool, background pack, scheduler, policies, OS transparent compression (NTFS / APFS / Btrfs))
-- [Roadmap](docs/roadmap.md) (`v0.4.0` implemented: unchanged workspace crate seeding, `CARGO_HOME` transparent compression, live cross-repo dedup, `dyrust doctor` / future: remote CAS sync & bidirectional CI seeding)
+- [Roadmap](docs/roadmap.md) (`v0.4.0` implemented: unchanged workspace crate seeding, `CARGO_HOME` transparent compression, live cross-repo dedup, `dyrust doctor`; `v0.5.0` implemented: provenance v2, SHA-256 restore/pack verification, durability/quarantine hardening, fuzzing / future: remote CAS sync & bidirectional CI seeding)
 - [Benchmarks](BENCHMARKS.md)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
