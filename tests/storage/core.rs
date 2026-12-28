@@ -16,7 +16,7 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
     fs::write(root.join("Cargo.toml"), manifest).unwrap();
     fs::write(
         root.join("src/main.rs"),
-        "use std::io::Read;\nfn main() { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); print!(\"PIPE:{s}\"); }\n",
+        "use std::io::Read;\nfn main() { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); println!(\"PIPE:{}\", s.trim_start_matches('\\u{feff}').trim()); }\n",
     )
     .unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_dyrust")).parent().unwrap();
@@ -39,7 +39,10 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
         cargo --version
         if ($LASTEXITCODE -ne 0) { exit 10 }
         $piped = 'hello-from-pipe' | cargo run --offline --quiet
-        if ($LASTEXITCODE -ne 0 -or !($piped -match 'PIPE:hello-from-pipe')) { exit 20 }
+        if ($LASTEXITCODE -ne 0 -or !(($piped -join "`n") -match 'PIPE:hello-from-pipe')) {
+            [Console]::Error.WriteLine("pipe check failed: ec=$LASTEXITCODE piped=[$($piped -join '|')]")
+            exit 20
+        }
         $flags = @('--offline', '--lib')
         cargo check $flags
         if ($LASTEXITCODE -ne 0) { exit 21 }
@@ -90,6 +93,7 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
         .args(args)
         .current_dir(root)
         .env("PATH", paths)
+        .env("CARGO_HOME", root.join("cargo-home"))
         .env("DYRUST_STORAGE_DIR", root.join("store"))
         .env("DYRUST_STORAGE_MODE", "auto")
         .env_remove("CARGO_BUILD_BUILD_DIR")

@@ -177,14 +177,12 @@ pub(crate) fn process_gone(pid: u32) -> bool {
     };
     // SAFETY: signal 0 only checks process existence.
     let rc = unsafe { libc::kill(p, 0) };
-    if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-        return true;
-    }
+    let missing = rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    if !missing && let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         return parse_linux_proc_stat_is_dead(&stat);
     }
-    false
+    missing
 }
 
 pub(crate) struct ParsedCargoCmd {
