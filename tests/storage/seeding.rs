@@ -710,6 +710,13 @@ fn workspace_seeding_reuses_unchanged_crates_without_hardlinks() {
         out
     };
 
+    let lockgen = Command::new("cargo")
+        .current_dir(&wt1)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
     run_dy(&wt1, &["check", "--offline"]);
     run_dy(&wt1, &["test", "--offline"]);
     let lock = fs::read(wt1.join("Cargo.lock")).unwrap();
@@ -868,6 +875,13 @@ fn workspace_seeding_zero_false_hits_gauntlet() {
     )
     .unwrap();
 
+    let lockgen = Command::new("cargo")
+        .current_dir(&base_wt)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
     run_dy(&base_wt, &[], &["check", "--offline"]);
     run_dy(&base_wt, &[], &["run", "--offline"]);
 
@@ -1122,4 +1136,406 @@ fn first_release_build_seeds_after_prior_debug_build() {
         &["build", "--release", "--offline", "--message-format=json"],
     );
     assert_eq!(json_msg_fresh(&rel2.stdout, "ext_dep"), Some(true));
+}
+
+#[test]
+fn workspace_seed_rejects_stale_donor_failed_build_and_partial_dep_rebuild() {
+    let base = tempfile::tempdir().unwrap();
+    let cargo_home = base.path().join("cargo_home");
+    fs::create_dir_all(&cargo_home).unwrap();
+
+    let make_ws = |dir: &Path, val: &str| {
+        fs::create_dir_all(dir.join("crates/core_lib/src")).unwrap();
+        fs::create_dir_all(dir.join("crates/app_lib/src")).unwrap();
+        fs::create_dir_all(dir.join("crates/app_bin/src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/app_lib\", \"crates/app_bin\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/core_lib/Cargo.toml"),
+            "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/core_lib/src/lib.rs"),
+            format!("pub fn msg() -> &'static str {{ \"{val}\" }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/app_lib/Cargo.toml"),
+            "[package]\nname = \"app_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/app_lib/src/lib.rs"),
+            "pub fn render() -> &'static str { core_lib::msg() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/app_bin/Cargo.toml"),
+            "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\napp_lib = { path = \"../app_lib\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/app_bin/src/main.rs"),
+            "fn main() { println!(\"{}\", app_lib::render()); }\n",
+        )
+        .unwrap();
+    };
+
+    let run_dy = |store: &Path, cwd: &Path, args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let probe = base.path().join("probe");
+    make_ws(&probe, "rev1");
+    if !cargo_supports_build_dir(&probe) {
+        return;
+    }
+
+    let assert_donor_prov = |store_dir: &Path, marker: &str| {
+        let slots_dir = store_dir.join("managed-v1/slots");
+        let mut checked = false;
+        for entry in fs::read_dir(&slots_dir).unwrap().flatten() {
+            let meta_path = entry.path().join("meta.json");
+            if let Ok(text) = fs::read_to_string(&meta_path)
+                && text.contains(marker)
+            {
+                let prov_text =
+                    fs::read_to_string(entry.path().join("workspace-provenance.json")).unwrap();
+                let prov: Value = serde_json::from_str(&prov_text).unwrap();
+                let members = prov["profiles"]["debug"]["members"].as_object().unwrap();
+                assert!(members.contains_key("core_lib"), "{marker}: {prov}");
+                assert!(members.contains_key("app_lib"), "{marker}: {prov}");
+                let app_units = members["app_lib"]["units"].as_object().unwrap();
+                assert!(!app_units.is_empty(), "{marker}: {prov}");
+                for unit in app_units.values() {
+                    let dep_digests = unit["dep_member_digests"].as_object().unwrap();
+                    assert!(dep_digests.contains_key("core_lib"), "{marker}: {prov}");
+                }
+                checked = true;
+            }
+        }
+        assert!(checked, "missing provenance for {marker}");
+    };
+
+    // 0. Positive control: matching donor with copied Cargo.lock seeds core_lib and app_lib fresh.
+    let store_ctrl = base.path().join("store_ctrl");
+    let donor_ctrl = base.path().join("donor_ctrl");
+    make_ws(&donor_ctrl, "rev1");
+    let lockgen = Command::new("cargo")
+        .current_dir(&donor_ctrl)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    let out = run_dy(&store_ctrl, &donor_ctrl, &["build", "--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_donor_prov(&store_ctrl, "donor_ctrl");
+    let rec_ctrl = base.path().join("rec_ctrl");
+    make_ws(&rec_ctrl, "rev1");
+    fs::copy(donor_ctrl.join("Cargo.lock"), rec_ctrl.join("Cargo.lock")).unwrap();
+    let ctrl_build = run_dy(
+        &store_ctrl,
+        &rec_ctrl,
+        &["build", "--offline", "--message-format=json"],
+    );
+    assert!(ctrl_build.status.success(), "{ctrl_build:?}");
+    assert_eq!(json_msg_fresh(&ctrl_build.stdout, "core_lib"), Some(true));
+    assert_eq!(json_msg_fresh(&ctrl_build.stdout, "app_lib"), Some(true));
+    let ctrl_run = run_dy(&store_ctrl, &rec_ctrl, &["run", "--offline"]);
+    assert!(ctrl_run.status.success(), "{ctrl_run:?}");
+    assert_eq!(String::from_utf8_lossy(&ctrl_run.stdout).trim(), "rev1");
+
+    // 1. Donor edited to rev2 without rebuilding must not seed recipient rev2.
+    let store_stale = base.path().join("store_stale");
+    let donor_stale = base.path().join("donor_stale");
+    make_ws(&donor_stale, "rev1");
+    let lockgen = Command::new("cargo")
+        .current_dir(&donor_stale)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    assert!(
+        run_dy(&store_stale, &donor_stale, &["build", "--offline"])
+            .status
+            .success()
+    );
+    assert_donor_prov(&store_stale, "donor_stale");
+    fs::write(
+        donor_stale.join("crates/core_lib/src/lib.rs"),
+        "pub fn msg() -> &'static str { \"rev2\" }\n",
+    )
+    .unwrap();
+    let rec_stale = base.path().join("rec_stale");
+    make_ws(&rec_stale, "rev2");
+    fs::copy(donor_stale.join("Cargo.lock"), rec_stale.join("Cargo.lock")).unwrap();
+    let stale_build = run_dy(
+        &store_stale,
+        &rec_stale,
+        &["build", "--offline", "--message-format=json"],
+    );
+    assert!(stale_build.status.success(), "{stale_build:?}");
+    assert_eq!(json_msg_fresh(&stale_build.stdout, "core_lib"), Some(false));
+    assert_eq!(json_msg_fresh(&stale_build.stdout, "app_lib"), Some(false));
+    let out = run_dy(&store_stale, &rec_stale, &["run", "--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rev2");
+
+    // 2. Partial donor rebuild (core_lib only) seeds core_lib rev2 but must not reuse stale app_lib.
+    let store_partial = base.path().join("store_partial");
+    let donor_partial = base.path().join("donor_partial");
+    make_ws(&donor_partial, "rev1");
+    let lockgen = Command::new("cargo")
+        .current_dir(&donor_partial)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    assert!(
+        run_dy(&store_partial, &donor_partial, &["build", "--offline"])
+            .status
+            .success()
+    );
+    assert_donor_prov(&store_partial, "donor_partial");
+    fs::write(
+        donor_partial.join("crates/core_lib/src/lib.rs"),
+        "pub fn msg() -> &'static str { \"rev2\" }\n",
+    )
+    .unwrap();
+    let core_only = run_dy(
+        &store_partial,
+        &donor_partial,
+        &["build", "-p", "core_lib", "--offline"],
+    );
+    assert!(core_only.status.success(), "{core_only:?}");
+    let rec_partial = base.path().join("rec_partial");
+    make_ws(&rec_partial, "rev2");
+    fs::copy(
+        donor_partial.join("Cargo.lock"),
+        rec_partial.join("Cargo.lock"),
+    )
+    .unwrap();
+    let partial_build = run_dy(
+        &store_partial,
+        &rec_partial,
+        &["build", "--offline", "--message-format=json"],
+    );
+    assert!(partial_build.status.success(), "{partial_build:?}");
+    assert_eq!(
+        json_msg_fresh(&partial_build.stdout, "core_lib"),
+        Some(true)
+    );
+    assert_eq!(
+        json_msg_fresh(&partial_build.stdout, "app_lib"),
+        Some(false)
+    );
+    assert_eq!(
+        json_msg_fresh(&partial_build.stdout, "app_bin"),
+        Some(false)
+    );
+    let out = run_dy(&store_partial, &rec_partial, &["run", "--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rev2");
+
+    // 3. Failed donor build followed by dep-only rebuild must not re-associate old app_lib.
+    let store_fail = base.path().join("store_fail");
+    let donor_fail = base.path().join("donor_fail");
+    make_ws(&donor_fail, "rev1");
+    let lockgen = Command::new("cargo")
+        .current_dir(&donor_fail)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+    assert!(
+        run_dy(&store_fail, &donor_fail, &["build", "--offline"])
+            .status
+            .success()
+    );
+    assert_donor_prov(&store_fail, "donor_fail");
+    fs::write(
+        donor_fail.join("crates/core_lib/src/lib.rs"),
+        "pub fn msg() -> &'static str { let broken: = ; \"bad\" }\n",
+    )
+    .unwrap();
+    let failed = run_dy(&store_fail, &donor_fail, &["build", "--offline"]);
+    assert!(!failed.status.success());
+    let slots_dir = store_fail.join("managed-v1/slots");
+    let mut found_donor_prov = false;
+    for entry in fs::read_dir(&slots_dir).unwrap().flatten() {
+        let meta_path = entry.path().join("meta.json");
+        if let Ok(text) = fs::read_to_string(&meta_path)
+            && text.contains("donor_fail")
+            && entry.path().join("workspace-provenance.json").exists()
+        {
+            found_donor_prov = true;
+        }
+    }
+    assert!(!found_donor_prov);
+
+    fs::write(
+        donor_fail.join("crates/core_lib/src/lib.rs"),
+        "pub fn msg() -> &'static str { \"rev2\" }\n",
+    )
+    .unwrap();
+    let dep_only = run_dy(
+        &store_fail,
+        &donor_fail,
+        &["build", "-p", "core_lib", "--offline"],
+    );
+    assert!(dep_only.status.success(), "{dep_only:?}");
+    let mut checked_dep_only_prov = false;
+    for entry in fs::read_dir(&slots_dir).unwrap().flatten() {
+        let meta_path = entry.path().join("meta.json");
+        if let Ok(text) = fs::read_to_string(&meta_path)
+            && text.contains("donor_fail")
+        {
+            let prov_text =
+                fs::read_to_string(entry.path().join("workspace-provenance.json")).unwrap();
+            let prov: Value = serde_json::from_str(&prov_text).unwrap();
+            let members = prov["profiles"]["debug"]["members"].as_object().unwrap();
+            assert!(members.contains_key("core_lib"), "{prov}");
+            assert!(!members.contains_key("app_lib"), "{prov}");
+            checked_dep_only_prov = true;
+        }
+    }
+    assert!(checked_dep_only_prov);
+    let rec_after_fail = base.path().join("rec_after_fail");
+    make_ws(&rec_after_fail, "rev2");
+    fs::copy(
+        donor_fail.join("Cargo.lock"),
+        rec_after_fail.join("Cargo.lock"),
+    )
+    .unwrap();
+    let after_fail_build = run_dy(
+        &store_fail,
+        &rec_after_fail,
+        &["build", "--offline", "--message-format=json"],
+    );
+    assert!(after_fail_build.status.success(), "{after_fail_build:?}");
+    assert_eq!(
+        json_msg_fresh(&after_fail_build.stdout, "core_lib"),
+        Some(true)
+    );
+    assert_eq!(
+        json_msg_fresh(&after_fail_build.stdout, "app_lib"),
+        Some(false)
+    );
+    assert_eq!(
+        json_msg_fresh(&after_fail_build.stdout, "app_bin"),
+        Some(false)
+    );
+    let out = run_dy(&store_fail, &rec_after_fail, &["run", "--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rev2");
+}
+
+#[test]
+fn partial_fingerprint_rollback_with_foreign_file_causes_cargo_rebuild() {
+    let base = tempfile::tempdir().unwrap();
+    let store = base.path().join("store");
+    let proj = base.path().join("ws");
+    fs::create_dir_all(proj.join("crates/core_lib/src")).unwrap();
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core_lib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("crates/core_lib/src/lib.rs"),
+        "pub fn val() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(&proj) {
+        return;
+    }
+
+    let run_dy = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(&proj)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let first = run_dy(&["build", "--offline", "--message-format=json"]);
+    assert!(first.status.success(), "{first:?}");
+    let slots_dir = store.join("managed-v1/slots");
+    let slot = fs::read_dir(&slots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let fp_root = slot.join("target/debug/.fingerprint");
+    let fp_dir = if fp_root.is_dir() {
+        fs::read_dir(&fp_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("core_lib-"))
+            })
+            .unwrap()
+    } else {
+        let pkg_dir = slot.join("target/debug/build/core_lib");
+        fs::read_dir(&pkg_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("fingerprint"))
+            .find(|p| p.is_dir())
+            .unwrap()
+    };
+    let foreign = fp_dir.join("foreign.txt");
+    fs::write(&foreign, b"preserve-me").unwrap();
+    for entry in fs::read_dir(&fp_dir).unwrap().flatten() {
+        if entry.file_name() != "foreign.txt" {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let second = run_dy(&["build", "--offline", "--message-format=json"]);
+    assert!(second.status.success(), "{second:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    let mut fresh = None;
+    for line in stdout.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
+            && v["reason"] == "compiler-artifact"
+            && v["target"]["name"] == "core_lib"
+        {
+            fresh = v["fresh"].as_bool();
+        }
+    }
+    assert_eq!(fresh, Some(false), "{stdout}");
+    assert_eq!(fs::read(&foreign).unwrap(), b"preserve-me");
 }

@@ -58,7 +58,10 @@ impl Store {
     }
 
     pub(crate) fn harvest_slot_to_pool(&self, slot: &Path, meta: &Meta) -> Result<bool> {
-        if self.policy.effective_pool_max_size() == 0 || meta.workspace_members.is_empty() {
+        if self.policy.effective_pool_max_size() == 0
+            || meta.workspace_members.is_empty()
+            || is_slot_quarantined(slot)
+        {
             return Ok(false);
         }
         let archive_path = slot.join("archive.json");
@@ -69,7 +72,7 @@ impl Store {
         self.harvest_archive_to_pool(&archive, meta)
     }
 
-    pub(super) fn prune_unreferenced_objects(
+    pub(crate) fn prune_unreferenced_objects(
         &self,
         slot: &Path,
         mut candidates: HashSet<String>,
@@ -99,62 +102,49 @@ impl Store {
             .into_iter()
             .map(|hash| self.objects.join(hash))
             .collect();
-        let _ = pack::parallel(&mut to_remove, pack::jobs(), |path| {
-            if ensure_regular(path).is_ok() {
-                let _ = fs::remove_file(path);
+        if let Err(err) = pack::parallel(&mut to_remove, pack::jobs(), |path| {
+            match ensure_regular(path) {
+                Ok(_) => {
+                    if let Err(err) = fs::remove_file(&*path)
+                        && err.kind() != io::ErrorKind::NotFound
+                    {
+                        crate::fs_util::debug_log(
+                            "gc",
+                            format!(
+                                "failed to remove unreferenced object {}: {err}",
+                                path.display()
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    crate::fs_util::debug_log(
+                        "gc",
+                        format!(
+                            "skipped unsafe unreferenced object {}: {err:#}",
+                            path.display()
+                        ),
+                    );
+                }
             }
             Ok(())
-        });
+        }) {
+            crate::fs_util::debug_log("gc", format!("parallel object cleanup failed: {err:#}"));
+        }
         Ok(())
     }
 
-    pub(crate) fn drop_archived_buckets(&self, slot: &Path, filter: &RestoreFilter) -> Result<()> {
-        let archive_path = slot.join("archive.json");
-        if !archive_path.try_exists()? {
+    #[cfg(test)]
+    pub(crate) fn drop_archived_buckets(
+        &self,
+        slot: &Path,
+        action: &auto::CleanAction,
+    ) -> Result<()> {
+        let candidates = drop_archived_buckets_local(slot, action)?;
+        if candidates.is_empty() {
             return Ok(());
         }
-        let mut archive = SlotArchive::read(slot)?;
-        let dropped: Vec<String> = archive
-            .buckets
-            .keys()
-            .filter(|k| k.as_str() != pack::ROOT_BUCKET && filter.matches(k))
-            .cloned()
-            .collect();
-        if dropped.is_empty() {
-            return Ok(());
-        }
-        let mut candidates = HashSet::new();
-        for name in &dropped {
-            if let Some(manifest) = archive.buckets.remove(name) {
-                for e in manifest.entries.values() {
-                    if !e.hash.is_empty() {
-                        candidates.insert(e.hash.clone());
-                    }
-                }
-            }
-        }
-        pack::remove_index_buckets(slot, &dropped);
-        if archive.buckets.is_empty() {
-            fs::remove_file(&archive_path)?;
-        } else {
-            write_json_atomic(&archive_path, &archive, true)?;
-        }
-        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
-    }
-
-    pub(crate) fn clear_archived_buckets(&self, slot: &Path) -> Result<()> {
-        let archive_path = slot.join("archive.json");
-        if !archive_path.try_exists()? {
-            return Ok(());
-        }
-        let candidates = SlotArchive::read(slot)?.all_hashes();
-        fs::remove_file(&archive_path)?;
-        let index = slot.join("index.json");
-        if index.try_exists()? {
-            ensure_regular(&index)?;
-            let _ = fs::remove_file(index);
-        }
-        self.prune_unreferenced_objects(slot, candidates, &archive_path, false)
+        self.prune_unreferenced_objects(slot, candidates, &slot.join("archive.json"), false)
     }
 
     #[cfg(test)]
@@ -247,6 +237,13 @@ impl Store {
         });
 
         if let Err(err) = pack::thaw_slot_with_hot(slot, &self.objects, filter, hot_ctx) {
+            if err.is::<pack::RestoreQuarantineError>()
+                || err.is::<pack::RestorePublishError>()
+                || is_slot_quarantined(slot)
+                || !err.chain().any(|c| c.is::<blob::BlobDecodeError>())
+            {
+                return Err(err);
+            }
             let mut damaged_buckets = Vec::new();
             let mut corrupt_hashes = HashSet::new();
             for bucket in &selected {
@@ -360,6 +357,11 @@ impl Store {
                 }
             }
         }
+        ensure!(
+            !is_slot_quarantined(slot),
+            "restore left slot quarantined at {}",
+            slot.display()
+        );
         Ok(candidates)
     }
 
@@ -429,9 +431,9 @@ impl Store {
         action: &str,
         state: &mut EvictState<'_>,
     ) -> Result<u64> {
-        state
-            .plans
-            .push(json!({"action": action, "path": slot.path, "bytes": slot.size}));
+        state.plans.push(
+            json!({"action": action, "path": slot.path.to_string_lossy(), "bytes": slot.size}),
+        );
         if state.apply {
             remove_slot(slot.path)?;
         }
@@ -469,4 +471,56 @@ impl Store {
         }
         Ok(reclaimed)
     }
+}
+
+pub(crate) fn drop_archived_buckets_local(
+    slot: &Path,
+    action: &auto::CleanAction,
+) -> Result<HashSet<String>> {
+    let archive_path = slot.join("archive.json");
+    if !archive_path.try_exists()? {
+        return Ok(HashSet::new());
+    }
+    let mut archive = SlotArchive::read(slot)?;
+    let dropped: Vec<String> = archive
+        .buckets
+        .keys()
+        .filter(|k| action.matches_bucket(k))
+        .cloned()
+        .collect();
+    if dropped.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut candidates = HashSet::new();
+    for name in &dropped {
+        if let Some(manifest) = archive.buckets.remove(name) {
+            for e in manifest.entries.values() {
+                if !e.hash.is_empty() {
+                    candidates.insert(e.hash.clone());
+                }
+            }
+        }
+    }
+    pack::remove_index_buckets(slot, &dropped);
+    if archive.buckets.is_empty() {
+        fs::remove_file(&archive_path)?;
+    } else {
+        write_json_atomic(&archive_path, &archive, true)?;
+    }
+    Ok(candidates)
+}
+
+pub(crate) fn clear_archived_buckets_local(slot: &Path) -> Result<HashSet<String>> {
+    let archive_path = slot.join("archive.json");
+    if !archive_path.try_exists()? {
+        return Ok(HashSet::new());
+    }
+    let candidates = SlotArchive::read(slot)?.all_hashes();
+    fs::remove_file(&archive_path)?;
+    let index = slot.join("index.json");
+    if index.try_exists()? {
+        ensure_regular(&index)?;
+        let _ = fs::remove_file(index);
+    }
+    Ok(candidates)
 }

@@ -67,6 +67,23 @@ pub(crate) fn identity(path: &Path, _: &Metadata) -> io::Result<Id> {
     identity_path(path)
 }
 
+#[cfg(windows)]
+pub(crate) fn identity_from_file(_: &Path, file: &fs::File) -> io::Result<Id> {
+    crate::fs_util::handle_file_id(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn identity_from_file(_: &Path, file: &fs::File) -> io::Result<Id> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn identity_from_file(path: &Path, _: &fs::File) -> io::Result<Id> {
+    Ok(path.to_owned())
+}
+
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn identity(path: &Path, _: &Metadata) -> io::Result<Id> {
     Ok(path.to_owned())

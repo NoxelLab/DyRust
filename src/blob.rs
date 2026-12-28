@@ -1,5 +1,5 @@
 use crate::fs_util::{
-    ensure_regular, open_blob_read, open_regular_read, persist_noclobber_with_retry,
+    is_plain_path, open_blob_read, open_regular_read, persist_noclobber_with_retry,
     preallocate_file, single_link, valid_key,
 };
 use anyhow::{Context, Result, ensure};
@@ -12,9 +12,76 @@ use zstd::stream::raw::{CParameter, DParameter, InBuffer, Operation, OutBuffer};
 const RAW: &[u8] = b"DyRaw01\0";
 const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 const TEMP: &str = ".dyrust-blob-";
+const TEMP_OWNER_SUFFIX: &str = ".owner";
+const BLOB_TEMP_OWNER_MAGIC: &str = "dyrust-blob-temp-v1";
 const SMALL_IO_BUF: usize = 16 * 1024;
 const LARGE_IO_BUF: usize = 128 * 1024;
 const ZSTD_CONTENT_CHECKSUM_FLAG: u8 = 0x04;
+
+#[derive(Debug)]
+pub(crate) struct BlobDecodeError(pub(crate) String);
+
+impl std::fmt::Display for BlobDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlobDecodeError {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BlobTempOwnerMarker {
+    owner: String,
+    name: String,
+    id: String,
+}
+
+struct BlobTempOwnerGuard(Option<(std::path::PathBuf, crate::scan::Id)>);
+
+impl Drop for BlobTempOwnerGuard {
+    fn drop(&mut self) {
+        if let Some((path, expected_id)) = self.0.take()
+            && open_regular_read(&path)
+                .ok()
+                .and_then(|f| crate::scan::identity_from_file(&path, &f).ok())
+                .as_ref()
+                == Some(&expected_id)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_owned_blob_temp(dir: &Path) -> Result<(tempfile::NamedTempFile, BlobTempOwnerGuard)> {
+    let temp = tempfile::Builder::new()
+        .prefix(TEMP)
+        .rand_bytes(12)
+        .tempfile_in(dir)?;
+    let temp_name = temp
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid blob temp name")?
+        .to_owned();
+    let temp_id = crate::scan::identity_from_file(temp.path(), temp.as_file())
+        .with_context(|| format!("read blob temp identity {:?}", temp.path()))?;
+    let owner_path = dir.join(format!("{temp_name}{TEMP_OWNER_SUFFIX}"));
+    let mut owner_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&owner_path)?;
+    let marker = BlobTempOwnerMarker {
+        owner: BLOB_TEMP_OWNER_MAGIC.to_owned(),
+        name: temp_name,
+        id: crate::fs_util::format_scan_id(&temp_id),
+    };
+    owner_file.write_all(&serde_json::to_vec(&marker)?)?;
+    owner_file.sync_all()?;
+    let receipt_id = crate::scan::identity_from_file(&owner_path, &owner_file)
+        .with_context(|| format!("read blob owner marker identity {owner_path:?}"))?;
+    drop(owner_file);
+    Ok((temp, BlobTempOwnerGuard(Some((owner_path, receipt_id)))))
+}
 
 pub(crate) struct RestoreScratch {
     decoder: zstd::stream::raw::Decoder<'static>,
@@ -57,14 +124,69 @@ impl PackScratch {
 pub(crate) fn cleanup_temps(dir: &Path) -> Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
-        if item
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_prefix(TEMP))
+        let fname = item.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(TEMP_OWNER_SUFFIX) else {
+            continue;
+        };
+        if !stem
+            .strip_prefix(TEMP)
             .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         {
-            ensure_regular(&item.path())?;
-            fs::remove_file(item.path())?;
+            continue;
+        }
+        let owner_path = item.path();
+        let Ok(owner_file) = open_regular_read(&owner_path) else {
+            continue;
+        };
+        let Ok(receipt_id) = crate::scan::identity_from_file(&owner_path, &owner_file) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if owner_file.take(4096).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let Ok(marker) = serde_json::from_slice::<BlobTempOwnerMarker>(&bytes) else {
+            continue;
+        };
+        if marker.owner != BLOB_TEMP_OWNER_MAGIC || marker.name != stem {
+            continue;
+        }
+        let target_path = dir.join(&marker.name);
+        let remove_owner = match target_path.symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Ok(meta) => {
+                if !is_plain_path(&target_path, &meta) || !meta.is_file() {
+                    true
+                } else {
+                    let target_id = open_regular_read(&target_path)
+                        .ok()
+                        .and_then(|f| crate::scan::identity_from_file(&target_path, &f).ok());
+                    match target_id {
+                        Some(id) if crate::fs_util::format_scan_id(&id) == marker.id => {
+                            match fs::remove_file(&target_path) {
+                                Ok(()) => true,
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                                Err(_) => false,
+                            }
+                        }
+                        Some(_) => true,
+                        None => false,
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if remove_owner
+            && open_regular_read(&owner_path)
+                .ok()
+                .and_then(|f| crate::scan::identity_from_file(&owner_path, &f).ok())
+                .as_ref()
+                == Some(&receipt_id)
+        {
+            let _ = fs::remove_file(&owner_path);
         }
     }
     Ok(())
@@ -77,7 +199,7 @@ pub(crate) fn digest(source: &Path, size: u64) -> Result<String> {
 
 #[cfg(test)]
 pub(crate) fn store(dir: &Path, source: &Path) -> Result<String> {
-    let size = ensure_regular(source)?.len();
+    let size = crate::fs_util::ensure_regular(source)?.len();
     publish_file(dir, source, size)
 }
 
@@ -173,10 +295,7 @@ pub(crate) fn publish_file_with_scratch(
         } else {
             false
         };
-        let mut temp = tempfile::Builder::new()
-            .prefix(TEMP)
-            .rand_bytes(12)
-            .tempfile_in(dir)?;
+        let (mut temp, _owner_guard) = create_owned_blob_temp(dir)?;
         let out = temp.as_file_mut();
         if use_zstd {
             out.write_all(&scratch.zstd_buf)?;
@@ -184,6 +303,7 @@ pub(crate) fn publish_file_with_scratch(
             out.write_all(RAW)?;
             out.write_all(data)?;
         }
+        out.sync_all()?;
         if !persist_noclobber_with_retry(temp, &path)
             .with_context(|| format!("publish {path:?}"))?
         {
@@ -192,10 +312,7 @@ pub(crate) fn publish_file_with_scratch(
         return Ok(key);
     }
 
-    let mut temp = tempfile::Builder::new()
-        .prefix(TEMP)
-        .rand_bytes(12)
-        .tempfile_in(dir)?;
+    let (mut temp, _owner_guard) = create_owned_blob_temp(dir)?;
     let out = temp.as_file_mut();
     scratch.encoder.reinit()?;
     scratch.encoder.set_pledged_src_size(Some(size))?;
@@ -258,6 +375,7 @@ pub(crate) fn publish_file_with_scratch(
             "source changed while packing {source:?}"
         );
     }
+    out.sync_all()?;
     if !persist_noclobber_with_retry(temp, &path).with_context(|| format!("publish {path:?}"))? {
         verify_existing_blob(dir, &key, size, verify_existing)?;
     }
@@ -279,7 +397,7 @@ pub(crate) fn publish(dir: &Path, source: &Path, key: &str, size: u64) -> Result
 #[cfg(test)]
 pub(crate) fn restore(dir: &Path, key: &str, size: u64, dest: &Path) -> Result<File> {
     let mut scratch = RestoreScratch::new()?;
-    restore_with_scratch(dir, key, size, dest, &mut scratch, true)
+    restore_with_scratch(dir, key, size, dest, &mut scratch)
 }
 
 pub(crate) fn restore_with_scratch(
@@ -288,13 +406,21 @@ pub(crate) fn restore_with_scratch(
     size: u64,
     dest: &Path,
     scratch: &mut RestoreScratch,
-    verify_sha256: bool,
 ) -> Result<File> {
     let mut file = File::create_new(dest)?;
+    let created_id = crate::scan::identity_from_file(dest, &file).ok();
     preallocate_file(&file, size);
-    if let Err(err) = decode_with_scratch(dir, key, size, &mut file, scratch, verify_sha256) {
+    if let Err(err) = decode_with_scratch(dir, key, size, &mut file, scratch) {
         drop(file);
-        let _ = fs::remove_file(dest);
+        if let Some(cid) = created_id
+            && open_regular_read(dest)
+                .ok()
+                .and_then(|f| crate::scan::identity_from_file(dest, &f).ok())
+                .as_ref()
+                == Some(&cid)
+        {
+            let _ = fs::remove_file(dest);
+        }
         return Err(err).with_context(|| format!("restore {dest:?}"));
     }
     Ok(file)
@@ -318,18 +444,23 @@ fn decode_with_scratch(
     size: u64,
     output: &mut impl Write,
     scratch: &mut RestoreScratch,
-    verify_sha256: bool,
 ) -> Result<()> {
-    ensure!(valid_key(key), "invalid blob key");
-    let (mut file, _blob_size) = open_blob_read(&dir.join(key))?;
-    let filled = fill_header(&mut file, &mut scratch.in_buf, RAW.len())?;
+    if !valid_key(key) {
+        return Err(BlobDecodeError("invalid blob key".to_owned()).into());
+    }
+    let (mut file, _blob_size) =
+        open_blob_read(&dir.join(key)).map_err(|err| BlobDecodeError(format!("{err:#}")))?;
+    let filled = fill_header(&mut file, &mut scratch.in_buf, RAW.len())
+        .map_err(|err| BlobDecodeError(format!("{err:#}")))?;
     let header = &scratch.in_buf[..filled];
     if header.starts_with(RAW) {
         let mut hasher = Sha256::new();
         let mut left = size;
         let prefilled = &scratch.in_buf[RAW.len()..filled];
         if !prefilled.is_empty() {
-            ensure!(prefilled.len() as u64 <= left, "file exceeds expected size");
+            if prefilled.len() as u64 > left {
+                return Err(BlobDecodeError("file exceeds expected size".to_owned()).into());
+            }
             hasher.update(prefilled);
             output.write_all(prefilled)?;
             left -= prefilled.len() as u64;
@@ -338,38 +469,45 @@ fn decode_with_scratch(
             let want = usize::try_from(left)
                 .unwrap_or(scratch.in_buf.len())
                 .min(scratch.in_buf.len());
-            let n = file.read(&mut scratch.in_buf[..want])?;
-            ensure!(n > 0, "unexpected eof in blob {key}");
+            let n = file
+                .read(&mut scratch.in_buf[..want])
+                .map_err(|err| BlobDecodeError(format!("{err:#}")))?;
+            if n == 0 {
+                return Err(BlobDecodeError(format!("unexpected eof in blob {key}")).into());
+            }
             hasher.update(&scratch.in_buf[..n]);
             output.write_all(&scratch.in_buf[..n])?;
             left -= n as u64;
         }
-        ensure!(
-            file.read(&mut scratch.in_buf[..1])? == 0,
-            "trailing data in blob {key}"
-        );
-        ensure!(
-            hex::encode(hasher.finalize()) == key,
-            "digest mismatch for blob {key}"
-        );
+        if file
+            .read(&mut scratch.in_buf[..1])
+            .map_err(|err| BlobDecodeError(format!("{err:#}")))?
+            != 0
+        {
+            return Err(BlobDecodeError(format!("trailing data in blob {key}")).into());
+        }
+        if hex::encode(hasher.finalize()) != key {
+            return Err(BlobDecodeError(format!("digest mismatch for blob {key}")).into());
+        }
         return Ok(());
     }
-    ensure!(
-        filled >= 5 && header.starts_with(ZSTD_MAGIC),
-        "unknown blob format {key}"
-    );
-    let has_checksum = (header[4] & ZSTD_CONTENT_CHECKSUM_FLAG) != 0;
-    let force_verify = std::env::var_os("DYRUST_VERIFY_RESTORE").is_some_and(|v| v == "1");
-    let must_hash = verify_sha256 || !has_checksum || force_verify;
-    scratch.decoder.reinit()?;
-    let mut hasher = must_hash.then(Sha256::new);
+    if filled < 5 || !header.starts_with(ZSTD_MAGIC) {
+        return Err(BlobDecodeError(format!("unknown blob format {key}")).into());
+    }
+    scratch
+        .decoder
+        .reinit()
+        .map_err(|err| BlobDecodeError(format!("{err:#}")))?;
+    let mut hasher = Sha256::new();
     let mut in_pos = 0usize;
     let mut in_len = filled;
     let mut total = 0u64;
     let mut finished = false;
     loop {
         if in_pos == in_len {
-            in_len = file.read(&mut scratch.in_buf)?;
+            in_len = file
+                .read(&mut scratch.in_buf)
+                .map_err(|err| BlobDecodeError(format!("{err:#}")))?;
             in_pos = 0;
         }
         let mut in_buf = InBuffer::around(&scratch.in_buf[in_pos..in_len]);
@@ -377,18 +515,18 @@ fn decode_with_scratch(
         let remaining = scratch
             .decoder
             .run(&mut in_buf, &mut out_buf)
-            .with_context(|| format!("decompress blob {key}"))?;
+            .map_err(|err| BlobDecodeError(format!("decompress blob {key}: {err:#}")))?;
         let read_now = in_buf.pos();
         let written = out_buf.pos();
         in_pos += read_now;
         if written > 0 {
             total = total
                 .checked_add(written as u64)
-                .context("file exceeds expected size")?;
-            ensure!(total <= size, "file exceeds expected size");
-            if let Some(h) = &mut hasher {
-                h.update(&scratch.out_buf[..written]);
+                .ok_or_else(|| BlobDecodeError("file exceeds expected size".to_owned()))?;
+            if total > size {
+                return Err(BlobDecodeError("file exceeds expected size".to_owned()).into());
             }
+            hasher.update(&scratch.out_buf[..written]);
             output.write_all(&scratch.out_buf[..written])?;
         }
         if remaining == 0 {
@@ -399,17 +537,22 @@ fn decode_with_scratch(
             break;
         }
     }
-    ensure!(finished, "incomplete zstd frame in blob {key}");
-    ensure!(total == size, "size mismatch for blob {key}");
-    ensure!(
-        in_pos == in_len && file.read(&mut scratch.in_buf[..1])? == 0,
-        "trailing data in blob {key}"
-    );
-    if let Some(h) = hasher {
-        ensure!(
-            hex::encode(h.finalize()) == key,
-            "digest mismatch for blob {key}"
-        );
+    if !finished {
+        return Err(BlobDecodeError(format!("incomplete zstd frame in blob {key}")).into());
+    }
+    if total != size {
+        return Err(BlobDecodeError(format!("size mismatch for blob {key}")).into());
+    }
+    if in_pos != in_len
+        || file
+            .read(&mut scratch.in_buf[..1])
+            .map_err(|err| BlobDecodeError(format!("{err:#}")))?
+            != 0
+    {
+        return Err(BlobDecodeError(format!("trailing data in blob {key}")).into());
+    }
+    if hex::encode(hasher.finalize()) != key {
+        return Err(BlobDecodeError(format!("digest mismatch for blob {key}")).into());
     }
     Ok(())
 }
@@ -430,10 +573,53 @@ pub(crate) fn quick_verify(dir: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type BlobLinkCountHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_BLOB_LINK_COUNT_HOOK: std::cell::RefCell<Option<(std::path::PathBuf, BlobLinkCountHook)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_blob_link_count_hook(path: &Path) {
+    let hook = AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
+        let mut cur = slot.borrow_mut();
+        let matches = cur.as_ref().is_some_and(|(want, _)| want == path);
+        if matches {
+            cur.take().map(|(_, f)| f)
+        } else {
+            None
+        }
+    });
+    if let Some(f) = hook {
+        f(path);
+    }
+}
+
+fn open_published_blob(dir: &Path, key: &str) -> Result<File> {
+    let path = dir.join(key);
+    let delays = [1u64, 2, 5, 10, 20, 40];
+    let mut file = open_regular_read(&path)?;
+    for attempt in 0..=delays.len() {
+        let nlink = crate::fs_util::file_link_count(&file)?;
+        #[cfg(test)]
+        after_blob_link_count_hook(&path);
+        match nlink {
+            1 => return Ok(file),
+            2 if attempt < delays.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(delays[attempt]));
+                file = open_regular_read(&path)?;
+            }
+            _ => anyhow::bail!("hard-linked blob {key}"),
+        }
+    }
+    anyhow::bail!("hard-linked blob {key}");
+}
+
 pub(crate) fn quick_verify_sized(dir: &Path, key: &str, expected_size: u64) -> Result<()> {
     ensure!(valid_key(key), "invalid blob key");
-    let mut file = open_regular_read(&dir.join(key))?;
-    ensure!(single_link(&file)?, "hard-linked blob {key}");
+    let mut file = open_published_blob(dir, key)?;
     let mut header = [0u8; 18];
     let read = fill_header(&mut file, &mut header, 18)?;
     let slice = &header[..read];
@@ -618,8 +804,7 @@ pub(crate) fn verify(dir: &Path, key: &str, size: u64) -> Result<()> {
 
 fn decode(dir: &Path, key: &str, size: u64, output: &mut impl Write) -> Result<()> {
     ensure!(valid_key(key), "invalid blob key");
-    let file = open_regular_read(&dir.join(key))?;
-    ensure!(single_link(&file)?, "hard-linked blob {key}");
+    let file = open_published_blob(dir, key)?;
     let mut reader = BufReader::with_capacity(if size >= 131_072 { 131_072 } else { 8192 }, file);
     let header = reader.fill_buf()?;
     let digest = if header.starts_with(RAW) {
@@ -740,13 +925,39 @@ mod tests {
     fn clean_only_owned_staging_files() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path();
-        let stale = dir.join(format!("{TEMP}123456789abc"));
+        let (owned_tmp, mut owned_guard) = create_owned_blob_temp(dir)?;
+        let owned_path = owned_tmp.path().to_owned();
+        let (f, mut tp) = owned_tmp.into_parts();
+        tp.disable_cleanup(true);
+        drop(f);
+        drop(tp);
+        owned_guard.0 = None;
+        let owner_path = dir.join(format!(
+            "{}{TEMP_OWNER_SUFFIX}",
+            owned_path.file_name().unwrap().to_string_lossy()
+        ));
+
+        let (swapped_tmp, mut swapped_guard) = create_owned_blob_temp(dir)?;
+        let swapped_path = swapped_tmp.path().to_owned();
+        let (sf, mut stp) = swapped_tmp.into_parts();
+        stp.disable_cleanup(true);
+        drop(sf);
+        drop(stp);
+        swapped_guard.0 = None;
+        let alt = dir.join("alt-keep");
+        fs::write(&alt, b"swapped")?;
+        fs::rename(&alt, &swapped_path)?;
+
+        let unmarked = dir.join(format!("{TEMP}123456789abc"));
         let other = dir.join(format!("{TEMP}other"));
-        fs::write(&stale, "partial")?;
+        fs::write(&unmarked, "unmarked")?;
         fs::write(&other, "keep")?;
         cleanup_temps(dir)?;
-        assert!(!stale.exists());
-        assert!(other.exists());
+        assert!(!owned_path.exists());
+        assert!(!owner_path.exists());
+        assert_eq!(fs::read(&swapped_path)?, b"swapped");
+        assert_eq!(fs::read(&unmarked)?, b"unmarked");
+        assert_eq!(fs::read(&other)?, b"keep");
         Ok(())
     }
 
@@ -931,7 +1142,7 @@ mod tests {
         let payload = vec![0x5Au8; 65_536];
         fs::write(&source, &payload)?;
         let zkey = store(dir, &source)?;
-        restore_with_scratch(dir, &zkey, payload.len() as u64, &dest, &mut scratch, false)?;
+        restore_with_scratch(dir, &zkey, payload.len() as u64, &dest, &mut scratch)?;
         assert_eq!(fs::read(&dest)?, payload);
         fs::remove_file(&dest)?;
 
@@ -942,13 +1153,24 @@ mod tests {
         let wrong_key = hex::encode(Sha256::digest(vec![0x11u8; payload.len()]));
         fs::write(dir.join(&wrong_key), &no_chk_bytes)?;
         assert!(
+            restore_with_scratch(dir, &wrong_key, payload.len() as u64, &dest, &mut scratch,)
+                .is_err()
+        );
+        assert!(!dest.exists());
+
+        let mut with_chk = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        with_chk.include_checksum(true)?;
+        with_chk.write_all(&payload)?;
+        let with_chk_bytes = with_chk.finish()?;
+        let wrong_chk_key = hex::encode(Sha256::digest(vec![0x22u8; payload.len()]));
+        fs::write(dir.join(&wrong_chk_key), &with_chk_bytes)?;
+        assert!(
             restore_with_scratch(
                 dir,
-                &wrong_key,
+                &wrong_chk_key,
                 payload.len() as u64,
                 &dest,
                 &mut scratch,
-                false,
             )
             .is_err()
         );
@@ -959,24 +1181,20 @@ mod tests {
         bad_zstd[last] ^= 0xFF;
         fs::write(dir.join(&zkey), &bad_zstd)?;
         assert!(
-            restore_with_scratch(dir, &zkey, payload.len() as u64, &dest, &mut scratch, false)
-                .is_err()
+            restore_with_scratch(dir, &zkey, payload.len() as u64, &dest, &mut scratch).is_err()
         );
         assert!(!dest.exists());
 
         let small = b"tiny-raw".to_vec();
         fs::write(&source, &small)?;
         let rkey = store(dir, &source)?;
-        restore_with_scratch(dir, &rkey, small.len() as u64, &dest, &mut scratch, false)?;
+        restore_with_scratch(dir, &rkey, small.len() as u64, &dest, &mut scratch)?;
         assert_eq!(fs::read(&dest)?, small);
         fs::remove_file(&dest)?;
         let mut bad_raw = fs::read(dir.join(&rkey))?;
         bad_raw[RAW.len()] ^= 1;
         fs::write(dir.join(&rkey), &bad_raw)?;
-        assert!(
-            restore_with_scratch(dir, &rkey, small.len() as u64, &dest, &mut scratch, false)
-                .is_err()
-        );
+        assert!(restore_with_scratch(dir, &rkey, small.len() as u64, &dest, &mut scratch).is_err());
         Ok(())
     }
 
@@ -1014,7 +1232,7 @@ mod tests {
             quick_verify_sized(dir, &key, size)?;
             let dup = publish_file_with_scratch(dir, &source, size, &mut pack_scratch, false)?;
             assert_eq!(dup, key);
-            restore_with_scratch(dir, &key, size, &dest, &mut restore_scratch, false)?;
+            restore_with_scratch(dir, &key, size, &dest, &mut restore_scratch)?;
             assert_eq!(fs::read(&dest)?, *data);
             fs::remove_file(&dest)?;
         }
@@ -1045,6 +1263,203 @@ mod tests {
         let header_only_key = hex::encode(Sha256::digest(b"header-only-zstd"));
         fs::write(dir.join(&header_only_key), &raw_blob[..14])?;
         assert!(quick_verify_sized(dir, &header_only_key, zstd_data.len() as u64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_duplicate_blob_publication_succeeds_without_hardlink_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let src = dir.join("source.bin");
+        let threads = 8usize;
+        let rounds = 20usize;
+        for round in 0..rounds {
+            let payload: Vec<u8> = (0..(16 * 1024))
+                .map(|i| u8::try_from((i + round * 31) % 251).unwrap())
+                .collect();
+            fs::write(&src, &payload)?;
+            let size = payload.len() as u64;
+            let expected_key = hex::encode(Sha256::digest(&payload));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+            let results: Vec<Result<String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let b = barrier.clone();
+                    let s = &src;
+                    handles.push(scope.spawn(move || {
+                        let mut scratch = PackScratch::new()?;
+                        b.wait();
+                        publish_file_with_scratch(dir, s, size, &mut scratch, true)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("concurrent publisher panicked"))?
+                    })
+                    .collect()
+            });
+            for res in results {
+                assert_eq!(res?, expected_key);
+            }
+            verify(dir, &expected_key, size)?;
+            assert!(single_link(&open_regular_read(&dir.join(&expected_key))?)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_duplicate_blob_publication_succeeds_under_hardlink_fallback() -> Result<()> {
+        struct FallbackGuard(bool);
+        impl Drop for FallbackGuard {
+            fn drop(&mut self) {
+                crate::fs_util::set_force_unix_noclobber_fallback(self.0);
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let src = dir.join("source.bin");
+        let threads = 8usize;
+        let rounds = 20usize;
+        for round in 0..rounds {
+            let payload: Vec<u8> = (0..(16 * 1024))
+                .map(|i| u8::try_from((i + round * 37) % 251).unwrap())
+                .collect();
+            fs::write(&src, &payload)?;
+            let size = payload.len() as u64;
+            let expected_key = hex::encode(Sha256::digest(&payload));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+            let results: Vec<Result<String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let b = barrier.clone();
+                    let s = &src;
+                    handles.push(scope.spawn(move || {
+                        let _fb =
+                            FallbackGuard(crate::fs_util::set_force_unix_noclobber_fallback(true));
+                        let mut scratch = PackScratch::new()?;
+                        b.wait();
+                        publish_file_with_scratch(dir, s, size, &mut scratch, true)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            anyhow::anyhow!("concurrent fallback publisher panicked")
+                        })?
+                    })
+                    .collect()
+            });
+            for res in results {
+                assert_eq!(res?, expected_key);
+            }
+            verify(dir, &expected_key, size)?;
+            assert!(single_link(&open_regular_read(&dir.join(&expected_key))?)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_published_blob_accepts_transient_link_completing_between_observations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let payload = b"transient-link-blob".to_vec();
+        let src = dir.join("src");
+        fs::write(&src, &payload)?;
+        let key = store(dir, &src)?;
+        let blob_path = dir.join(&key);
+        let temp_link = dir.join("temp-link");
+        fs::hard_link(&blob_path, &temp_link)?;
+
+        let link_copy = temp_link.clone();
+        AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                blob_path.clone(),
+                Box::new(move |_| {
+                    let _ = fs::remove_file(&link_copy);
+                }),
+            ));
+        });
+        verify(dir, &key, payload.len() as u64)?;
+        assert!(!temp_link.exists());
+
+        fs::hard_link(&blob_path, &temp_link)?;
+        let link_copy2 = temp_link.clone();
+        AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                blob_path.clone(),
+                Box::new(move |_| {
+                    let _ = fs::remove_file(&link_copy2);
+                }),
+            ));
+        });
+        quick_verify_sized(dir, &key, payload.len() as u64)?;
+        assert!(!temp_link.exists());
+
+        fs::hard_link(&blob_path, &temp_link)?;
+        assert!(verify(dir, &key, payload.len() as u64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_temps_retains_owner_receipt_on_delete_failure_and_retries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let temp_name = format!("{TEMP}111111222222");
+        let temp_path = dir.join(&temp_name);
+        let owner_path = dir.join(format!("{temp_name}{TEMP_OWNER_SUFFIX}"));
+        fs::write(&temp_path, b"temp-blob")?;
+        let temp_id = {
+            let f = open_regular_read(&temp_path)?;
+            crate::scan::identity_from_file(&temp_path, &f)?
+        };
+        let marker = BlobTempOwnerMarker {
+            owner: BLOB_TEMP_OWNER_MAGIC.to_owned(),
+            name: temp_name,
+            id: crate::fs_util::format_scan_id(&temp_id),
+        };
+        fs::write(&owner_path, serde_json::to_vec(&marker)?)?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&temp_path)?;
+            cleanup_temps(dir)?;
+            assert!(temp_path.is_file());
+            assert!(owner_path.is_file());
+            drop(locked);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(dir)?.permissions().mode();
+            let mut ro_perms = fs::metadata(dir)?.permissions();
+            ro_perms.set_mode(0o555);
+            fs::set_permissions(dir, ro_perms)?;
+            let can_unlink = fs::remove_file(&temp_path).is_ok();
+            if can_unlink {
+                let mut restore = fs::metadata(dir)?.permissions();
+                restore.set_mode(orig_mode);
+                fs::set_permissions(dir, restore)?;
+                return Ok(());
+            }
+            cleanup_temps(dir)?;
+            assert!(temp_path.is_file());
+            assert!(owner_path.is_file());
+            let mut restore = fs::metadata(dir)?.permissions();
+            restore.set_mode(orig_mode);
+            fs::set_permissions(dir, restore)?;
+        }
+
+        cleanup_temps(dir)?;
+        assert!(!temp_path.exists());
+        assert!(!owner_path.exists());
         Ok(())
     }
 }

@@ -122,13 +122,31 @@ fn restore_drops_expired_incremental_bucket_without_decompressing() -> Result<()
 #[test]
 fn cleanup_slot_temps_and_remove_slot_leave_no_residues() -> Result<()> {
     let (_temp, store) = temp_store()?;
-    let stale = store.slots.join(format!("{SLOT_STAGING}123456789abc"));
+    let mut owned = slot_staging_dir(&store.slots)?;
+    let stale = owned.path().to_owned();
+    write_json(&stale.join("meta.json"), &serde_json::json!({}))?;
+    owned.record_owned_file("meta.json")?;
+    owned.disarm();
+    let unmarked = store.slots.join(format!("{SLOT_STAGING}123456789abc"));
+    fs::create_dir(&unmarked)?;
+    fs::write(unmarked.join("keep"), b"unmarked")?;
+    let wrong_owner = store.slots.join(format!("{SLOT_STAGING}abcdef123456"));
+    fs::create_dir(&wrong_owner)?;
+    fs::write(wrong_owner.join("keep"), b"wrong-id")?;
+    write_json(
+        &wrong_owner.join(SLOT_STAGING_OWNER_FILE),
+        &serde_json::json!({
+            "owner": "dyrust-slot-staging-v1",
+            "name": wrong_owner.file_name().unwrap().to_string_lossy(),
+            "id": "0:0",
+        }),
+    )?;
     let keep = store.slots.join("other-dir");
-    fs::create_dir_all(stale.join("target"))?;
-    fs::write(stale.join("meta.json"), b"{}")?;
     fs::create_dir(&keep)?;
     cleanup_slot_temps(&store.slots)?;
     assert!(!stale.exists());
+    assert_eq!(fs::read(unmarked.join("keep"))?, b"unmarked");
+    assert_eq!(fs::read(wrong_owner.join("keep"))?, b"wrong-id");
     assert!(keep.is_dir());
 
     let meta = Meta::new(
@@ -144,10 +162,18 @@ fn cleanup_slot_temps_and_remove_slot_leave_no_residues() -> Result<()> {
     remove_slot(&slot)?;
     assert!(!slot.exists());
     assert!(store.inventories()?.is_empty());
-    assert!(
-        fs::read_dir(&store.slots)?
-            .filter_map(Result::ok)
-            .all(|e| e.file_name() == "other-dir")
+    let mut left: Vec<String> = fs::read_dir(&store.slots)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec![
+            format!("{SLOT_STAGING}123456789abc"),
+            format!("{SLOT_STAGING}abcdef123456"),
+            "other-dir".to_owned(),
+        ]
     );
     Ok(())
 }
@@ -178,15 +204,11 @@ fn drop_archived_buckets_removes_only_matching_buckets_and_unreferenced_blobs() 
         .clone();
     let debug_hash = before.buckets["debug"].entries["deps/a.rlib"].hash.clone();
 
-    let filter = RestoreFilter::Profiles {
+    let action = auto::CleanAction::DropBuckets {
         profile: Some("release".into()),
-        target_triples: Vec::new(),
-        include_doc: false,
-        include_incremental: true,
-        include_debuginfo: true,
-        include_host_for_targets: true,
+        doc: false,
     };
-    store.drop_archived_buckets(&slot, &filter)?;
+    store.drop_archived_buckets(&slot, &action)?;
 
     let after = SlotArchive::read(&slot)?;
     assert!(!after.buckets.contains_key("release"));
@@ -270,6 +292,107 @@ fn recover_protects_running_slot_when_child_json_missing_and_target_locked() -> 
 
     meta.recover(&slot)?;
     assert!(meta.running);
+    Ok(())
+}
+
+#[test]
+fn recover_does_not_overwrite_newer_completed_meta() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut stale = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    stale.running = true;
+    stale.recoverable = true;
+    stale.generation = 1;
+    stale.builds = 1;
+    stale.bytes = 10;
+
+    let slot = store.slots.join(stale.id()?);
+    fs::create_dir_all(slot.join("target"))?;
+    fs::write(slot.join("lease.lock"), b"")?;
+
+    let mut completed = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    completed.running = false;
+    completed.recoverable = true;
+    completed.generation = 1;
+    completed.builds = 2;
+    completed.bytes = 999;
+    write_json(&slot.join("meta.json"), &completed)?;
+
+    stale.recover(&slot)?;
+    let persisted: Meta = read_json(&slot.join("meta.json"))?;
+    assert!(!persisted.running);
+    assert_eq!(persisted.builds, 2);
+    assert_eq!(persisted.bytes, 999);
+    assert_eq!(stale.builds, 2);
+    assert_eq!(stale.bytes, 999);
+    Ok(())
+}
+
+#[test]
+fn recover_ignores_stale_snapshot_from_older_generation() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut old = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    old.running = true;
+    old.recoverable = true;
+    old.generation = 1;
+
+    let slot = store.slots.join(old.id()?);
+    fs::create_dir_all(slot.join("target"))?;
+    fs::write(slot.join("lease.lock"), b"")?;
+
+    let mut newer = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    newer.running = true;
+    newer.recoverable = true;
+    newer.generation = 2;
+    newer.builds = 5;
+    write_json(&slot.join("meta.json"), &newer)?;
+
+    old.recover(&slot)?;
+    let persisted: Meta = read_json(&slot.join("meta.json"))?;
+    assert!(persisted.running);
+    assert_eq!(persisted.generation, 2);
+    assert_eq!(persisted.builds, 5);
+    assert_eq!(old.generation, 2);
+    Ok(())
+}
+
+#[test]
+fn recover_skips_unregistered_slot_with_recoverable_false() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.running = true;
+    meta.recoverable = false;
+    meta.generation = 1;
+
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target"))?;
+    fs::write(slot.join("lease.lock"), b"")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    assert!(!meta.is_stale_running(&slot));
+    meta.recover(&slot)?;
+    let persisted: Meta = read_json(&slot.join("meta.json"))?;
+    assert!(persisted.running);
+    assert!(!persisted.recoverable);
     Ok(())
 }
 
@@ -1272,5 +1395,1090 @@ fn maintain_preserves_protected_incremental_when_external_quarantine_satisfies_m
     assert!(!q_dir.exists());
     assert!(inc_file.is_file());
     assert!(external.is_file());
+    Ok(())
+}
+
+#[test]
+fn open_with_deadline_returns_busy_when_store_lock_is_held() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lock_path = temp.path().join(".dyrust-storage.lock");
+    let _held = open_lock(&lock_path)?;
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(80);
+    let err = match Store::acquire_store_lock(&lock_path, Some(deadline)) {
+        Ok(_) => anyhow::bail!("expected Busy error while store lock is held"),
+        Err(err) => err,
+    };
+    assert!(err.is::<auto::Busy>(), "unexpected error: {err:#}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    Ok(())
+}
+
+#[test]
+fn lease_begin_restores_idle_meta_when_slot_sync_fails() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store_dir = temp.path().join("store");
+    let proj = temp.path().join("proj");
+    fs::create_dir_all(&store_dir)?;
+    fs::create_dir_all(&proj)?;
+    let store = Store::temp_at(store_dir.clone())?;
+    let target_dir = proj.join("target").to_string_lossy().into_owned();
+    let meta = Meta::new(proj.clone(), target_dir.clone(), "default".into());
+    let slot_path = store.slots.join(meta.id()?);
+    fs::create_dir_all(&slot_path)?;
+    write_json(&slot_path.join("meta.json"), &meta)?;
+
+    let req = |s: Store| crate::lease::LeaseRequest {
+        store: s,
+        project: proj.clone(),
+        target_dir: target_dir.clone(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::Profiles {
+            profile: Some("debug".into()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: false,
+            include_debuginfo: false,
+            include_host_for_targets: false,
+        },
+        clean_action: auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    };
+
+    {
+        let _guard = crate::fs_util::fail_sync_dir_on(slot_path.clone());
+        assert!(crate::lease::Lease::begin(req(store)).is_err());
+    }
+    let after: Meta = read_json(&slot_path.join("meta.json"))?;
+    assert!(!after.running);
+    assert!(after.recoverable);
+
+    let store2 = Store::temp_at(store_dir)?;
+    let lease = crate::lease::Lease::begin(req(store2))?;
+    lease.abort()?;
+    Ok(())
+}
+
+#[test]
+fn lease_begin_skips_gc_without_stranding_slot_when_thread_spawn_fails() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store_dir = temp.path().join("store");
+    let proj = temp.path().join("proj");
+    fs::create_dir_all(&store_dir)?;
+    fs::create_dir_all(&proj)?;
+    let mut store = Store::temp_at(store_dir)?;
+    store.policy.incremental_days = Some(0);
+    let target_dir = proj.join("target").to_string_lossy().into_owned();
+    let mut meta = Meta::new(proj.clone(), target_dir.clone(), "default".into());
+    meta.last_used = 0;
+    let slot_path = store.slots.join(meta.id()?);
+    fs::create_dir_all(&slot_path)?;
+    write_json(&slot_path.join("meta.json"), &meta)?;
+
+    let mut archive = SlotArchive::empty();
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "state".into(),
+        pack::Entry {
+            link: None,
+            hash: "5".repeat(64),
+            size: 16,
+            mtime: std::time::Duration::from_secs(1),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    archive.buckets.insert(
+        "debug@incremental".into(),
+        pack::BucketManifest {
+            logical_bytes: 16,
+            entries,
+        },
+    );
+    archive.buckets.insert(
+        "release".into(),
+        pack::BucketManifest {
+            logical_bytes: 16,
+            entries: BTreeMap::from([(
+                "deps/libkeep.rlib".into(),
+                pack::Entry {
+                    link: None,
+                    hash: "6".repeat(64),
+                    size: 16,
+                    mtime: std::time::Duration::from_secs(1),
+                    #[cfg(unix)]
+                    mode: 0o644,
+                },
+            )]),
+        },
+    );
+    write_json(&slot_path.join("archive.json"), &archive)?;
+    let obj_path = store.objects.join("5".repeat(64));
+    fs::write(&obj_path, b"placeholder-blob")?;
+
+    let _guard = crate::lease::fail_gc_spawn_once();
+    let lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store,
+        project: proj,
+        target_dir,
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::Profiles {
+            profile: Some("debug".into()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: false,
+            include_debuginfo: false,
+            include_host_for_targets: false,
+        },
+        clean_action: auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    lease.abort()?;
+    let after: Meta = read_json(&slot_path.join("meta.json"))?;
+    assert!(!after.running);
+    assert!(after.recoverable);
+    assert!(obj_path.is_file());
+    Ok(())
+}
+
+#[test]
+fn open_at_base_rollback_preserves_swapped_root_and_unexpected_files() -> Result<()> {
+    let temp1 = tempfile::tempdir()?;
+    let base1 = temp1.path().join("base1");
+    let root1 = base1.join("managed-v1");
+    let moved1 = temp1.path().join("moved-root1");
+    let swap1 = temp1.path().join("swap-root1");
+    fs::create_dir(&swap1)?;
+    fs::write(swap1.join("foreign.txt"), b"keep-swapped-root")?;
+    AFTER_STORE_INIT_MARKER_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((
+            root1.clone(),
+            Box::new(move |r: &Path, _| {
+                let _ = fs::rename(r, &moved1);
+                let _ = fs::rename(&swap1, r);
+            }),
+        ));
+    });
+    let _fail1 = crate::fs_util::fail_sync_dir_on(base1.clone());
+    assert!(Store::open_at_base(base1).is_err());
+    assert_eq!(fs::read(root1.join("foreign.txt"))?, b"keep-swapped-root");
+
+    let temp2 = tempfile::tempdir()?;
+    let base2 = temp2.path().join("base2");
+    let root2 = base2.join("managed-v1");
+    AFTER_STORE_INIT_MARKER_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((
+            root2.clone(),
+            Box::new(|r: &Path, _| {
+                let _ = fs::write(r.join("unexpected.txt"), b"keep-unexpected-file");
+            }),
+        ));
+    });
+    let _fail2 = crate::fs_util::fail_sync_dir_on(base2.clone());
+    assert!(Store::open_at_base(base2).is_err());
+    assert!(!root2.join("owner").exists());
+    assert_eq!(
+        fs::read(root2.join("unexpected.txt"))?,
+        b"keep-unexpected-file"
+    );
+    Ok(())
+}
+
+#[test]
+fn cleanup_slot_temps_preserves_staging_dir_with_unknown_entries() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut owned_file = slot_staging_dir(&store.slots)?;
+    let file_dir = owned_file.path().to_owned();
+    let marker_file = file_dir.join("meta.json");
+    write_json(&marker_file, &serde_json::json!({"ok": true}))?;
+    owned_file.record_owned_file("meta.json")?;
+    let unknown_file = file_dir.join("foreign.txt");
+    fs::write(&unknown_file, b"keep-foreign-file")?;
+    drop(owned_file);
+    assert_eq!(fs::read(&unknown_file)?, b"keep-foreign-file");
+    cleanup_slot_temps(&store.slots)?;
+    assert_eq!(fs::read(&unknown_file)?, b"keep-foreign-file");
+
+    let mut owned_sub = slot_staging_dir(&store.slots)?;
+    let sub_dir = owned_sub.path().to_owned();
+    let nested = sub_dir.join("unexpected-dir");
+    fs::create_dir(&nested)?;
+    let nested_file = nested.join("keep.bin");
+    fs::write(&nested_file, b"keep-nested")?;
+    owned_sub.disarm();
+    cleanup_slot_temps(&store.slots)?;
+    assert_eq!(fs::read(&nested_file)?, b"keep-nested");
+    Ok(())
+}
+
+#[test]
+fn slot_staging_refuses_to_overwrite_replaced_owner_marker() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let mut staged = slot_staging_dir(&store.slots)?;
+    let dir = staged.path().to_owned();
+    let marker = dir.join(SLOT_STAGING_OWNER_FILE);
+    let swap = store.root.join("replaced-owner");
+    fs::write(&swap, b"{\"owner\":\"foreign\"}")?;
+    fs::rename(&swap, &marker)?;
+    fs::write(dir.join("meta.json"), b"{}")?;
+    assert!(staged.record_owned_file("meta.json").is_err());
+    drop(staged);
+    assert_eq!(fs::read(&marker)?, b"{\"owner\":\"foreign\"}");
+    Ok(())
+}
+
+#[test]
+fn lease_begin_rejects_unexpected_staging_entry() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base)?;
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&target)?;
+    let expected_slot = store.slots.join(
+        Meta::new(
+            proj.clone(),
+            target.to_string_lossy().into_owned(),
+            "default".into(),
+        )
+        .id()?,
+    );
+    let foreign_path = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let fp = foreign_path.clone();
+    crate::lease::set_before_lease_staging_publish_hook(
+        proj.clone(),
+        Box::new(move |staged_path| {
+            let foreign = staged_path.join("unexpected.txt");
+            let _ = fs::write(&foreign, b"keep-lease-foreign");
+            *fp.borrow_mut() = Some(foreign);
+        }),
+    );
+    let res = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store,
+        project: proj,
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: crate::auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    });
+    assert!(res.is_err());
+    assert!(!expected_slot.exists());
+    let foreign = foreign_path.borrow_mut().take().unwrap();
+    assert_eq!(fs::read(&foreign)?, b"keep-lease-foreign");
+    Ok(())
+}
+
+#[test]
+fn remove_slot_preserves_unexpected_file_across_error_and_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base.clone())?;
+    let meta = Meta::new(
+        store.root.join("proj"),
+        store
+            .root
+            .join("proj/target")
+            .to_string_lossy()
+            .into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(slot.join("target/debug"))?;
+    fs::write(slot.join("target/debug/a.bin"), b"orig")?;
+    let foreign_path = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let fp = foreign_path.clone();
+    meta::set_before_remove_slot_delete_hook(
+        store.slots.clone(),
+        Box::new(move |moved| {
+            let foreign = moved.join("unexpected.txt");
+            let _ = fs::write(&foreign, b"keep-remove-foreign");
+            *fp.borrow_mut() = Some(foreign);
+        }),
+    );
+    assert!(remove_slot(&slot).is_err());
+    let foreign = foreign_path.borrow_mut().take().unwrap();
+    assert_eq!(fs::read(&foreign)?, b"keep-remove-foreign");
+    drop(store);
+    let _reopened = Store::open_at_base(base)?;
+    assert_eq!(fs::read(&foreign)?, b"keep-remove-foreign");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn uninitialized_managed_report_handles_non_utf8_root() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let bad_root = PathBuf::from(OsStr::from_bytes(b"/tmp/dyrust-\xff"));
+    let report = uninitialized_managed_report(&bad_root);
+    assert!(report["root"].is_string());
+}
+
+#[test]
+fn lease_begin_persists_unsafe_seed_rollback_and_blocks_second_lease() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base.clone())?;
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&proj)?;
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"proj\"\n")?;
+    fs::write(proj.join("Cargo.lock"), "version = 3\n")?;
+    let expected_slot = store.slots.join(
+        Meta::new(
+            proj.clone(),
+            target.to_string_lossy().into_owned(),
+            "default".into(),
+        )
+        .id()?,
+    );
+    crate::seed::set_fail_seed_slot_unsafe_once(true);
+    let first = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store,
+        project: proj.clone(),
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::Profiles {
+            profile: Some("debug".into()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: false,
+            include_debuginfo: false,
+            include_host_for_targets: false,
+        },
+        clean_action: crate::auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    });
+    let _ = crate::seed::set_fail_seed_slot_unsafe_once(false);
+    assert!(first.is_err());
+    assert!(expected_slot.join("seed-pending.json").is_file());
+
+    let store2 = Store::open_at_base(base)?;
+    let second = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store2,
+        project: proj,
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::Profiles {
+            profile: Some("debug".into()),
+            target_triples: Vec::new(),
+            include_doc: false,
+            include_incremental: false,
+            include_debuginfo: false,
+            include_host_for_targets: false,
+        },
+        clean_action: crate::auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    });
+    assert!(second.is_err());
+    assert!(expected_slot.join("seed-pending.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base.clone())?;
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&proj)?;
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"proj\"\n")?;
+    let mut meta = Meta::new(
+        proj.clone(),
+        target.to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.builds = 1;
+    meta.running = false;
+    meta.last_used = 0;
+    meta.workspace_members = vec!["proj".into()];
+    let slot = store.slots.join(meta.id()?);
+    let release_deps = slot.join("target/doc");
+    fs::create_dir_all(&release_deps)?;
+    fs::write(release_deps.join("index.html"), b"archived-payload")?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+    let archive = pack::SlotArchive::read(&slot)?;
+    let archived_hashes = archive.all_hashes();
+    assert!(!archived_hashes.is_empty());
+
+    fs::create_dir_all(target.join("debug/deps"))?;
+    fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )?;
+    fs::write(target.join("debug/deps/app.bin"), vec![0x11u8; 4096])?;
+
+    let debug_deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&debug_deps)?;
+    let live_file = debug_deps.join("liblive.rlib");
+    fs::write(&live_file, b"live-payload")?;
+    let rel_deps = slot.join("target/release/deps");
+    fs::create_dir_all(&rel_deps)?;
+    let live_rel_file = rel_deps.join("librel.rlib");
+    fs::write(&live_rel_file, b"live-rel-payload")?;
+    let prov_path = slot.join("workspace-provenance.json");
+    fs::write(&prov_path, b"{\"version\":2,\"profiles\":{}}")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+
+    let control_in_place = store.collect(CollectOpts {
+        apply: false,
+        pack_days: Some(0),
+        cold_only: false,
+        in_place: true,
+        in_place_fast: false,
+        include_target: true,
+        include_cargo_home: false,
+        only_slot: None,
+        prune: false,
+        clear_pool: false,
+        keep_recent_quarantine: false,
+        include_quarantined: false,
+        gc_exclusive: false,
+        protected: None,
+    })?;
+    let control_actions = control_in_place["actions"].as_array().unwrap();
+    assert!(
+        control_actions.iter().any(|a| a["scope"].is_null()),
+        "expected slot preview in positive control: {control_actions:?}"
+    );
+    assert!(
+        control_actions.iter().any(|a| a["scope"] == "target"),
+        "expected external target preview in positive control: {control_actions:?}"
+    );
+
+    write_json(
+        &slot.join(SEED_PENDING_FILE),
+        &serde_json::json!({ "profile": "debug" }),
+    )?;
+    assert!(is_slot_quarantined(&slot));
+
+    let preview_archive = store.collect(CollectOpts {
+        apply: false,
+        pack_days: Some(0),
+        cold_only: false,
+        in_place: false,
+        in_place_fast: false,
+        include_target: false,
+        include_cargo_home: false,
+        only_slot: None,
+        prune: false,
+        clear_pool: false,
+        keep_recent_quarantine: false,
+        include_quarantined: false,
+        gc_exclusive: false,
+        protected: None,
+    })?;
+    assert_eq!(preview_archive["actions"].as_array().unwrap().len(), 0);
+    let preview_in_place = store.collect(CollectOpts {
+        apply: false,
+        pack_days: Some(0),
+        cold_only: false,
+        in_place: true,
+        in_place_fast: false,
+        include_target: true,
+        include_cargo_home: false,
+        only_slot: None,
+        prune: false,
+        clear_pool: false,
+        keep_recent_quarantine: false,
+        include_quarantined: false,
+        gc_exclusive: false,
+        protected: None,
+    })?;
+    assert_eq!(preview_in_place["actions"].as_array().unwrap().len(), 0);
+
+    // A second eligible slot sharing proj/target must still suppress scope="target".
+    let mut alt_meta = Meta::new(
+        proj.clone(),
+        target.to_string_lossy().into_owned(),
+        "alt".into(),
+    );
+    alt_meta.builds = 1;
+    alt_meta.running = false;
+    alt_meta.last_used = 0;
+    let alt_slot = store.slots.join(alt_meta.id()?);
+    fs::create_dir_all(alt_slot.join("target/debug/deps"))?;
+    fs::write(alt_slot.join("target/debug/deps/libalt.rlib"), b"alt")?;
+    write_json(&alt_slot.join("meta.json"), &alt_meta)?;
+    let preview_shared = store.collect(CollectOpts {
+        apply: false,
+        pack_days: Some(0),
+        cold_only: false,
+        in_place: true,
+        in_place_fast: false,
+        include_target: true,
+        include_cargo_home: false,
+        only_slot: None,
+        prune: false,
+        clear_pool: false,
+        keep_recent_quarantine: false,
+        include_quarantined: false,
+        gc_exclusive: false,
+        protected: None,
+    })?;
+    assert!(
+        preview_shared["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["scope"] != "target"),
+        "shared external target must stay suppressed: {preview_shared:?}"
+    );
+    fs::remove_dir_all(&alt_slot)?;
+
+    assert!(!store.harvest_slot_to_pool(&slot, &meta)?);
+    let size = pack::size(&slot.join("target"))?;
+    store.pack_test(&slot, &meta, size)?;
+    assert!(live_file.is_file());
+    assert!(live_rel_file.is_file());
+
+    let _ = store.collect(CollectOpts {
+        apply: true,
+        pack_days: Some(0),
+        cold_only: false,
+        in_place: false,
+        in_place_fast: false,
+        include_target: false,
+        include_cargo_home: false,
+        only_slot: None,
+        prune: true,
+        clear_pool: false,
+        keep_recent_quarantine: false,
+        include_quarantined: false,
+        gc_exclusive: false,
+        protected: None,
+    })?;
+    assert!(live_file.is_file());
+    assert!(live_rel_file.is_file());
+    for hash in &archived_hashes {
+        assert!(
+            store.objects.join(hash).is_file(),
+            "GC removed object still referenced by quarantined slot: {hash}"
+        );
+    }
+
+    drop(store);
+    let store_drop = Store::open_at_base(base.clone())?;
+    let drop_res = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store_drop,
+        project: proj.clone(),
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: crate::auto::CleanAction::DropBuckets {
+            profile: Some("debug".into()),
+            doc: false,
+        },
+        recover_quarantine: false,
+        workspace_members: HashSet::from(["proj".into()]),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    });
+    assert!(drop_res.is_err());
+    assert!(is_slot_quarantined(&slot));
+
+    for bad_args in [
+        vec!["clean", "--target", "x86_64-unknown-linux-musl"],
+        vec!["clean", "--color", "--dry-run"],
+        vec!["clean", "--color=invalid"],
+        vec!["--color=invalid", "clean"],
+        vec!["clean", "-qv"],
+        vec!["clean", "--bogus"],
+    ] {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(&bad_args);
+        let (restore_filter, clean_action) = crate::auto::requested_restore(&cmd);
+        let recover_quarantine = crate::auto::is_unscoped_quarantine_clean(&cmd);
+        let store_bad = Store::open_at_base(base.clone())?;
+        let bad_res = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+            store: store_bad,
+            project: proj.clone(),
+            target_dir: target.to_string_lossy().into_owned(),
+            slot: "default".into(),
+            restore_filter,
+            clean_action,
+            recover_quarantine,
+            workspace_members: HashSet::from(["proj".into()]),
+            workspace_member_info: Vec::new(),
+            toolchain_arg: None,
+            lean_test: false,
+        });
+        assert!(bad_res.is_err(), "expected rejection for {bad_args:?}");
+        assert!(is_slot_quarantined(&slot));
+        assert!(live_file.is_file());
+        assert!(live_rel_file.is_file());
+    }
+
+    let store_clean = Store::open_at_base(base.clone())?;
+    let clean_lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store_clean,
+        project: proj.clone(),
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: crate::auto::CleanAction::Full,
+        recover_quarantine: true,
+        workspace_members: HashSet::from(["proj".into()]),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    assert!(!is_slot_quarantined(&slot));
+    assert!(!live_file.exists());
+    assert!(!live_rel_file.exists());
+    assert!(!prov_path.exists());
+    clean_lease.abort()?;
+
+    write_restore_quarantine(&slot, "injected restore quarantine")?;
+    assert!(is_slot_quarantined(&slot));
+    let store_rq_bad = Store::open_at_base(base.clone())?;
+    assert!(
+        crate::lease::Lease::begin(crate::lease::LeaseRequest {
+            store: store_rq_bad,
+            project: proj.clone(),
+            target_dir: target.to_string_lossy().into_owned(),
+            slot: "default".into(),
+            restore_filter: pack::RestoreFilter::All,
+            clean_action: crate::auto::CleanAction::Full,
+            recover_quarantine: false,
+            workspace_members: HashSet::from(["proj".into()]),
+            workspace_member_info: Vec::new(),
+            toolchain_arg: None,
+            lean_test: false,
+        })
+        .is_err()
+    );
+    let store_rq_ok = Store::open_at_base(base.clone())?;
+    let rq_lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store_rq_ok,
+        project: proj.clone(),
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: crate::auto::CleanAction::Full,
+        recover_quarantine: true,
+        workspace_members: HashSet::from(["proj".into()]),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    assert!(!is_slot_quarantined(&slot));
+    rq_lease.abort()?;
+
+    let store_next = Store::open_at_base(base)?;
+    let next_lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store_next,
+        project: proj,
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: crate::auto::CleanAction::None,
+        recover_quarantine: false,
+        workspace_members: HashSet::from(["proj".into()]),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    next_lease.abort()?;
+    Ok(())
+}
+
+#[test]
+fn restore_defer_gc_stops_on_quarantined_restore_even_with_corrupt_cas_and_valid_hot() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base)?;
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&proj)?;
+    let meta = Meta::new(
+        proj,
+        target.to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    let hash_id = "8888888888888888";
+    let deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&deps)?;
+    let mut payload = Vec::with_capacity(64 * 1024);
+    let mut state = 0x1234_5678u32;
+    for _ in 0..(64 * 1024) {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        payload.push(u8::try_from(state >> 24).unwrap());
+    }
+    let rlib_rel = format!("deps/libext_dep-{hash_id}.rlib");
+    fs::write(slot.join("target/debug").join(&rlib_rel), &payload)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+    let archive = pack::SlotArchive::read(&slot)?;
+    let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
+    let blob_hash = archive_entry.hash.clone();
+
+    // Place a healthy hot copy and corrupt the CAS blob payload while keeping header/size intact.
+    fs::create_dir_all(&store.hot)?;
+    let hot_path = store.hot.join(&blob_hash);
+    fs::write(&hot_path, &payload)?;
+    let hot_file = fs::OpenOptions::new().write(true).open(&hot_path)?;
+    hot_file.set_modified(
+        std::time::UNIX_EPOCH
+            .checked_add(archive_entry.mtime)
+            .unwrap(),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        hot_file.set_permissions(fs::Permissions::from_mode(archive_entry.mode & 0o777))?;
+    }
+    drop(hot_file);
+    let obj_path = store.objects.join(&blob_hash);
+    let mut obj_bytes = fs::read(&obj_path)?;
+    assert!(obj_bytes.len() > 64);
+    let mid = obj_bytes.len() / 2;
+    obj_bytes[mid] ^= 0xff;
+    fs::write(&obj_path, &obj_bytes)?;
+    assert!(blob::quick_verify(&store.objects, &blob_hash).is_ok());
+    assert!(
+        blob::quick_verify_sized(&store.objects, &blob_hash, u64::try_from(payload.len())?).is_ok()
+    );
+
+    fs::create_dir_all(&deps)?;
+    fs::write(slot.join("target/debug").join(&rlib_rel), b"previous-live")?;
+    pack::set_before_restore_publish_hook(
+        "debug".to_owned(),
+        Box::new(move |staging| {
+            let _ = fs::write(staging.join(&rlib_rel), b"tampered!");
+        }),
+    );
+    let _g = pack::set_fail_restore_rejected_rollback_once(true);
+    let err = store
+        .restore_defer_gc(&slot, &pack::RestoreFilter::All, &["proj".into()])
+        .unwrap_err();
+    let _ = pack::set_fail_restore_rejected_rollback_once(false);
+    assert!(err.is::<pack::RestoreQuarantineError>(), "{err:#}");
+    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
+    assert!(slot.join("archive.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn restore_defer_gc_quarantines_on_competing_dest_with_corrupt_cas_and_valid_hot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let store = Store::open_at_base(base)?;
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&proj)?;
+    let meta = Meta::new(
+        proj,
+        target.to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    let hash_id = "9999999999999999";
+    let deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&deps)?;
+    let mut payload = Vec::with_capacity(64 * 1024);
+    let mut state = 0x8765_4321u32;
+    for _ in 0..(64 * 1024) {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        payload.push(u8::try_from(state >> 24).unwrap());
+    }
+    let rlib_rel = format!("deps/libext_dep-{hash_id}.rlib");
+    fs::write(slot.join("target/debug").join(&rlib_rel), &payload)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+    assert!(!slot.join("target/debug").exists());
+    let archive = pack::SlotArchive::read(&slot)?;
+    let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
+    let blob_hash = archive_entry.hash.clone();
+
+    fs::create_dir_all(&store.hot)?;
+    let hot_path = store.hot.join(&blob_hash);
+    fs::write(&hot_path, &payload)?;
+    let hot_file = fs::OpenOptions::new().write(true).open(&hot_path)?;
+    hot_file.set_modified(
+        std::time::UNIX_EPOCH
+            .checked_add(archive_entry.mtime)
+            .unwrap(),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        hot_file.set_permissions(fs::Permissions::from_mode(archive_entry.mode & 0o777))?;
+    }
+    drop(hot_file);
+    let obj_path = store.objects.join(&blob_hash);
+    let mut obj_bytes = fs::read(&obj_path)?;
+    let mid = obj_bytes.len() / 2;
+    obj_bytes[mid] ^= 0xff;
+    fs::write(&obj_path, &obj_bytes)?;
+    assert!(
+        blob::quick_verify_sized(&store.objects, &blob_hash, u64::try_from(payload.len())?).is_ok()
+    );
+
+    let competing_file = slot.join("target/debug/competing.txt");
+    let cf = competing_file.clone();
+    pack::set_before_restore_publish_hook(
+        "debug".to_owned(),
+        Box::new(move |_| {
+            let _ = fs::create_dir_all(cf.parent().unwrap());
+            let _ = fs::write(&cf, b"competing-dest");
+        }),
+    );
+    let err = store
+        .restore_defer_gc(&slot, &pack::RestoreFilter::All, &["proj".into()])
+        .unwrap_err();
+    assert!(err.is::<pack::RestoreQuarantineError>(), "{err:#}");
+    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
+    assert!(slot.join("archive.json").is_file());
+    assert_eq!(fs::read(&competing_file)?, b"competing-dest");
+    Ok(())
+}
+
+#[test]
+fn restore_defer_gc_quarantines_on_competing_debuginfo_and_rejects_unsafe_dest_with_corrupt_cas()
+-> Result<()> {
+    let make_corrupt_cas_hot_fixture =
+        |temp: &tempfile::TempDir, with_pdb: bool| -> Result<(Store, PathBuf, PathBuf)> {
+            let store = Store::open_at_base(temp.path().join("store-base"))?;
+            let proj = temp.path().join("proj");
+            let target = proj.join("target");
+            fs::create_dir_all(&proj)?;
+            let meta = Meta::new(
+                proj,
+                target.to_string_lossy().into_owned(),
+                "default".into(),
+            );
+            let slot = store.slots.join(meta.id()?);
+            let hash_id = "8888888888888888";
+            let deps = slot.join("target/debug/deps");
+            fs::create_dir_all(&deps)?;
+            let mut payload = Vec::with_capacity(64 * 1024);
+            let mut state = 0x5678_1234u32;
+            for _ in 0..(64 * 1024) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                payload.push(u8::try_from(state >> 24).unwrap());
+            }
+            let rlib_rel = format!("deps/libext_dep-{hash_id}.rlib");
+            fs::write(slot.join("target/debug").join(&rlib_rel), &payload)?;
+            if with_pdb {
+                fs::write(deps.join("app.pdb"), b"archived-pdb")?;
+            }
+            pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+            let archive = pack::SlotArchive::read(&slot)?;
+            let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
+            let blob_hash = archive_entry.hash.clone();
+            fs::create_dir_all(&store.hot)?;
+            let hot_path = store.hot.join(&blob_hash);
+            fs::write(&hot_path, &payload)?;
+            let hot_file = fs::OpenOptions::new().write(true).open(&hot_path)?;
+            hot_file.set_modified(
+                std::time::UNIX_EPOCH
+                    .checked_add(archive_entry.mtime)
+                    .unwrap(),
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                hot_file.set_permissions(fs::Permissions::from_mode(archive_entry.mode & 0o777))?;
+            }
+            drop(hot_file);
+            let obj_path = store.objects.join(&blob_hash);
+            let mut obj_bytes = fs::read(&obj_path)?;
+            let mid = obj_bytes.len() / 2;
+            obj_bytes[mid] ^= 0xff;
+            fs::write(&obj_path, &obj_bytes)?;
+            let pdb_path = slot.join("target/debug/deps/app.pdb");
+            Ok((store, slot, pdb_path))
+        };
+
+    // Case 1: competing @debuginfo file must quarantine rather than discard debug@debuginfo.
+    let temp1 = tempfile::tempdir()?;
+    let (store1, slot1, pdb_path) = make_corrupt_cas_hot_fixture(&temp1, true)?;
+    assert!(
+        pack::SlotArchive::read(&slot1)?
+            .buckets
+            .contains_key("debug@debuginfo")
+    );
+    let pdb_copy = pdb_path.clone();
+    pack::set_before_merge_publish_file_hook(
+        pdb_path.clone(),
+        Box::new(move |_| {
+            let _ = fs::create_dir_all(pdb_copy.parent().unwrap());
+            let _ = fs::write(&pdb_copy, b"competing-pdb");
+        }),
+    );
+    let err1 = store1
+        .restore_defer_gc(&slot1, &pack::RestoreFilter::All, &["proj".into()])
+        .unwrap_err();
+    assert!(err1.is::<pack::RestoreQuarantineError>(), "{err1:#}");
+    assert!(slot1.join(RESTORE_PENDING_FILE).is_file());
+    assert!(
+        pack::SlotArchive::read(&slot1)?
+            .buckets
+            .contains_key("debug@debuginfo")
+    );
+    assert_eq!(fs::read(&pdb_path)?, b"competing-pdb");
+
+    // Case 2: pre-existing regular file at target/debug must fail as RestorePublishError.
+    let temp2 = tempfile::tempdir()?;
+    let (store2, slot2, _) = make_corrupt_cas_hot_fixture(&temp2, false)?;
+    let unsafe_dest = slot2.join("target/debug");
+    fs::create_dir_all(unsafe_dest.parent().unwrap())?;
+    fs::write(&unsafe_dest, b"unsafe-file")?;
+    let err2 = store2
+        .restore_defer_gc(&slot2, &pack::RestoreFilter::All, &["proj".into()])
+        .unwrap_err();
+    assert!(err2.is::<pack::RestorePublishError>(), "{err2:#}");
+    assert!(!err2.is::<pack::RestoreQuarantineError>());
+    assert!(!slot2.join(RESTORE_PENDING_FILE).exists());
+    assert!(
+        pack::SlotArchive::read(&slot2)?
+            .buckets
+            .contains_key("debug")
+    );
+    assert_eq!(fs::read(&unsafe_dest)?, b"unsafe-file");
+
+    // Case 3: staging verification failure with corrupt CAS + healthy hot must not discard debug.
+    let temp3 = tempfile::tempdir()?;
+    let (store3, slot3, _) = make_corrupt_cas_hot_fixture(&temp3, false)?;
+    pack::set_before_staged_verify_hook(
+        "debug".to_owned(),
+        Box::new(|staging| {
+            let _ = fs::write(staging.join("unexpected.keep"), b"keep-staged");
+        }),
+    );
+    let err3 = store3
+        .restore_defer_gc(&slot3, &pack::RestoreFilter::All, &["proj".into()])
+        .unwrap_err();
+    assert!(
+        !err3.chain().any(|c| c.is::<blob::BlobDecodeError>()),
+        "{err3:#}"
+    );
+    assert!(
+        pack::SlotArchive::read(&slot3)?
+            .buckets
+            .contains_key("debug")
+    );
+    let mut found_kept = false;
+    for entry in fs::read_dir(&slot3)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".dyrust-preserved-")
+        {
+            let cand = entry.path().join("unexpected.keep");
+            if cand.is_file() {
+                assert_eq!(fs::read(&cand)?, b"keep-staged");
+                found_kept = true;
+            }
+        }
+    }
+    assert!(found_kept);
+    Ok(())
+}
+
+#[test]
+fn quarantined_slot_survives_expiry_orphan_budget_and_doctor_until_prune_all() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let mut store = Store::open_at_base(base)?;
+    store.policy.enabled = true;
+    store.policy.inactive_days = Some(0);
+    store.policy.incremental_days = Some(0);
+    store.policy.max_size = Some(1);
+    let missing_proj = temp.path().join("deleted-proj");
+    let mut meta = Meta::new(
+        missing_proj.clone(),
+        missing_proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.builds = 1;
+    meta.running = false;
+    meta.last_used = 0;
+    let slot = store.slots.join(meta.id()?);
+    let inc_obj_dir = slot.join("target/release/incremental");
+    fs::create_dir_all(&inc_obj_dir)?;
+    fs::write(inc_obj_dir.join("archived-inc.bin"), b"archived-inc-bytes")?;
+    pack::freeze_slot_filtered(&slot, &store.objects, true)?;
+    let archive = pack::SlotArchive::read(&slot)?;
+    let inc_hashes = archive.all_hashes();
+    assert!(!inc_hashes.is_empty());
+
+    let live_inc = slot.join("target/debug/incremental/state.bin");
+    fs::create_dir_all(live_inc.parent().unwrap())?;
+    fs::write(&live_inc, b"live-inc")?;
+
+    let preserved_backup = slot.join(".dyrust-preserved-test/old/keep.bin");
+    fs::create_dir_all(preserved_backup.parent().unwrap())?;
+    fs::write(&preserved_backup, b"keep-backup")?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    write_restore_quarantine(&slot, "preserve-across-gc")?;
+
+    let _ = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
+    assert!(preserved_backup.is_file());
+    assert!(live_inc.is_file());
+    for h in &inc_hashes {
+        assert!(store.objects.join(h).is_file());
+    }
+
+    store.maintain(Some(&slot), true)?;
+    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
+    assert!(preserved_backup.is_file());
+    assert!(live_inc.is_file());
+
+    let doctor_plans = super::cli::reclaim_orphans_and_expired_incrementals_in(&mut store)?;
+    let slot_str = slot.to_string_lossy();
+    assert!(
+        !doctor_plans.iter().any(|p| p["path"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(slot_str.as_ref()))),
+        "doctor reclaimed quarantined slot: {doctor_plans:?}"
+    );
+    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
+    assert!(preserved_backup.is_file());
+    assert!(live_inc.is_file());
+    for h in &inc_hashes {
+        assert!(store.objects.join(h).is_file());
+    }
+
+    let _ = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        clear_pool: true,
+        include_quarantined: true,
+        gc_exclusive: true,
+        ..Default::default()
+    })?;
+    assert!(!slot.exists());
     Ok(())
 }

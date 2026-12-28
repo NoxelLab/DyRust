@@ -982,14 +982,14 @@ fn live_cross_repo_dedup_deduplicates_external_rlibs_and_keeps_builds_fresh() {
     rlib_paths.sort_by_key(|p| (fs::metadata(p).and_then(|m| m.modified()).ok(), p.clone()));
     assert_eq!(rlib_paths.len(), 2, "{rlib_paths:?}");
     let bytes = fs::read(&rlib_paths[0]).unwrap();
+    let orig_mtime = fs::metadata(&rlib_paths[0]).unwrap().modified().unwrap();
     fs::remove_file(&rlib_paths[1]).unwrap();
     fs::write(&rlib_paths[1], &bytes).unwrap();
-    let newer = std::time::SystemTime::now();
     fs::File::options()
         .write(true)
         .open(&rlib_paths[1])
         .unwrap()
-        .set_modified(newer)
+        .set_modified(orig_mtime)
         .unwrap();
 
     let packed_out = run_in(
@@ -1253,5 +1253,244 @@ fn background_pack_dedup_yield_returns_lightweight_report() {
             .iter()
             .any(|a| a["action"] == "yield_to_foreground" && a["scope"] == "dedup_live"),
         "{val}"
+    );
+}
+
+#[test]
+fn verify_pack_rehashes_source_replaced_with_same_size_and_mtime() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+    let cargo_home = root.join("cargo_home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+
+    let run = |args: &[&str], extra: &[(&str, &str)]| -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dyrust"));
+        c.current_dir(root)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args);
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+
+    let build = run(&["build", "--offline"], &[]);
+    assert!(build.status.success(), "{build:?}");
+    let pack1 = run(&["pack", "--archive", "--apply", "--json"], &[]);
+    assert!(pack1.status.success(), "{pack1:?}");
+    let restore = run(&["check", "--offline"], &[]);
+    assert!(restore.status.success(), "{restore:?}");
+
+    let slots_dir = store.join("managed-v1/slots");
+    let slot = fs::read_dir(&slots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let deps_dir = slot.join("target/debug/deps");
+    let target_file = fs::read_dir(&deps_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("rmeta"))
+        .unwrap();
+    let orig_bytes = fs::read(&target_file).unwrap();
+    let orig_mtime = target_file.symlink_metadata().unwrap().modified().unwrap();
+    let mut flipped = orig_bytes.clone();
+    flipped[0] ^= 0xFF;
+    fs::write(&target_file, &flipped).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&target_file)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    // Backdate index.json saved_at to simulate a non-racy cached entry hit.
+    let index_path = slot.join("index.json");
+    if let Ok(text) = fs::read_to_string(&index_path)
+        && let Ok(mut val) = serde_json::from_str::<Value>(&text)
+        && let Some(secs) = val["saved_at"]["secs"].as_u64()
+    {
+        val["saved_at"]["secs"] = serde_json::json!(secs.saturating_add(10));
+        fs::write(&index_path, serde_json::to_vec(&val).unwrap()).unwrap();
+    }
+
+    let objects_before: std::collections::HashSet<String> =
+        fs::read_dir(store.join("managed-v1/objects"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+    let pack2 = run(
+        &["pack", "--archive", "--apply", "--json"],
+        &[("DYRUST_VERIFY_PACK", "1")],
+    );
+    assert!(pack2.status.success(), "{pack2:?}");
+    let objects_after: std::collections::HashSet<String> =
+        fs::read_dir(store.join("managed-v1/objects"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+    assert!(
+        objects_after.difference(&objects_before).next().is_some(),
+        "expected DYRUST_VERIFY_PACK=1 to hash replaced source into a new blob"
+    );
+}
+
+#[test]
+fn failed_clean_preserves_archived_buckets_and_unsafe_profile_bypasses() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+    let cargo_home = root.join("cargo_home");
+    fs::create_dir_all(&cargo_home).unwrap();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+
+    let run = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(root)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("DYRUST_STORAGE_SLOT")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run(&["check", "--offline"]).status.success());
+    assert!(run(&["pack", "--archive", "--apply"]).status.success());
+
+    let slot = fs::read_dir(store.join("managed-v1/slots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let archive_path = slot.join("archive.json");
+    let before = fs::read(&archive_path).unwrap();
+
+    let bad_clean = run(&["clean", "--definitely-invalid-flag"]);
+    assert!(!bad_clean.status.success());
+    assert_eq!(fs::read(&archive_path).unwrap(), before);
+
+    let bad_profile = run(&["check", "--profile", "../../escape", "--offline"]);
+    assert!(!bad_profile.status.success());
+    assert!(!root.join("escape").exists());
+    assert!(!slot.join("escape").exists());
+}
+
+#[test]
+fn custom_profile_pack_restore_and_clean_round_trip() {
+    let project = project();
+    let root = project.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n[profile.fast-dev]\ninherits='dev'\nopt-level=1\n",
+    )
+    .unwrap();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+
+    ok(root, &["build", "--profile", "fast-dev", "--offline"]);
+    ok(
+        root,
+        &["pack", "--archive", "--apply", "--min-age-days", "0"],
+    );
+    let slot = fs::read_dir(root.join("store/managed-v1/slots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let before: Value =
+        serde_json::from_slice(&fs::read(slot.join("archive.json")).unwrap()).unwrap();
+    assert!(
+        before["buckets"].get("fast-dev").is_some(),
+        "expected fast-dev bucket in {before}"
+    );
+
+    ok(root, &["check", "--profile", "fast-dev", "--offline"]);
+    ok(root, &["clean", "--profile", "fast-dev"]);
+    let archive_path = slot.join("archive.json");
+    if archive_path.exists() {
+        let after: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        assert!(
+            after["buckets"].get("fast-dev").is_none(),
+            "expected fast-dev bucket dropped in {after}"
+        );
+    }
+}
+
+#[test]
+fn scoped_archived_clean_matches_cargo_bucket_scope() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+
+    ok(root, &["build", "--release", "--offline"]);
+    ok(
+        root,
+        &["pack", "--archive", "--apply", "--min-age-days", "0"],
+    );
+    let slot = fs::read_dir(root.join("store/managed-v1/slots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    let archive_path = slot.join("archive.json");
+    let mut archive: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+    let rel_bucket = archive["buckets"]["release"].clone();
+    assert!(
+        rel_bucket.is_object(),
+        "expected release bucket in {archive}"
+    );
+    let target_triple = "x86_64-unknown-linux-musl";
+    archive["buckets"]["doc"] = rel_bucket.clone();
+    archive["buckets"][format!("{target_triple}/release")] = rel_bucket.clone();
+    archive["buckets"][format!("{target_triple}/doc")] = rel_bucket;
+    fs::write(&archive_path, serde_json::to_vec(&archive).unwrap()).unwrap();
+
+    ok(root, &["clean", "--release", "--target", target_triple]);
+    let after_rel: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+    assert!(after_rel["buckets"].get("release").is_none());
+    assert!(
+        after_rel["buckets"]
+            .get(format!("{target_triple}/release"))
+            .is_some(),
+        "host release clean must retain target triple bucket: {after_rel}"
+    );
+
+    ok(root, &["clean", "--doc", "--target", target_triple]);
+    let after_doc: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+    assert!(after_doc["buckets"].get("doc").is_none());
+    assert!(
+        after_doc["buckets"]
+            .get(format!("{target_triple}/doc"))
+            .is_some(),
+        "host doc clean must retain target triple doc bucket: {after_doc}"
     );
 }

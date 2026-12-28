@@ -71,7 +71,12 @@ pub(crate) fn cargo_supports_build_dir(root: &Path) -> bool {
         .args(["metadata", "--no-deps", "--format-version=1"])
         .output()
         .unwrap();
-    !serde_json::from_slice::<Value>(&metadata.stdout).unwrap()["build_directory"].is_null()
+    let supported =
+        !serde_json::from_slice::<Value>(&metadata.stdout).unwrap()["build_directory"].is_null();
+    if !supported && std::env::var_os("DYRUST_REQUIRE_BUILD_DIR").is_some_and(|v| v == "1") {
+        panic!("Cargo build_directory support is required when DYRUST_REQUIRE_BUILD_DIR=1");
+    }
+    supported
 }
 
 pub(crate) fn plain_project() -> tempfile::TempDir {

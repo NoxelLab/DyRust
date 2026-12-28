@@ -307,7 +307,7 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
                     format_bytes(live_idle_bytes),
                 ),
                 estimated_reclaim_bytes: live_idle_bytes * 65 / 100,
-                auto_fixable: true,
+                auto_fixable: false,
                 suggested_command: Some("dyrust pack --apply".to_owned()),
             });
         }
@@ -603,12 +603,12 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
 
 pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
     let start = Instant::now();
+    let settings = Settings::load()?;
     let actions = if apply {
         store::apply_doctor_optimizations()?
     } else {
         Vec::new()
     };
-    let settings = Settings::load()?;
     let (managed, target, cargo_home, setup_state, cargo_version) = std::thread::scope(|s| {
         let managed_h = s.spawn(|| store::inspect_readonly(&settings));
         let target_h = s.spawn(|| crate::inspect_target_opts(Vec::new(), None, false, 10, false));
@@ -672,7 +672,7 @@ pub(crate) fn run(apply: bool, json_output: bool) -> Result<i32> {
     let report = json!({
         "applied": apply,
         "actions": actions,
-        "managed_root": managed_root,
+        "managed_root": managed_root.to_string_lossy(),
         "cargo_version": cargo_version.unwrap_or_else(|| "unknown".to_owned()),
         "in_place_backend": backend.as_str(),
         "in_place_supported": backend.is_supported(),

@@ -5,6 +5,8 @@ mod cargo_home;
 mod display;
 mod doctor;
 mod fs_util;
+#[cfg(test)]
+mod fuzz_tests;
 mod hot;
 mod layout;
 mod lease;
@@ -284,7 +286,7 @@ pub(crate) struct PolicyLimits {
     pub(crate) hot_max_size: Option<u64>,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 pub(crate) struct PruneLimits {
     #[arg(long, value_parser = parse_bytes)]
     pub(crate) max_size: Option<u64>,
@@ -617,7 +619,24 @@ pub fn run() -> ExitCode {
         .iter()
         .take_while(|a| *a != "--")
         .any(|a| a == "--json");
-    finish(execute(Cli::parse_from(args).command), json)
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if json && err.use_stderr() {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "exit_code": 2,
+                        "error": err.to_string().trim(),
+                    })
+                );
+                return ExitCode::from(2);
+            }
+            err.exit();
+        }
+    };
+    finish(execute(cli.command), json)
 }
 
 #[cfg(test)]

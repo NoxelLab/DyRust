@@ -114,6 +114,131 @@ pub(crate) fn is_v2_build_script_run_unit(unit_dir: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_V2_UNITS_READ_DIR_ON: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct V2UnitsReadDirFailGuard(Option<std::path::PathBuf>);
+
+#[cfg(test)]
+impl Drop for V2UnitsReadDirFailGuard {
+    fn drop(&mut self) {
+        FAIL_V2_UNITS_READ_DIR_ON.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_v2_units_read_dir_on(path: std::path::PathBuf) -> V2UnitsReadDirFailGuard {
+    let prev = FAIL_V2_UNITS_READ_DIR_ON.with(|slot| slot.borrow_mut().replace(path));
+    V2UnitsReadDirFailGuard(prev)
+}
+
+fn read_dir_checked(dir: &Path) -> std::io::Result<Vec<std::io::Result<fs::DirEntry>>> {
+    #[cfg(test)]
+    if FAIL_V2_UNITS_READ_DIR_ON.with(|slot| slot.borrow().as_deref() == Some(dir)) {
+        return Err(std::io::Error::other("injected v2 read_dir error"));
+    }
+    Ok(fs::read_dir(dir)?.collect())
+}
+
+fn is_v2_build_script_run_unit_strict(unit_dir: &Path) -> anyhow::Result<bool> {
+    match unit_dir.join("run").symlink_metadata() {
+        Ok(_) => return Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let fp_dir = unit_dir.join("fingerprint");
+    match fp_dir.symlink_metadata() {
+        Ok(m) if is_plain(&m) && m.is_dir() => {}
+        Ok(_) => anyhow::bail!("unsafe v2 fingerprint directory at {}", fp_dir.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    for entry_res in read_dir_checked(&fp_dir)? {
+        let entry = entry_res?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_run_build_script_fingerprint)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn v2_packable_units_strict(
+    profile_root: &Path,
+) -> anyhow::Result<HashSet<(String, String)>> {
+    let mut units = HashSet::new();
+    let build_dir = profile_root.join("build");
+    match build_dir.symlink_metadata() {
+        Ok(m) if is_plain(&m) && m.is_dir() => {}
+        Ok(_) => anyhow::bail!("unsafe build directory at {}", build_dir.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(units),
+        Err(err) => return Err(err.into()),
+    }
+    for pkg_res in read_dir_checked(&build_dir)? {
+        let pkg = pkg_res?;
+        let pkg_path = pkg.path();
+        let pkg_meta = pkg_path.symlink_metadata()?;
+        anyhow::ensure!(
+            is_plain(&pkg_meta),
+            "unsafe build package entry at {}",
+            pkg_path.display()
+        );
+        if !pkg_meta.is_dir() {
+            continue;
+        }
+        let Some(pkg_name) = pkg.file_name().to_str().map(str::to_owned) else {
+            anyhow::bail!("non-UTF8 build package entry at {}", pkg_path.display());
+        };
+        for unit_res in read_dir_checked(&pkg_path)? {
+            let unit = unit_res?;
+            let Some(hash) = unit
+                .file_name()
+                .to_str()
+                .filter(|h| is_unit_hash(h))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let unit_path = unit.path();
+            let unit_meta = unit_path.symlink_metadata()?;
+            anyhow::ensure!(
+                is_plain(&unit_meta),
+                "unsafe build unit entry at {}",
+                unit_path.display()
+            );
+            if !unit_meta.is_dir() {
+                continue;
+            }
+            let has_out = match unit_path.join("out").symlink_metadata() {
+                Ok(m) if is_plain(&m) && m.is_dir() => true,
+                Ok(_) => anyhow::bail!("unsafe v2 out directory at {}", unit_path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
+            let has_fp = match unit_path.join("fingerprint").symlink_metadata() {
+                Ok(m) if is_plain(&m) && m.is_dir() => true,
+                Ok(_) => {
+                    anyhow::bail!("unsafe v2 fingerprint directory at {}", unit_path.display())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
+            if (has_out || has_fp) && !is_v2_build_script_run_unit_strict(&unit_path)? {
+                units.insert((pkg_name.clone(), hash));
+            }
+        }
+    }
+    Ok(units)
+}
+
 pub(crate) fn v2_packable_units(profile_root: &Path) -> HashSet<(String, String)> {
     let mut units = HashSet::new();
     let build_dir = profile_root.join("build");

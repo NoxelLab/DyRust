@@ -356,6 +356,28 @@ def write_template(dest: Path, template_name: str, variant: str = "base", lock_f
         shutil.copyfile(lock_file, dest / "Cargo.lock")
 
 
+def ensure_deps_fetched(proj_dir: Path, env: dict, offline_only: bool) -> None:
+    if offline_only:
+        return
+    offline_env = dict(env, CARGO_NET_OFFLINE="true")
+    check_fetch = subprocess.run(
+        ["cargo", "fetch", "--offline", "--locked"],
+        cwd=proj_dir,
+        env=offline_env,
+        capture_output=True,
+        text=True,
+    )
+    if check_fetch.returncode != 0:
+        online_env = dict(env)
+        online_env.pop("CARGO_NET_OFFLINE", None)
+        subprocess.run(
+            ["cargo", "fetch", "--locked"],
+            cwd=proj_dir,
+            env=online_env,
+            check=True,
+        )
+
+
 def generate_lockfile(proj_dir: Path, env: dict, offline_only: bool) -> Path:
     offline_env = dict(env, CARGO_NET_OFFLINE="true")
     res = subprocess.run(
@@ -382,23 +404,8 @@ def generate_lockfile(proj_dir: Path, env: dict, offline_only: bool) -> Path:
             env=online_env,
             check=True,
         )
-    elif not offline_only:
-        check_fetch = subprocess.run(
-            ["cargo", "fetch", "--offline", "--locked"],
-            cwd=proj_dir,
-            env=offline_env,
-            capture_output=True,
-            text=True,
-        )
-        if check_fetch.returncode != 0:
-            online_env = dict(env)
-            online_env.pop("CARGO_NET_OFFLINE", None)
-            subprocess.run(
-                ["cargo", "fetch", "--locked"],
-                cwd=proj_dir,
-                env=online_env,
-                check=True,
-            )
+    else:
+        ensure_deps_fetched(proj_dir, env, offline_only=offline_only)
     lock_path = proj_dir / "Cargo.lock"
     if not lock_path.is_file():
         raise RuntimeError(f"missing Cargo.lock after generate-lockfile in {proj_dir}")
@@ -496,35 +503,72 @@ def total_seeded_bytes(status: dict) -> int:
     return sum(int(slot.get("seeded_bytes") or 0) for slot in status.get("slots", []))
 
 
-def make_arm_projects(arm_dir: Path, specs: list[tuple[str, str]], lock_cache: dict[str, Path], offline_only: bool):
+def make_arm_projects(
+    arm_dir: Path,
+    specs: list[tuple[str, str]],
+    lock_cache: dict[str, Path],
+    offline_only: bool,
+    cargo_home: Path | None = None,
+):
     projects = []
+    lock_extra = {"CARGO_HOME": str(cargo_home)} if cargo_home is not None else None
+    lock_env = sanitize_env(lock_extra)
     for idx, (template_name, variant) in enumerate(specs):
         proj = arm_dir / "ws" / f"{idx}-{template_name}-{variant}"
         lock = lock_cache.get(template_name)
         write_template(proj, template_name, variant=variant, lock_file=lock)
         if lock is None:
-            generated = generate_lockfile(proj, sanitize_env(), offline_only=offline_only)
+            generated = generate_lockfile(proj, lock_env, offline_only=offline_only)
             cache_copy = arm_dir.parent / "locks" / f"{template_name}.lock"
             cache_copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(generated, cache_copy)
             lock_cache[template_name] = cache_copy
+        elif not offline_only:
+            ensure_deps_fetched(proj, lock_env, offline_only=False)
         target = arm_dir / "outputs" / f"target-{idx}"
         projects.append((template_name, proj, target))
     return projects
 
 
-def measure_cargo_arm(base_dir: Path, specs: list[tuple[str, str]], lock_cache: dict[str, Path], offline_only: bool, with_warm: bool) -> dict:
+def prepare_isolated_cargo_home(dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    src_env = os.environ.get("CARGO_HOME")
+    src = Path(src_env) if src_env else (Path.home() / ".cargo")
+    if src.is_dir() and src.resolve() != dest.resolve():
+        for rel in ("registry/cache", "registry/index"):
+            src_sub = src / rel
+            dst_sub = dest / rel
+            if src_sub.is_dir() and not dst_sub.exists():
+                shutil.copytree(src_sub, dst_sub, symlinks=False, ignore_dangling_symlinks=True)
+        src_cfg = src / "config.toml"
+        dst_cfg = dest / "config.toml"
+        if src_cfg.is_file() and not dst_cfg.exists():
+            shutil.copyfile(src_cfg, dst_cfg)
+    return dest
+
+
+def measure_cargo_arm(
+    base_dir: Path,
+    specs: list[tuple[str, str]],
+    lock_cache: dict[str, Path],
+    offline_only: bool,
+    with_warm: bool,
+    cargo_home: Path | None = None,
+) -> dict:
     with tempfile.TemporaryDirectory(prefix="rw-cargo-", dir=base_dir) as tmp:
         arm_dir = Path(tmp).resolve()
         data = arm_dir / "outputs"
         data.mkdir(parents=True)
-        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only)
+        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only, cargo_home=cargo_home)
         total_cold_ms = 0.0
         inventories = {}
         first_warm_test_ms = None
         first_warm_check_ms = None
         for idx, (tpl, proj, target) in enumerate(projects):
-            env = sanitize_env({"CARGO_TARGET_DIR": str(target), "CARGO_NET_OFFLINE": "true"})
+            extra = {"CARGO_TARGET_DIR": str(target), "CARGO_NET_OFFLINE": "true"}
+            if cargo_home is not None:
+                extra["CARGO_HOME"] = str(cargo_home)
+            env = sanitize_env(extra)
             cold_ms, _, inv = run_cmd(
                 ["cargo", "test", "--lib", "--offline", "--locked", "--color", "never"],
                 proj,
@@ -565,25 +609,27 @@ def measure_dyrust_auto(
     expected_invs: dict,
     offline_only: bool,
     single_mode: bool,
+    cargo_home: Path | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="rw-dy-auto-", dir=base_dir) as tmp:
         arm_dir = Path(tmp).resolve()
         data = arm_dir / "outputs"
         store_dir = data / "store"
         data.mkdir(parents=True)
-        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only)
+        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only, cargo_home=cargo_home)
         total_cold_ms = 0.0
         warm_test_ms = None
         envs = []
         for idx, (tpl, proj, target) in enumerate(projects):
-            env = sanitize_env(
-                {
-                    "CARGO_TARGET_DIR": str(target),
-                    "DYRUST_STORAGE_DIR": str(store_dir),
-                    "DYRUST_STORAGE_MODE": "auto",
-                    "CARGO_NET_OFFLINE": "true",
-                }
-            )
+            extra = {
+                "CARGO_TARGET_DIR": str(target),
+                "DYRUST_STORAGE_DIR": str(store_dir),
+                "DYRUST_STORAGE_MODE": "auto",
+                "CARGO_NET_OFFLINE": "true",
+            }
+            if cargo_home is not None:
+                extra["CARGO_HOME"] = str(cargo_home)
+            env = sanitize_env(extra)
             envs.append((tpl, proj, env))
             cold_ms, _, _ = run_cmd(
                 [binary, "test", "--lib", "--offline", "--locked", "--color", "never"],
@@ -677,16 +723,21 @@ def measure_dyrust_auto(
             result["restore_cold_test_ms"] = restore_cold_test_ms
             pack_cmd(binary, first_proj, first_env, in_place=False)
             hot_status_before = read_status(binary, first_proj, first_env)
-            result["hot_bytes"] = int(hot_status_before.get("hot_bytes") or 0)
+            hot_bytes = int(hot_status_before.get("hot_bytes") or 0)
+            result["hot_bytes"] = hot_bytes
             result["hot_disk_bytes"] = int(hot_status_before.get("hot_disk_bytes") or 0)
-            restore_hot_test_ms, _, _ = run_cmd(
-                [binary, "test", "--lib", "--offline", "--locked", "--color", "never"],
-                first_proj,
-                first_env,
-                expect_tests=True,
-                expected_inv=expected_invs[first_tpl],
-            )
-            result["restore_hot_test_ms"] = restore_hot_test_ms
+            result["hot_layer_populated"] = hot_bytes > 0
+            if hot_bytes > 0:
+                restore_hot_test_ms, _, _ = run_cmd(
+                    [binary, "test", "--lib", "--offline", "--locked", "--color", "never"],
+                    first_proj,
+                    first_env,
+                    expect_tests=True,
+                    expected_inv=expected_invs[first_tpl],
+                )
+                result["restore_hot_test_ms"] = restore_hot_test_ms
+            else:
+                result["restore_hot_test_ms"] = None
             pack_cmd(binary, first_proj, first_env, in_place=False)
             restore_check_ms, _, _ = run_cmd(
                 [binary, "check", "--lib", "--offline", "--locked", "--color", "never"],
@@ -732,25 +783,27 @@ def measure_dyrust_lean(
     lock_cache: dict[str, Path],
     expected_invs: dict,
     offline_only: bool,
+    cargo_home: Path | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="rw-dy-lean-", dir=base_dir) as tmp:
         arm_dir = Path(tmp).resolve()
         data = arm_dir / "outputs"
         store_dir = data / "store"
         data.mkdir(parents=True)
-        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only)
+        projects = make_arm_projects(arm_dir, specs, lock_cache, offline_only, cargo_home=cargo_home)
         total_cold_ms = 0.0
         first_proj = None
         first_env = None
         for idx, (tpl, proj, target) in enumerate(projects):
-            env = sanitize_env(
-                {
-                    "CARGO_TARGET_DIR": str(target),
-                    "DYRUST_STORAGE_DIR": str(store_dir),
-                    "DYRUST_STORAGE_MODE": "lean",
-                    "CARGO_NET_OFFLINE": "true",
-                }
-            )
+            extra = {
+                "CARGO_TARGET_DIR": str(target),
+                "DYRUST_STORAGE_DIR": str(store_dir),
+                "DYRUST_STORAGE_MODE": "lean",
+                "CARGO_NET_OFFLINE": "true",
+            }
+            if cargo_home is not None:
+                extra["CARGO_HOME"] = str(cargo_home)
+            env = sanitize_env(extra)
             if idx == 0:
                 first_proj, first_env = proj, env
             cold_ms, _, _ = run_cmd(
@@ -859,14 +912,17 @@ def make_workspace_worktree(dest: Path, app_variant: str, lib_count: int = 16) -
     )
 
 
-def init_workspace_git_pair(root: Path, lib_count: int = 16) -> tuple[Path, Path]:
+def init_workspace_git_pair(root: Path, lib_count: int = 16, cargo_home: Path | None = None) -> tuple[Path, Path]:
     wt0 = root / "wt-0"
     wt1 = root / "wt-1"
     make_workspace_worktree(wt0, "base", lib_count=lib_count)
+    lock_extra = {"CARGO_NET_OFFLINE": "true"}
+    if cargo_home is not None:
+        lock_extra["CARGO_HOME"] = str(cargo_home)
     subprocess.run(
         ["cargo", "generate-lockfile", "--offline"],
         cwd=wt0,
-        env=sanitize_env({"CARGO_NET_OFFLINE": "true"}),
+        env=sanitize_env(lock_extra),
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -896,38 +952,39 @@ def init_workspace_git_pair(root: Path, lib_count: int = 16) -> tuple[Path, Path
     return wt0, wt1
 
 
-def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
+def measure_workspace_worktrees(binary: str, base_dir: Path, cargo_home: Path | None = None) -> dict:
     lib_count = 16
+    ch_extra = {"CARGO_HOME": str(cargo_home)} if cargo_home is not None else {}
     with tempfile.TemporaryDirectory(prefix="rw-ws-wt-", dir=base_dir) as tmp:
         root = Path(tmp).resolve()
         cargo_check_root = root / "cargo-check"
-        wt0_cc, wt1_cc = init_workspace_git_pair(cargo_check_root, lib_count=lib_count)
+        wt0_cc, wt1_cc = init_workspace_git_pair(cargo_check_root, lib_count=lib_count, cargo_home=cargo_home)
         cargo_wt0_check_ms, _, _ = run_cmd(
             ["cargo", "check", "--workspace", "--offline", "--locked", "--color", "never"],
             wt0_cc,
-            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t0"), "CARGO_NET_OFFLINE": "true"}),
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t0"), "CARGO_NET_OFFLINE": "true", **ch_extra}),
         )
         cargo_wt1_check_ms, _, _ = run_cmd(
             ["cargo", "check", "--workspace", "--offline", "--locked", "--color", "never"],
             wt1_cc,
-            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t1"), "CARGO_NET_OFFLINE": "true"}),
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_check_root / "t1"), "CARGO_NET_OFFLINE": "true", **ch_extra}),
         )
 
         cargo_test_root = root / "cargo-test"
-        wt0_ct, wt1_ct = init_workspace_git_pair(cargo_test_root, lib_count=lib_count)
+        wt0_ct, wt1_ct = init_workspace_git_pair(cargo_test_root, lib_count=lib_count, cargo_home=cargo_home)
         cargo_wt0_test_ms, _, _ = run_cmd(
             ["cargo", "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
             wt0_ct,
-            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t0"), "CARGO_NET_OFFLINE": "true"}),
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t0"), "CARGO_NET_OFFLINE": "true", **ch_extra}),
         )
         cargo_wt1_test_ms, _, _ = run_cmd(
             ["cargo", "test", "--workspace", "--lib", "--bins", "--offline", "--locked", "--color", "never"],
             wt1_ct,
-            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t1"), "CARGO_NET_OFFLINE": "true"}),
+            sanitize_env({"CARGO_TARGET_DIR": str(cargo_test_root / "t1"), "CARGO_NET_OFFLINE": "true", **ch_extra}),
         )
 
         dy_check_root = root / "dy-check"
-        wt0_dc, wt1_dc = init_workspace_git_pair(dy_check_root, lib_count=lib_count)
+        wt0_dc, wt1_dc = init_workspace_git_pair(dy_check_root, lib_count=lib_count, cargo_home=cargo_home)
         dy_check_store = dy_check_root / "store"
         dy_dc_env0 = sanitize_env(
             {
@@ -935,6 +992,7 @@ def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
                 "DYRUST_STORAGE_DIR": str(dy_check_store),
                 "DYRUST_STORAGE_MODE": "auto",
                 "CARGO_NET_OFFLINE": "true",
+                **ch_extra,
             }
         )
         dy_dc_env1 = sanitize_env(
@@ -943,6 +1001,7 @@ def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
                 "DYRUST_STORAGE_DIR": str(dy_check_store),
                 "DYRUST_STORAGE_MODE": "auto",
                 "CARGO_NET_OFFLINE": "true",
+                **ch_extra,
             }
         )
         dyrust_wt0_check_ms, _, _ = run_cmd(
@@ -958,7 +1017,7 @@ def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
         check_seeded_bytes = total_seeded_bytes(read_status(binary, wt1_dc, dy_dc_env1))
 
         dy_test_root = root / "dy-test"
-        wt0_dt, wt1_dt = init_workspace_git_pair(dy_test_root, lib_count=lib_count)
+        wt0_dt, wt1_dt = init_workspace_git_pair(dy_test_root, lib_count=lib_count, cargo_home=cargo_home)
         dy_test_store = dy_test_root / "store"
         dy_dt_env0 = sanitize_env(
             {
@@ -966,6 +1025,7 @@ def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
                 "DYRUST_STORAGE_DIR": str(dy_test_store),
                 "DYRUST_STORAGE_MODE": "auto",
                 "CARGO_NET_OFFLINE": "true",
+                **ch_extra,
             }
         )
         dy_dt_env1 = sanitize_env(
@@ -974,6 +1034,7 @@ def measure_workspace_worktrees(binary: str, base_dir: Path) -> dict:
                 "DYRUST_STORAGE_DIR": str(dy_test_store),
                 "DYRUST_STORAGE_MODE": "auto",
                 "CARGO_NET_OFFLINE": "true",
+                **ch_extra,
             }
         )
         dyrust_wt0_test_ms, _, _ = run_cmd(
@@ -1021,7 +1082,8 @@ def run_scenario(name: str, binary: str, base_dir: Path, lock_cache: dict[str, P
     if name == "workspace_worktrees":
         t0 = perf_counter()
         print(f"[bench] scenario={name} start", file=sys.stderr, flush=True)
-        ws_res = measure_workspace_worktrees(binary, base_dir)
+        iso_cargo_home = prepare_isolated_cargo_home(base_dir / f"cargo-home-{name}")
+        ws_res = measure_workspace_worktrees(binary, base_dir, cargo_home=iso_cargo_home)
         print(f"[bench] scenario={name} done ({perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
         return {
             "scenario": name,
@@ -1043,11 +1105,36 @@ def run_scenario(name: str, binary: str, base_dir: Path, lock_cache: dict[str, P
 
     t0 = perf_counter()
     print(f"[bench] scenario={name} start", file=sys.stderr, flush=True)
-    cargo_res, expected_invs = measure_cargo_arm(base_dir, specs, lock_cache, offline_only, with_warm=single_mode)
+    iso_cargo_home = prepare_isolated_cargo_home(base_dir / f"cargo-home-{name}")
+    cargo_res, expected_invs = measure_cargo_arm(
+        base_dir,
+        specs,
+        lock_cache,
+        offline_only,
+        with_warm=single_mode,
+        cargo_home=iso_cargo_home,
+    )
     print(f"[bench] scenario={name} cargo done ({perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
-    auto_res = measure_dyrust_auto(binary, base_dir, specs, lock_cache, expected_invs, offline_only, single_mode=single_mode)
+    auto_res = measure_dyrust_auto(
+        binary,
+        base_dir,
+        specs,
+        lock_cache,
+        expected_invs,
+        offline_only,
+        single_mode=single_mode,
+        cargo_home=iso_cargo_home,
+    )
     print(f"[bench] scenario={name} auto done ({perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
-    lean_res = measure_dyrust_lean(binary, base_dir, specs, lock_cache, expected_invs, offline_only)
+    lean_res = measure_dyrust_lean(
+        binary,
+        base_dir,
+        specs,
+        lock_cache,
+        expected_invs,
+        offline_only,
+        cargo_home=iso_cargo_home,
+    )
     print(f"[bench] scenario={name} lean done ({perf_counter() - t0:.1f}s)", file=sys.stderr, flush=True)
     return {
         "scenario": name,
@@ -1063,7 +1150,8 @@ def check_templates(base_dir: Path, offline_only: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="rw-check-", dir=base_dir) as tmp:
         root = Path(tmp).resolve()
         shared_target = root / "target"
-        env = sanitize_env({"CARGO_TARGET_DIR": str(shared_target)})
+        iso_cargo_home = prepare_isolated_cargo_home(root / "cargo-home")
+        env = sanitize_env({"CARGO_TARGET_DIR": str(shared_target), "CARGO_HOME": str(iso_cargo_home)})
         for name in TEMPLATES:
             t0 = perf_counter()
             proj = root / name

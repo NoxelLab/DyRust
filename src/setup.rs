@@ -352,10 +352,19 @@ fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result
                 dest.display()
             );
             if !custom {
-                let _ = std::process::Command::new("launchctl")
+                match std::process::Command::new("launchctl")
                     .args(["unload", "-w"])
                     .arg(&dest)
-                    .status();
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!("dyrust: warning: launchctl unload exited with {status}");
+                    }
+                    Err(err) => {
+                        eprintln!("dyrust: warning: launchctl unload failed: {err}");
+                    }
+                }
             }
             fs::remove_file(&dest)?;
             println!("Removed LaunchAgent from {}", dest.display());
@@ -415,18 +424,38 @@ fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result
                 }
             }
             if !owned.is_empty() && !custom {
-                let _ = std::process::Command::new("systemctl")
+                match std::process::Command::new("systemctl")
                     .args(["--user", "disable", "--now", "dyrust-maintenance.timer"])
-                    .status();
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!("dyrust: warning: systemctl --user disable exited with {status}");
+                    }
+                    Err(err) => {
+                        eprintln!("dyrust: warning: systemctl --user disable failed: {err}");
+                    }
+                }
             }
             let removed = !owned.is_empty();
             for f in owned {
                 fs::remove_file(f)?;
             }
             if removed && !custom {
-                let _ = std::process::Command::new("systemctl")
+                match std::process::Command::new("systemctl")
                     .args(["--user", "daemon-reload"])
-                    .status();
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!(
+                            "dyrust: warning: systemctl --user daemon-reload exited with {status}"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("dyrust: warning: systemctl --user daemon-reload failed: {err}");
+                    }
+                }
             }
             if removed {
                 println!("Removed systemd user timer from {}", dir.display());
@@ -824,7 +853,7 @@ fn uninstall_shell_text(existing: &str) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-fn strip_jsonc(raw: &str) -> Result<String> {
+pub(crate) fn strip_jsonc(raw: &str) -> Result<String> {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
@@ -1223,7 +1252,7 @@ fn schedule_remove_entries(
     }
 }
 
-fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
+pub(crate) fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
     let stripped = strip_jsonc(raw)?;
     let parsed: Value = serde_json::from_str(&stripped)
         .context("settings.json is not valid JSON/JSONC; add snippet manually")?;
@@ -1249,6 +1278,10 @@ fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
         "rust-analyzer.cargo.buildScripts.overrideCommand",
     ] {
         if let Some(entry) = obj.entries.iter().find(|e| e.key == key) {
+            ensure!(
+                parsed.get(key).is_some_and(is_dyrust_override),
+                "refusing to overwrite existing non-dyrust `{key}` in settings.json"
+            );
             edits.push((entry.val_start, entry.val_end, override_str.clone()));
         } else {
             inserts.push((key.to_owned(), override_str.clone()));
@@ -1270,6 +1303,13 @@ fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
             .iter()
             .find(|e| e.key == "DYRUST_STORAGE_SLOT")
         {
+            let existing_slot = parsed["rust-analyzer.cargo.extraEnv"]
+                .get("DYRUST_STORAGE_SLOT")
+                .and_then(Value::as_str);
+            ensure!(
+                existing_slot == Some("rust-analyzer"),
+                "refusing to overwrite existing custom `DYRUST_STORAGE_SLOT` in settings.json"
+            );
             edits.push((
                 slot_entry.val_start,
                 slot_entry.val_end,
@@ -1305,7 +1345,7 @@ fn merge_ide_settings_jsonc(raw: &str, exe: &Path) -> Result<String> {
     Ok(updated)
 }
 
-fn remove_ide_settings_jsonc(raw: &str) -> Result<Option<String>> {
+pub(crate) fn remove_ide_settings_jsonc(raw: &str) -> Result<Option<String>> {
     let stripped = strip_jsonc(raw)?;
     let parsed: Value = serde_json::from_str(&stripped)
         .context("settings.json is not valid JSON/JSONC; remove snippet manually")?;
@@ -2161,5 +2201,23 @@ mod tests {
         let stale = format!("{START_MARKER}\ncargo() {{ command cargo \"$@\"; }}\n{END_MARKER}\n");
         assert!(is_shell_hook_outdated(&stale, "bash"));
         Ok(())
+    }
+
+    #[test]
+    fn ide_merge_refuses_conflicting_non_dyrust_settings() {
+        let exe = Path::new("/usr/local/bin/dyrust");
+        let custom_cmd = r#"{ "rust-analyzer.check.overrideCommand": ["cargo", "clippy"] }"#;
+        assert!(merge_ide_settings_jsonc(custom_cmd, exe).is_err());
+
+        let custom_bs =
+            r#"{ "rust-analyzer.cargo.buildScripts.overrideCommand": ["cargo", "check"] }"#;
+        assert!(merge_ide_settings_jsonc(custom_bs, exe).is_err());
+
+        let custom_slot =
+            r#"{ "rust-analyzer.cargo.extraEnv": { "DYRUST_STORAGE_SLOT": "custom" } }"#;
+        assert!(merge_ide_settings_jsonc(custom_slot, exe).is_err());
+
+        let idempotent = merge_ide_settings_jsonc("{}", exe).unwrap();
+        assert!(merge_ide_settings_jsonc(&idempotent, exe).is_ok());
     }
 }

@@ -716,7 +716,10 @@ fn json_schema_keys_match_between_uninitialized_and_initialized_commands() {
     let uninit_scan = report(root, &["scan", root.to_str().unwrap(), "--json"]);
     assert!(uninit_scan["projects"].is_array());
 
-    let _init_pack = report(root, &["pack", "--json"]);
+    let preview_pack = report(root, &["pack", "--json"]);
+    assert_eq!(preview_pack["applied"], false);
+    assert!(!root.join("store/managed-v1").exists());
+    let _init_pack = report(root, &["pack", "--apply", "--json"]);
     let init_status = report(root, &["status", "--json"]);
     let init_managed = init_status["managed"].as_object().unwrap();
     assert_eq!(init_managed["exists"], true);
@@ -742,4 +745,163 @@ fn json_schema_keys_match_between_uninitialized_and_initialized_commands() {
         .map(String::as_str)
         .collect();
     assert_eq!(uninit_policy_keys, init_policy_keys);
+}
+
+#[test]
+fn pack_and_prune_previews_do_not_initialize_store() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+    let pack_val = report(root, &["pack", "--json"]);
+    assert_eq!(pack_val["applied"], false);
+    assert!(!store.join("managed-v1").exists());
+    let prune_val = report(root, &["prune", "--json"]);
+    assert_eq!(prune_val["applied"], false);
+    assert!(!store.join("managed-v1").exists());
+}
+
+#[test]
+fn uninitialized_prune_preview_merges_limits_and_validates_host_volume() {
+    let project = project();
+    let root = project.path();
+    let store = root.join("store");
+
+    let uninit_prune = report(root, &["prune", "--max-size", "1GiB", "--json"]);
+    assert_eq!(uninit_prune["applied"], false);
+    assert_eq!(uninit_prune["policy"]["max_size"], 1u64 << 30);
+    assert_eq!(uninit_prune["policy"]["enabled"], false);
+    assert!(!store.join("managed-v1").exists());
+
+    let missing_vol = root.join("nonexistent-volume");
+    let bad_vol = cmd(root)
+        .args([
+            "prune",
+            "--host-volume",
+            missing_vol.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_vol.status.success(), "{bad_vol:?}");
+    assert!(!store.join("managed-v1").exists());
+
+    for args in [
+        &["pack", "--slot-id", "../bad", "--json"][..],
+        &["pack", "--if-enabled", "--slot-id", "../bad", "--json"][..],
+        &["pack", "--apply", "--slot-id", "../bad", "--json"][..],
+        &[
+            "pack",
+            "--apply",
+            "--background",
+            "--slot-id",
+            "../bad",
+            "--json",
+        ][..],
+        &[
+            "pack",
+            "--apply",
+            "--background",
+            "--if-enabled",
+            "--slot-id",
+            "../bad",
+            "--json",
+        ][..],
+        &[
+            "prune",
+            "--cargo-cache",
+            "--protect-slot",
+            "../bad",
+            "--json",
+        ][..],
+    ] {
+        let out = cmd(root).args(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}: {out:?}"
+        );
+    }
+
+    let _init = report(root, &["pack", "--apply", "--json"]);
+    let init_prune = report(root, &["prune", "--max-size", "1GiB", "--json"]);
+    assert_eq!(init_prune["applied"], false);
+    assert_eq!(uninit_prune["policy"], init_prune["policy"]);
+}
+
+#[test]
+fn doctor_apply_fails_closed_on_corrupt_archive_without_writing_policy() {
+    let project = project();
+    let root = project.path();
+    if !cargo_supports_build_dir(root) {
+        return;
+    }
+    ok(root, &["build", "--offline"]);
+    ok(
+        root,
+        &["pack", "--archive", "--apply", "--min-age-days", "0"],
+    );
+    let managed = root.join("store/managed-v1");
+    let slot = fs::read_dir(managed.join("slots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    fs::write(slot.join("archive.json"), "{corrupt").unwrap();
+    let policy_path = managed.join("policy.json");
+    assert!(!policy_path.exists());
+    let out = cmd(root).args(["doctor", "--apply"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(!policy_path.exists());
+}
+
+#[test]
+fn cli_json_parse_error_emits_valid_json_error() {
+    let project = project();
+    let root = project.path();
+    let out = cmd(root)
+        .args(["pack", "--unknown-flag-xyz", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("expected JSON on stdout: {e}: {:?}", out.stdout));
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["exit_code"], 2);
+    assert!(val["error"].is_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_handles_non_utf8_storage_dir_and_cargo_home() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = plain_project();
+    let root = temp.path();
+    let mut storage_bytes = root.as_os_str().as_bytes().to_vec();
+    storage_bytes.extend_from_slice(b"/store-\xff");
+    let mut cargo_bytes = root.as_os_str().as_bytes().to_vec();
+    cargo_bytes.extend_from_slice(b"/cargo-\xfe");
+    let non_utf8_storage = OsStr::from_bytes(&storage_bytes);
+    let non_utf8_cargo = OsStr::from_bytes(&cargo_bytes);
+    for args in [
+        &["policy"][..],
+        &["policy", "--json"][..],
+        &["status"][..],
+        &["status", "--json"][..],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(root)
+            .env("DYRUST_STORAGE_DIR", non_utf8_storage)
+            .env("CARGO_HOME", non_utf8_cargo)
+            .env("DYRUST_ENABLED", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "args={args:?} out={out:?}");
+        if args.contains(&"--json") {
+            let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(val.is_object(), "args={args:?} val={val}");
+        }
+    }
 }

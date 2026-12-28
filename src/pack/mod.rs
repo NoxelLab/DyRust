@@ -2,14 +2,14 @@ use crate::{
     blob,
     fs_util::{
         available_space, ensure_dir, ensure_dir_create, ensure_regular, file_disk_bytes, is_plain,
-        is_plain_dir, is_plain_path, read_json, remove_dir_all_safe, valid_key, write_json_atomic,
+        is_plain_dir, is_plain_path, read_json, valid_key, write_json_atomic,
     },
     hot, layout, os_compress, scan,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -151,6 +151,7 @@ fn discover_live_buckets_with_known(
     ensure_dir(target)?;
     let mut has_root_file = false;
     let mut buckets = Vec::new();
+    let mut seen = HashSet::new();
     for entry in fs::read_dir(target)? {
         let entry = entry?;
         let path = entry.path();
@@ -174,6 +175,10 @@ fn discover_live_buckets_with_known(
         if name.starts_with(".dyrust-adopt-trash-") {
             continue;
         }
+        ensure!(
+            !is_reserved_bucket_segment(&name),
+            "reserved profile directory name `{name}` in managed target"
+        );
         relative(&name)?;
         if is_triple_container(&path, &name, known_buckets)? {
             for child in fs::read_dir(&path)? {
@@ -189,15 +194,31 @@ fn discover_live_buckets_with_known(
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("non-UTF8 profile directory"))?;
+                ensure!(
+                    !is_reserved_bucket_segment(&child_name),
+                    "reserved profile directory name `{child_name}` in managed target"
+                );
                 let bucket = format!("{name}/{child_name}");
                 relative(&bucket)?;
+                ensure!(
+                    seen.insert(bucket.clone()),
+                    "duplicate discovered bucket key: {bucket}"
+                );
                 buckets.push((bucket, child_path, false));
             }
         } else {
+            ensure!(
+                seen.insert(name.clone()),
+                "duplicate discovered bucket key: {name}"
+            );
             buckets.push((name, path, false));
         }
     }
     if has_root_file {
+        ensure!(
+            seen.insert(ROOT_BUCKET.to_owned()),
+            "duplicate discovered bucket key: {ROOT_BUCKET}"
+        );
         buckets.push((ROOT_BUCKET.to_owned(), target.to_owned(), true));
     }
     buckets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -210,6 +231,7 @@ fn discover_pack_buckets(
 ) -> Result<Vec<(String, PathBuf, bool)>> {
     let live = discover_live_buckets_with_known(target, known_buckets)?;
     let mut out = Vec::with_capacity(live.len());
+    let mut seen = HashSet::new();
     for (bucket, root, files_only) in live {
         if !files_only && bucket != ROOT_BUCKET && bucket != "doc" && !bucket.ends_with("/doc") {
             let inc = root.join("incremental");
@@ -220,10 +242,19 @@ fn discover_pack_buckets(
                     inc.display()
                 );
                 if meta.is_dir() {
-                    out.push((format!("{bucket}{INCREMENTAL_SUFFIX}"), inc, false));
+                    let inc_bucket = format!("{bucket}{INCREMENTAL_SUFFIX}");
+                    ensure!(
+                        seen.insert(inc_bucket.clone()),
+                        "duplicate discovered pack bucket key: {inc_bucket}"
+                    );
+                    out.push((inc_bucket, inc, false));
                 }
             }
         }
+        ensure!(
+            seen.insert(bucket.clone()),
+            "duplicate discovered pack bucket key: {bucket}"
+        );
         out.push((bucket, root, files_only));
     }
     out.sort_by(|a, b| {
@@ -368,23 +399,43 @@ fn verify_unchanged(before: &Archive, after: &Archive) -> Result<()> {
     Ok(())
 }
 
+struct PackCtx<'a> {
+    objects: &'a Path,
+    index: &'a HashIndex,
+    jobs: usize,
+    force_verify_existing: bool,
+}
+
+type PackEntriesResult = (
+    Archive,
+    usize,
+    usize,
+    bool,
+    BTreeMap<String, crate::fs_util::StableFileFingerprint>,
+);
+
 fn pack_entries(
     bucket: &str,
     root: &Path,
     mut entries: Archive,
-    objects: &Path,
-    index: &HashIndex,
-    jobs: usize,
+    ctx: &PackCtx<'_>,
     should_stop: &(impl Fn() -> bool + Sync),
-) -> Result<(Archive, usize, usize, bool)> {
+) -> Result<PackEntriesResult> {
+    let objects = ctx.objects;
+    let index = ctx.index;
+    let jobs = ctx.jobs;
     let mut primaries: Vec<_> = entries
         .iter_mut()
         .filter(|(_, e)| !e.hash.is_empty() && e.link.is_none())
         .collect();
     primaries.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.size));
+    let verify_pack = std::env::var_os("DYRUST_VERIFY_PACK").is_some_and(|v| v == "1");
+    let full_verify = verify_pack || ctx.force_verify_existing;
     let hit_flags = std::sync::atomic::AtomicUsize::new(0);
     let hash_flags = std::sync::atomic::AtomicUsize::new(0);
     let yielded = std::sync::atomic::AtomicBool::new(false);
+    let fp_map: std::sync::Mutex<BTreeMap<String, crate::fs_util::StableFileFingerprint>> =
+        std::sync::Mutex::new(BTreeMap::new());
     parallel_with_init(
         &mut primaries,
         jobs,
@@ -394,36 +445,51 @@ fn pack_entries(
                 yielded.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
-            let cached = index.matches(bucket, name, e).or_else(|| {
-                is_debuginfo_rel_path(name)
-                    .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
-                    .flatten()
-            });
-            if let Some(cached_hash) = cached
-                && objects.join(cached_hash).try_exists()?
-                && blob::verify_existing_blob(objects, cached_hash, e.size, false).is_ok()
-            {
-                e.hash = cached_hash.to_owned();
-                hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
+            let src_path = root.join(*name);
+            let fp = crate::fs_util::hash_stable_regular_file(&src_path)?;
+            ensure!(fp.1 == e.size, "source file size changed while packing");
+            if !full_verify {
+                let cached = index.matches(bucket, name, e).or_else(|| {
+                    is_debuginfo_rel_path(name)
+                        .then(|| index.matches(&format!("{bucket}{DEBUGINFO_SUFFIX}"), name, e))
+                        .flatten()
+                });
+                if let Some(cached_hash) = cached
+                    && fp.3 == cached_hash
+                    && objects.join(cached_hash).try_exists()?
+                    && blob::verify_existing_blob(objects, cached_hash, e.size, false).is_ok()
+                {
+                    e.hash = cached_hash.to_owned();
+                    if let Ok(mut guard) = fp_map.lock() {
+                        guard.insert((*name).to_owned(), fp);
+                    }
+                    hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
             }
-            e.hash = blob::publish_file_with_scratch(
-                objects,
-                &root.join(*name),
-                e.size,
-                scratch,
-                false,
-            )?;
+            let published_hash =
+                blob::publish_file_with_scratch(objects, &src_path, e.size, scratch, full_verify)?;
+            ensure!(
+                published_hash == fp.3,
+                "source file contents changed while packing {}",
+                src_path.display()
+            );
+            e.hash = published_hash;
+            if let Ok(mut guard) = fp_map.lock() {
+                guard.insert((*name).to_owned(), fp);
+            }
             hash_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         },
     )?;
+    let mut source_fps = fp_map.into_inner().unwrap_or_default();
     if yielded.into_inner() {
         return Ok((
             entries,
             hit_flags.into_inner(),
             hash_flags.into_inner(),
             true,
+            source_fps,
         ));
     }
     let hits = hit_flags.into_inner();
@@ -446,8 +512,14 @@ fn pack_entries(
         if let Some(entry) = entries.get_mut(&name) {
             entry.hash = hash;
         }
+        let link_fp = crate::fs_util::hash_stable_regular_file(&root.join(&name))?;
+        ensure!(
+            source_fps.get(&alias).is_some_and(|p| p.3 == link_fp.3),
+            "hard link source changed while packing: {name}"
+        );
+        source_fps.insert(name, link_fp);
     }
-    Ok((entries, hits, hashed, false))
+    Ok((entries, hits, hashed, false, source_fps))
 }
 
 #[cfg(test)]
@@ -455,31 +527,35 @@ pub(crate) fn freeze(slot: &Path, objects: &Path) -> Result<()> {
     freeze_slot(slot, objects).map(|_| ())
 }
 
-fn remove_bucket_files(
-    target: &Path,
+#[cfg(test)]
+type PackPathHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_EMPTY_BUCKET_REMOVE_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_FREEZE_PRE_MOVE_SNAP_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_FREEZE_MOVE_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
+    static FAIL_AFTER_FREEZE_ARCHIVE_BEFORE_MOVE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_AFTER_FREEZE_MOVE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_FREEZE_POST_MOVE_VERIFY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn take_pack_path_hook(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<(PathBuf, PackPathHook)>>>,
     path: &Path,
-    files_only: bool,
-    entries: &Archive,
-) -> Result<()> {
-    if files_only {
-        for name in entries.keys() {
-            let f = path.join(relative(name)?);
-            if f.try_exists()? {
-                ensure_regular(&f)?;
-                fs::remove_file(f)?;
-            }
+) {
+    let hook = slot.with(|cell| {
+        let mut cur = cell.borrow_mut();
+        if cur.as_ref().is_some_and(|(want, _)| want == path) {
+            cur.take().map(|(_, f)| f)
+        } else {
+            None
         }
-    } else if path.try_exists()? {
-        remove_dir_all_safe(path)?;
-        if let Some(parent) = path.parent()
-            && parent != target
-            && parent.try_exists()?
-            && fs::read_dir(parent)?.next().is_none()
-        {
-            let _ = fs::remove_dir(parent);
-        }
+    });
+    if let Some(f) = hook {
+        f(path);
     }
-    Ok(())
 }
 
 fn rollback_archive(
@@ -506,19 +582,25 @@ fn rollback_archive(
     Ok(())
 }
 
-fn preserve_staging(slot: &Path, dir: tempfile::TempDir) -> PathBuf {
+pub(crate) fn preserve_staging(_slot: &Path, dir: OwnedRestoreStaging) -> PathBuf {
+    let dir_id = dir.dir_id();
     let path = dir.keep();
-    if let Some(suffix) = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.strip_prefix(STAGING))
-    {
-        let preserved = slot.join(format!(".dyrust-preserved-{suffix}"));
-        if publish_directory(&path, &preserved).is_ok() {
-            return preserved;
-        }
+    preserve_path_in_place_checked(&path, &dir_id)
+}
+
+pub(crate) fn cleanup_owned_staging_preserving_unknown(slot: &Path, staging: OwnedRestoreStaging) {
+    let _ = crate::fs_util::remove_owned_files_preserving_unknown(
+        staging.path(),
+        staging.owned_inventory(),
+    );
+    if matches!(
+        staging.path().symlink_metadata(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ) {
+        let _ = staging.keep();
+    } else {
+        let _ = preserve_staging(slot, staging);
     }
-    path
 }
 
 fn bucket_publish_order(bucket: &str) -> u8 {
@@ -830,6 +912,11 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                 || !slot_archive.buckets.contains_key(&bucket),
             "bucket already archived: {bucket}"
         );
+        let root_id = if !files_only {
+            Some(crate::fs_util::dir_identity(&root)?)
+        } else {
+            None
+        };
         let Some((entries, logical_bytes)) =
             snapshot_dir_interruptible(&root, files_only, should_stop)?
         else {
@@ -837,7 +924,17 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             return Ok(stats);
         };
         if entries.is_empty() {
-            remove_bucket_files(&target, &root, files_only, &entries)?;
+            if !files_only && let Some(rid) = root_id {
+                #[cfg(test)]
+                take_pack_path_hook(&BEFORE_EMPTY_BUCKET_REMOVE_HOOK, &root);
+                crate::fs_util::remove_empty_dir_checked(&root, &rid)?;
+                if let Some(parent) = root.parent()
+                    && parent != target
+                    && let Ok(pid) = crate::fs_util::dir_identity(parent)
+                {
+                    let _ = crate::fs_util::remove_empty_dir_checked(parent, &pid);
+                }
+            }
             continue;
         }
         if bucket == ROOT_BUCKET
@@ -848,8 +945,14 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                 .all(|name| !prev.entries.contains_key(name) || is_cargo_root_meta_file(name));
             ensure!(safe_merge, "bucket already archived: {bucket}");
         }
-        let (packed, hits, hashed, yielded) =
-            pack_entries(&bucket, &root, entries, objects, &index, jobs, should_stop)?;
+        let pack_ctx = PackCtx {
+            objects,
+            index: &index,
+            jobs,
+            force_verify_existing: false,
+        };
+        let (packed, hits, hashed, yielded, source_fps) =
+            pack_entries(&bucket, &root, entries, &pack_ctx, should_stop)?;
         if yielded {
             stats.yielded = true;
             return Ok(stats);
@@ -859,6 +962,58 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             return Ok(stats);
         };
         verify_unchanged(&packed, &after)?;
+        let pre_move_inv = if !files_only {
+            #[cfg(test)]
+            take_pack_path_hook(&BEFORE_FREEZE_PRE_MOVE_SNAP_HOOK, &root);
+            let inv = crate::fs_util::snapshot_owned_tree(&root)?;
+            if let Some(rid) = root_id {
+                ensure!(
+                    inv.root_id == rid,
+                    "bucket root directory changed while packing: {}",
+                    root.display()
+                );
+            }
+            let mut expected_files = BTreeMap::new();
+            for (name, expected_fp) in &source_fps {
+                expected_files.insert(relative(name)?.to_path_buf(), expected_fp.clone());
+            }
+            ensure!(
+                inv.files == expected_files,
+                "source file set changed before move in {bucket}"
+            );
+            let mut expected_dirs = BTreeSet::new();
+            for (name, e) in &packed {
+                let rel = relative(name)?;
+                if e.hash.is_empty() {
+                    expected_dirs.insert(rel.to_path_buf());
+                }
+                let mut cur = rel.parent();
+                while let Some(p) = cur {
+                    if p.as_os_str().is_empty() {
+                        break;
+                    }
+                    expected_dirs.insert(p.to_path_buf());
+                    cur = p.parent();
+                }
+            }
+            let observed_dirs: BTreeSet<PathBuf> = inv.dirs.keys().cloned().collect();
+            ensure!(
+                observed_dirs == expected_dirs,
+                "source directory set changed before move in {bucket}"
+            );
+            Some(inv)
+        } else {
+            for (name, expected_fp) in &source_fps {
+                ensure!(
+                    crate::fs_util::hash_stable_regular_file(&root.join(relative(name)?))
+                        .ok()
+                        .as_ref()
+                        == Some(expected_fp),
+                    "source file changed before move: {name}"
+                );
+            }
+            None
+        };
         let prev_bucket = slot_archive.buckets.get(&bucket).cloned();
         let mut old_hashes: HashSet<String> = prev_bucket
             .iter()
@@ -933,16 +1088,73 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             stats.yielded = true;
             return Ok(stats);
         }
+        if hashed > 0 {
+            crate::fs_util::sync_dir(objects)?;
+        }
         write_json_atomic(&archive_path, &slot_archive, true)?;
+        #[cfg(test)]
+        if FAIL_AFTER_FREEZE_ARCHIVE_BEFORE_MOVE_ONCE.with(|c| c.replace(false)) {
+            anyhow::bail!("injected interruption after archive publish before move");
+        }
         if !files_only {
-            let moved_res = (|| -> Result<(tempfile::TempDir, PathBuf)> {
-                let t = staging_dir(slot)?;
-                let moved = t.path().join("bucket");
-                publish_directory(&root, &moved)?;
-                Ok((t, moved))
-            })();
-            match moved_res {
-                Ok((t, moved)) => {
+            let root_inv = pre_move_inv.as_ref().context("missing root inventory")?;
+            let mut t = match backup_staging_dir(slot) {
+                Ok(t) => t,
+                Err(err) => {
+                    let mut rb_err = None;
+                    if let Some(dbg_name) = &debug_bucket_name
+                        && let Err(e) = rollback_archive(
+                            &archive_path,
+                            &mut slot_archive,
+                            dbg_name,
+                            prev_debug_bucket,
+                        )
+                    {
+                        rb_err = Some(e);
+                    }
+                    if let Err(e) =
+                        rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
+                    {
+                        rb_err = Some(e);
+                    }
+                    if let Some(rb_err) = rb_err {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "stage packed bucket {bucket} (archive rollback failed: {rb_err:#})"
+                            )
+                        });
+                    }
+                    return Err(err).with_context(|| format!("stage packed bucket {bucket}"));
+                }
+            };
+            let moved = t.path().join("bucket");
+            #[cfg(test)]
+            take_pack_path_hook(&BEFORE_FREEZE_MOVE_HOOK, &root);
+            #[cfg(test)]
+            if FAIL_FREEZE_POST_MOVE_VERIFY_ONCE.with(|c| c.replace(false)) {
+                set_fail_post_move_verify_on(moved.clone());
+            }
+            match publish_directory_checked_outcome(&root, &moved, &root_inv.root_id) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if FAIL_AFTER_FREEZE_MOVE_ONCE.with(|c| c.replace(false)) {
+                        let _ = t.keep_abandoned();
+                        anyhow::bail!("injected interruption after moving live bucket");
+                    }
+                    let mut t_inv = crate::fs_util::OwnedTreeInventory {
+                        root_id: t.dir_id(),
+                        dirs: BTreeMap::from([(PathBuf::from("bucket"), root_inv.root_id)]),
+                        files: BTreeMap::new(),
+                    };
+                    for (d, id) in &root_inv.dirs {
+                        t_inv.dirs.insert(PathBuf::from("bucket").join(d), *id);
+                    }
+                    for (f, fp) in &root_inv.files {
+                        t_inv
+                            .files
+                            .insert(PathBuf::from("bucket").join(f), fp.clone());
+                    }
+                    t.set_owned_inventory(t_inv)?;
                     if !regular_entries.is_empty() {
                         index.record_bucket(&bucket, &regular_entries);
                     }
@@ -958,9 +1170,12 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                         .unwrap_or_default();
                     index.save(slot);
                     stats.replaced_hashes.extend(old_hashes);
-                    if let Err(err) = remove_dir_all_safe(&moved) {
-                        eprintln!("dyrust: deferred cleanup of {}: {err}", moved.display());
-                        let _ = t.keep();
+                    let backup_path = t.path().to_owned();
+                    if let Err(err) = t.commit_and_remove_backup(&moved, root_inv) {
+                        eprintln!(
+                            "dyrust: deferred cleanup of {}: {err}",
+                            backup_path.display()
+                        );
                     }
                     if let Some(parent) = root.parent()
                         && parent != target
@@ -970,7 +1185,16 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                         let _ = fs::remove_dir(parent);
                     }
                 }
-                Err(err) => {
+                Err(CheckedMoveError::MovedVerifyFailed(err)) => {
+                    let kept = preserve_staging(slot, t);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "verify moved bucket {bucket} (archive retained; moved bucket preserved at {})",
+                            kept.join("bucket").display()
+                        )
+                    });
+                }
+                Err(CheckedMoveError::NotMoved(err)) => {
                     let mut rb_err = None;
                     if let Some(dbg_name) = &debug_bucket_name
                         && let Err(e) = rollback_archive(
@@ -998,7 +1222,7 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                 }
             }
         } else {
-            let t = match staging_dir(slot) {
+            let mut t = match backup_staging_dir(slot) {
                 Ok(t) => t,
                 Err(err) => {
                     if let Err(rb_err) =
@@ -1013,20 +1237,33 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                     return Err(err).with_context(|| format!("stage packed bucket {bucket}"));
                 }
             };
-            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut moved: Vec<(PathBuf, PathBuf, crate::fs_util::StableFileFingerprint)> =
+                Vec::new();
+            let mut staged_inv = crate::fs_util::OwnedTreeInventory {
+                root_id: t.dir_id(),
+                dirs: BTreeMap::new(),
+                files: BTreeMap::new(),
+            };
             let move_res = (|| -> Result<()> {
                 for name in &live_keys {
                     let src = root.join(relative(name)?);
                     if !src.try_exists()? {
                         continue;
                     }
+                    let fp = source_fps
+                        .get(name)
+                        .with_context(|| format!("missing source fingerprint for {name}"))?
+                        .clone();
                     ensure_regular(&src)?;
-                    let dst = t.path().join(relative(name)?);
+                    let rel = relative(name)?.to_path_buf();
+                    let dst = t.path().join(&rel);
                     publish_directory(&src, &dst)?;
-                    moved.push((src, dst));
+                    staged_inv.files.insert(rel, fp.clone());
+                    moved.push((src, dst, fp));
                 }
                 Ok(())
             })();
+            t.set_owned_inventory(staged_inv.clone())?;
             match move_res {
                 Ok(()) => {
                     index.record_bucket(&bucket, &regular_entries);
@@ -1036,15 +1273,16 @@ pub(crate) fn freeze_slot_filtered_interruptible(
                     index.save(slot);
                     stats.replaced_hashes.extend(old_hashes);
                     let path = t.path().to_owned();
-                    if let Err(err) = remove_dir_all_safe(&path) {
+                    if let Err(err) = t.commit_and_remove_backup_root(&staged_inv) {
                         eprintln!("dyrust: deferred cleanup of {}: {err}", path.display());
-                        let _ = t.keep();
                     }
                 }
                 Err(err) => {
                     let mut rb_failed = false;
-                    for (orig, tmp_dst) in moved.into_iter().rev() {
-                        if publish_directory(&tmp_dst, &orig).is_err() {
+                    for (orig, tmp_dst, fp) in moved.into_iter().rev() {
+                        if publish_entry_noclobber_outcome(&tmp_dst, &orig, &fp.0, false, false)
+                            .is_err()
+                        {
                             rb_failed = true;
                         }
                     }
@@ -1081,29 +1319,60 @@ pub(crate) fn freeze_slot_filtered_interruptible(
     Ok(stats)
 }
 
+pub(crate) struct ExternalPackBucket {
+    pub(crate) bucket: String,
+    pub(crate) root: PathBuf,
+    pub(crate) subdirs: Vec<String>,
+    pub(crate) v2_units: Option<BTreeSet<(String, String)>>,
+}
+
 pub(crate) fn freeze_external_buckets(
     slot: &Path,
     objects: &Path,
-    buckets: Vec<(String, PathBuf, Vec<String>)>,
-) -> Result<PackStats> {
+    buckets: Vec<ExternalPackBucket>,
+) -> Result<(PackStats, crate::scan::Id, crate::scan::Id)> {
     let archive_path = slot.join("archive.json");
-    ensure!(!archive_path.try_exists()?, "slot already archived");
+    let index_path = slot.join("index.json");
+    ensure!(
+        matches!(archive_path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "slot already archived"
+    );
+    ensure!(
+        matches!(index_path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "slot staging already contains index.json"
+    );
+    let mut seen_buckets = HashSet::new();
+    for item in &buckets {
+        validate_archive_bucket_name(&item.bucket)?;
+        ensure!(
+            seen_buckets.insert(item.bucket.clone()),
+            "duplicate external bucket key: {}",
+            item.bucket
+        );
+    }
     let mut slot_archive = SlotArchive::empty();
-    let mut index = HashIndex::load(slot);
+    let mut index = HashIndex::default();
     let jobs = jobs();
     let mut stats = PackStats::default();
-    for (bucket, root, subdirs) in buckets {
-        let (entries, logical_bytes) = snapshot_selected(&root, &subdirs)?;
+    for item in buckets {
+        let (entries, logical_bytes) =
+            snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
         if entries.is_empty() {
             continue;
         }
-        let (packed, hits, hashed, _) =
-            pack_entries(&bucket, &root, entries, objects, &index, jobs, &|| false)?;
-        let (after, _) = snapshot_selected(&root, &subdirs)?;
+        let pack_ctx = PackCtx {
+            objects,
+            index: &index,
+            jobs,
+            force_verify_existing: true,
+        };
+        let (packed, hits, hashed, _, _) =
+            pack_entries(&item.bucket, &item.root, entries, &pack_ctx, &|| false)?;
+        let (after, _) = snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
         verify_unchanged(&packed, &after)?;
-        index.record_bucket(&bucket, &packed);
+        index.record_bucket(&item.bucket, &packed);
         slot_archive.buckets.insert(
-            bucket,
+            item.bucket,
             BucketManifest {
                 logical_bytes,
                 entries: packed,
@@ -1115,15 +1384,23 @@ pub(crate) fn freeze_external_buckets(
         stats.hashed_files += hashed;
     }
     ensure!(!slot_archive.buckets.is_empty(), "no adoptable artifacts");
+    if stats.hashed_files > 0 {
+        crate::fs_util::sync_dir_strict(objects)?;
+    }
     index.saved_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    write_json_atomic(&archive_path, &slot_archive, true)?;
-    index.save(slot);
-    Ok(stats)
+    let archive_id = crate::fs_util::write_json_noclobber(&archive_path, &slot_archive, true)?;
+    let index_id = index.save_noclobber(slot)?;
+    crate::fs_util::sync_dir_strict(slot)?;
+    Ok((stats, archive_id, index_id))
 }
 
-fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> {
+fn snapshot_selected(
+    root: &Path,
+    subdirs: &[String],
+    expected_v2_units: Option<&BTreeSet<(String, String)>>,
+) -> Result<(Archive, u64)> {
     let mut builder = SnapshotBuilder::default();
     ensure_dir(root)?;
     for sub in subdirs {
@@ -1132,20 +1409,25 @@ fn snapshot_selected(root: &Path, subdirs: &[String]) -> Result<(Archive, u64)> 
         } else {
             root.join(sub)
         };
-        if !base.try_exists()? {
-            continue;
-        }
         ensure_dir(&base)?;
         if sub == "build" {
-            let mut units: Vec<_> = layout::v2_packable_units(root).into_iter().collect();
-            if units.is_empty() {
-                continue;
+            let discovered: BTreeSet<(String, String)> = layout::v2_packable_units_strict(root)?
+                .into_iter()
+                .collect();
+            if let Some(expected) = expected_v2_units {
+                ensure!(
+                    discovered == *expected,
+                    "selected v2 build units changed while packing"
+                );
             }
-            units.sort();
+            ensure!(
+                !discovered.is_empty(),
+                "selected build directory lost v2 units"
+            );
             let base_meta = base.symlink_metadata()?;
             builder.record_entry(sub.clone(), &base, &base_meta)?;
             let mut seen_pkgs = HashSet::new();
-            for (pkg, hash) in units {
+            for (pkg, hash) in discovered {
                 let pkg_dir = base.join(&pkg);
                 ensure_dir(&pkg_dir)?;
                 if seen_pkgs.insert(pkg.clone()) {

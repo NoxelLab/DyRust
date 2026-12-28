@@ -138,7 +138,7 @@ pub(crate) fn inspect_for_doctor() -> Result<Option<Value>> {
     let (git_checkouts, git_checkouts_disk) =
         dir_size_pair_readonly(&home.join("git").join("checkouts"));
     Ok(Some(json!({
-        "path": home,
+        "path": home.to_string_lossy(),
         "registry_src_bytes": registry_src,
         "registry_src_disk_bytes": registry_src_disk,
         "git_checkouts_bytes": git_checkouts,
@@ -175,7 +175,7 @@ fn inspect_in(home: &Path) -> Result<Option<Value>> {
         .saturating_add(git_db_disk)
         .saturating_add(bin_disk);
     Ok(Some(json!({
-        "path": home,
+        "path": home.to_string_lossy(),
         "registry_cache_bytes": registry_cache,
         "registry_cache_disk_bytes": registry_cache_disk,
         "registry_src_bytes": registry_src,
@@ -243,7 +243,7 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
         return Ok(Some(json!({
             "action": "compress_in_place",
             "scope": "cargo_home",
-            "path": home,
+            "path": home.to_string_lossy(),
             "bytes": logical,
             "disk_before_bytes": disk,
             "files_uncompressed": uncompressed_count,
@@ -255,7 +255,7 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
         let Some(file) = try_open_lock_exclusive(&lock_path)? else {
             return Ok(Some(json!({
                 "action": "skip_busy_cargo_home",
-                "path": home,
+                "path": home.to_string_lossy(),
             })));
         };
         _cache_locks.push(file);
@@ -282,7 +282,7 @@ pub(crate) fn compress_cache_in(home: &Path, apply: bool, fast: bool) -> Result<
     Ok(Some(json!({
         "action": "compress_in_place",
         "scope": "cargo_home",
-        "path": home,
+        "path": home.to_string_lossy(),
         "bytes": logical,
         "disk_before_bytes": before_disk,
         "disk_after_bytes": after_disk,
@@ -309,7 +309,7 @@ fn prune_cache_in(home: &Path, apply: bool) -> Result<Value> {
         Err(e) if e.kind() == io::ErrorKind::NotFound
     ) {
         return Ok(json!({
-            "path": home,
+            "path": home.to_string_lossy(),
             "applied": apply,
             "planned_removal_bytes": 0,
             "actions": [],
@@ -345,7 +345,7 @@ fn prune_cache_in(home: &Path, apply: bool) -> Result<Value> {
         }
         actions.push(json!({
             "action": "cargo_cache",
-            "path": dir,
+            "path": dir.to_string_lossy(),
             "bytes": bytes,
         }));
         if apply {
@@ -354,7 +354,7 @@ fn prune_cache_in(home: &Path, apply: bool) -> Result<Value> {
         planned = planned.saturating_add(bytes);
     }
     Ok(json!({
-        "path": home,
+        "path": home.to_string_lossy(),
         "applied": apply,
         "planned_removal_bytes": planned,
         "actions": actions,

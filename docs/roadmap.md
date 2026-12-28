@@ -5,6 +5,7 @@ With `v0.3.0`, DyRust delivers local single-machine disk reclamation (69–94%),
 This roadmap splits upcoming work into two horizons:
 
 - **`v0.4.0` (Implemented — Local Experience Maximization)**: unchanged workspace crate seeding across worktrees, live cross-repo deduplication with `CARGO_HOME` transparent compression and full `on disk` visibility, and `dyrust doctor` diagnostics.
+- **`v0.5.0` (In Progress — Reliability & Verification Hardening)**: build-input provenance for workspace seeding (`workspace-provenance.json`), unconditional SHA-256 restore/hot verification and `DYRUST_VERIFY_PACK=1` source rehashing, child registration/generation-guarded recovery, transactional deferred `clean`, CAS durability barriers, immutable release SHA pinning with Cargo 1.91 CI checks, typed store reporting, and deterministic parser fuzzing.
 - **`Future (v1.0+)` (Remote CAS & CI ⇄ Local Seeding)**: incremental crate-level remote caching and bidirectional CI-to-local seeding.
 
 ## Guiding Principles

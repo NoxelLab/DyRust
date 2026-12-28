@@ -447,6 +447,8 @@ pub(super) fn project_live_files(
     staging: &Path,
     files: &[SeedFile],
     workspace_members: &HashSet<String>,
+    dirs_out: &mut BTreeMap<PathBuf, crate::scan::Id>,
+    files_out: &mut BTreeMap<PathBuf, crate::fs_util::StableFileFingerprint>,
 ) -> Result<(usize, u64)> {
     let mut dirs = Vec::new();
     for file in files {
@@ -466,20 +468,41 @@ pub(super) fn project_live_files(
     dirs.dedup();
     for dir in dirs {
         if !dir.try_exists()? {
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(&dir)?;
+        }
+        if let Ok(rel) = dir.strip_prefix(staging) {
+            for anc in rel.ancestors() {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                if let Ok(id) = crate::fs_util::dir_identity(&staging.join(anc)) {
+                    dirs_out.entry(anc.to_path_buf()).or_insert(id);
+                }
+            }
         }
     }
     let norm_members = hot::normalized_members(workspace_members);
     let mut items: Vec<&SeedFile> = files.iter().collect();
     let total = std::sync::atomic::AtomicU64::new(0);
     let count = std::sync::atomic::AtomicUsize::new(0);
-    pack::parallel(&mut items, pack::jobs(), |file| {
-        let dest = staging.join(pack::relative(&file.rel)?);
+    let projected = std::sync::Mutex::new(BTreeMap::new());
+    let work_res = pack::parallel(&mut items, pack::jobs(), |file| {
+        let rel = pack::relative(&file.rel)?;
+        let src_fp = crate::fs_util::hash_stable_regular_file(&file.src)?;
+        anyhow::ensure!(
+            src_fp.1 == file.len,
+            "live donor file size changed before projection: {}",
+            file.src.display()
+        );
+        let dest = staging.join(rel);
         let placed = if file.len >= hot::HOT_MIN_FILE_BYTES
             && hot::is_immutable_dep_artifact(&file.rel, &norm_members)
         {
             let reflinked = match try_reflink(&file.src, &dest) {
                 Ok(true) => {
+                    let created_id = crate::fs_util::open_regular_read(&dest)
+                        .ok()
+                        .and_then(|f| crate::scan::identity_from_file(&dest, &f).ok());
                     let meta_ok = fs::symlink_metadata(&file.src)
                         .ok()
                         .and_then(|meta| {
@@ -507,7 +530,15 @@ pub(super) fn project_live_files(
                     if meta_ok {
                         true
                     } else {
-                        let _ = fs::remove_file(&dest);
+                        if let Some(cid) = created_id
+                            && crate::fs_util::open_regular_read(&dest)
+                                .ok()
+                                .and_then(|f| crate::scan::identity_from_file(&dest, &f).ok())
+                                .as_ref()
+                                == Some(&cid)
+                        {
+                            let _ = fs::remove_file(&dest);
+                        }
                         false
                     }
                 }
@@ -525,22 +556,23 @@ pub(super) fn project_live_files(
         if !placed {
             clone_or_copy(&file.src, &dest)?;
         }
+        let dst_fp = crate::fs_util::hash_stable_regular_file(&dest)?;
+        anyhow::ensure!(
+            dst_fp.1 == src_fp.1 && dst_fp.3 == src_fp.3,
+            "projected live donor file content mismatch: {}",
+            dest.display()
+        );
+        projected
+            .lock()
+            .map_err(|_| anyhow::anyhow!("projected fingerprint map poisoned"))?
+            .insert(rel.to_path_buf(), dst_fp);
         count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         total.fetch_add(file.len, std::sync::atomic::Ordering::Relaxed);
         Ok(())
-    })?;
-    Ok((count.into_inner(), total.into_inner()))
-}
-
-pub(super) fn entry_size(path: &Path) -> u64 {
-    let Ok(meta) = path.symlink_metadata() else {
-        return 0;
-    };
-    if meta.is_file() {
-        meta.len()
-    } else if meta.is_dir() {
-        pack::size(path).unwrap_or(0)
-    } else {
-        0
+    });
+    if let Ok(mut guard) = projected.lock() {
+        files_out.extend(std::mem::take(&mut *guard));
     }
+    work_res?;
+    Ok((count.into_inner(), total.into_inner()))
 }

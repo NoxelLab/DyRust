@@ -194,15 +194,13 @@ fn concurrent_multi_process_store_operations_stay_consistent() {
             .is_some_and(Vec::is_empty),
         "{status_val}"
     );
-    let test_out = run_in(
-        &proj_a,
-        &store,
-        &cargo_home,
-        &["test", "--lib", "--offline"],
-    );
-    assert!(
-        test_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&test_out.stderr)
-    );
+    assert_eq!(status_val["managed"]["quarantine_bytes"], 0, "{status_val}");
+    for proj in [proj_a.as_path(), proj_b.as_path()] {
+        let test_out = run_in(proj, &store, &cargo_home, &["test", "--lib", "--offline"]);
+        assert!(
+            test_out.status.success(),
+            "{proj:?}: {}",
+            String::from_utf8_lossy(&test_out.stderr)
+        );
+    }
 }

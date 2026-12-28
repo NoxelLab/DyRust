@@ -190,8 +190,12 @@ struct WatchedFile {
     mtime_nanos: u128,
 }
 
+const META_CACHE_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct CachedMetadata {
+    #[serde(default)]
+    schema_version: u32,
     workspace_root: PathBuf,
     target_directory: String,
     workspace_members: Vec<String>,
@@ -277,11 +281,6 @@ pub(crate) fn repo_lineage(workspace_root: &Path) -> Option<String> {
     hasher.update([0u8]);
     hasher.update(rel.as_bytes());
     Some(hex::encode(hasher.finalize())[..32].to_owned())
-}
-
-pub(crate) fn git_index_path(workspace_root: &Path) -> Option<PathBuf> {
-    let (worktree_git_dir, _, _) = git_worktree_info(workspace_root)?;
-    Some(worktree_git_dir.join("index"))
 }
 
 fn now_nanos() -> u128 {
@@ -562,6 +561,9 @@ pub(crate) fn load_cached(cache_dir: &Path, key: &str) -> Option<ResolvedMetadat
     }
     let path = cache_dir.join(format!("{key}.json"));
     let cached: CachedMetadata = read_json(&path).ok()?;
+    if cached.schema_version != META_CACHE_SCHEMA_VERSION {
+        return None;
+    }
     if !watched_valid(&cached.watched) {
         return None;
     }
@@ -619,6 +621,7 @@ pub(crate) fn save_cached(
     let mut members: Vec<String> = resolved.workspace_members.iter().cloned().collect();
     members.sort();
     let cached = CachedMetadata {
+        schema_version: META_CACHE_SCHEMA_VERSION,
         workspace_root: resolved.workspace_root.clone(),
         target_directory: resolved.target_directory.clone(),
         workspace_members: members,
@@ -973,7 +976,6 @@ mod tests {
         fs::create_dir_all(&plain)?;
         assert!(git_worktree_info(&plain).is_none());
         assert!(repo_lineage(&plain).is_none());
-        assert!(git_index_path(&plain).is_none());
 
         let main_repo = temp.path().join("repo");
         let common_git = main_repo.join(".git");
@@ -995,10 +997,7 @@ mod tests {
         assert_eq!(main_lineage, wt_lineage);
         assert_eq!(repo_lineage(&sub).unwrap(), repo_lineage(&wt_sub).unwrap());
         assert_ne!(main_lineage, repo_lineage(&sub).unwrap());
-        assert_eq!(
-            git_index_path(&wt).unwrap(),
-            wt_git.canonicalize()?.join("index")
-        );
+        assert_eq!(git_worktree_info(&wt).unwrap().0, wt_git.canonicalize()?);
 
         let cache = temp.path().join("meta-cache");
         let manifest = plain.join("Cargo.toml");

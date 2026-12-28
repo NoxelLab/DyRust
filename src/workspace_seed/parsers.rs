@@ -145,7 +145,7 @@ fn path_within_member(norm: &str, rel_dir: &str) -> bool {
     }
 }
 
-pub(super) fn parse_rustc_dep_file(
+pub(crate) fn parse_rustc_dep_file(
     content: &str,
     rel_dir: &str,
     src_variants: &[String],
@@ -226,7 +226,7 @@ fn read_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     String::from_utf8(slice.to_vec()).ok()
 }
 
-pub(super) fn verify_cargo_dep_info_bin(
+pub(crate) fn verify_cargo_dep_info_bin(
     bytes: &[u8],
     src_variants: &[String],
     env_lookup: &impl Fn(&str) -> Option<String>,

@@ -316,7 +316,7 @@ pub(super) fn lock_and_compress_final_target(
             return Ok(Some(json!({
                 "action": "yield_to_foreground",
                 "scope": "target",
-                "path": ctx.td,
+                "path": ctx.td.to_string_lossy(),
             })));
         }
         let guard = match try_open_lock_exclusive(&slot_path.join("lease.lock")) {
@@ -331,6 +331,9 @@ pub(super) fn lock_and_compress_final_target(
             }
             Err(err) => return Err(err),
         };
+        if is_slot_quarantined(&slot_path) {
+            return Ok(None);
+        }
         let Ok(cur) = read_json::<Meta>(&slot_path.join("meta.json")) else {
             return Ok(None);
         };
@@ -361,7 +364,7 @@ pub(super) fn lock_and_compress_final_target(
             return Ok(Some(json!({
                 "action": "yield_to_foreground",
                 "scope": "target",
-                "path": ctx.td,
+                "path": ctx.td.to_string_lossy(),
             })));
         };
         if bytes == 0 {
@@ -370,7 +373,7 @@ pub(super) fn lock_and_compress_final_target(
         return Ok(Some(json!({
             "action": "skip_unsupported_in_place",
             "scope": "target",
-            "path": ctx.td,
+            "path": ctx.td.to_string_lossy(),
             "bytes": bytes,
         })));
     }
@@ -388,7 +391,7 @@ pub(super) fn lock_and_compress_final_target(
         return Ok(Some(json!({
             "action": "yield_to_foreground",
             "scope": "target",
-            "path": ctx.td,
+            "path": ctx.td.to_string_lossy(),
         })));
     }
     if st.files_scanned == 0 && st.before_logical_bytes == 0 {
@@ -397,7 +400,7 @@ pub(super) fn lock_and_compress_final_target(
     Ok(Some(json!({
         "action": "compress_in_place",
         "scope": "target",
-        "path": ctx.td,
+        "path": ctx.td.to_string_lossy(),
         "bytes": st.before_logical_bytes,
         "disk_before_bytes": st.before_disk_bytes,
         "disk_after_bytes": st.after_disk_bytes,
@@ -428,7 +431,7 @@ pub(super) fn compress_shared_slots_in_place(
             return Ok(Some(json!({
                 "action": "yield_to_foreground",
                 "scope": "shared",
-                "path": root.join("slots"),
+                "path": root.join("slots").to_string_lossy(),
             })));
         }
         let guard = match try_open_lock_exclusive(&slot_path.join("lease.lock")) {
@@ -443,6 +446,9 @@ pub(super) fn compress_shared_slots_in_place(
             }
             Err(err) => return Err(err),
         };
+        if is_slot_quarantined(slot_path) {
+            continue;
+        }
         let Ok(cur) = read_json::<Meta>(&slot_path.join("meta.json")) else {
             continue;
         };
@@ -478,7 +484,7 @@ pub(super) fn compress_shared_slots_in_place(
         return Ok(Some(json!({
             "action": "yield_to_foreground",
             "scope": "shared",
-            "path": root.join("slots"),
+            "path": root.join("slots").to_string_lossy(),
         })));
     }
     if st.files_compressed == 0 {
@@ -487,7 +493,7 @@ pub(super) fn compress_shared_slots_in_place(
     Ok(Some(json!({
         "action": "compress_in_place",
         "scope": "shared",
-        "path": root.join("slots"),
+        "path": root.join("slots").to_string_lossy(),
         "bytes": st.before_disk_bytes,
         "disk_before_bytes": st.before_disk_bytes,
         "disk_after_bytes": st.after_disk_bytes,
@@ -499,6 +505,313 @@ pub(super) struct PackUnlockedOutcome {
     pub(super) plans: Vec<Value>,
     pub(super) harvested: bool,
     pub(super) yielded: bool,
+}
+
+struct SlotPackLoopCtx<'a> {
+    root: &'a Path,
+    objects: &'a Path,
+    host_volume: Option<&'a Path>,
+    in_place_backend: os_compress::CompressionBackend,
+    opts: &'a PackUnlockedOpts<'a>,
+}
+
+struct SlotPackLoopState {
+    plans: Vec<Value>,
+    replaced_by_slot: Vec<(PathBuf, HashSet<String>)>,
+    shared_primary_slots: HashSet<PathBuf>,
+    yielded_slots: HashSet<PathBuf>,
+    yielded_targets: HashSet<PathBuf>,
+    harvested: bool,
+}
+
+fn persist_meta_logged(meta_path: &Path, meta: &Meta) {
+    if let Err(err) = write_json(meta_path, meta) {
+        crate::fs_util::debug_log(
+            "pack",
+            format!("failed to update {}: {err:#}", meta_path.display()),
+        );
+    }
+}
+
+fn record_yielded_slot(slot_path: &Path, target_dir: Option<&str>, state: &mut SlotPackLoopState) {
+    state.yielded_slots.insert(slot_path.to_owned());
+    if let Some(td) = target_dir
+        && let Some(td_canon) = canonical_target_if_plain(td)
+    {
+        state.yielded_targets.insert(td_canon);
+    }
+    state
+        .plans
+        .push(json!({"action": "yield_to_foreground", "path": slot_path.to_string_lossy()}));
+}
+
+fn process_slot_for_pack(
+    ctx: &SlotPackLoopCtx<'_>,
+    slot_path: PathBuf,
+    state: &mut SlotPackLoopState,
+) -> Result<bool> {
+    if !is_plain_dir(&slot_path) {
+        return Ok(false);
+    }
+    if ctx.opts.yield_on_demand && slot_yield_requested(&slot_path) {
+        crate::fs_util::debug_log(
+            "pack",
+            format!("yielding before locking {}", slot_path.display()),
+        );
+        let td = read_json::<Meta>(&slot_path.join("meta.json"))
+            .ok()
+            .map(|m| m.target_dir);
+        record_yielded_slot(&slot_path, td.as_deref(), state);
+        return Ok(false);
+    }
+    let lease_lock = match try_open_lock_exclusive(&slot_path.join("lease.lock")) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(false),
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if is_slot_quarantined(&slot_path) {
+        return Ok(false);
+    }
+    let meta_path = slot_path.join("meta.json");
+    let Ok(mut current_meta) = read_json::<Meta>(&meta_path) else {
+        return Ok(false);
+    };
+    if current_meta.running || !current_meta.expired(Some(ctx.opts.min_age_days)) {
+        return Ok(false);
+    }
+    let existing_archive = if slot_path.join("archive.json").try_exists()? {
+        SlotArchive::read(&slot_path).ok()
+    } else {
+        None
+    };
+    let should_stop = || ctx.opts.yield_on_demand && slot_yield_requested(&slot_path);
+    if ctx.opts.in_place {
+        if !ctx.in_place_backend.is_supported() {
+            let Some(bytes) = pack::size_interruptible(&slot_path.join("target"), &should_stop)?
+            else {
+                drop(lease_lock);
+                record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+                return Ok(false);
+            };
+            drop(lease_lock);
+            if bytes > 0 {
+                state.plans.push(json!({
+                    "action": "skip_unsupported_in_place",
+                    "path": slot_path.to_string_lossy(),
+                    "bytes": bytes,
+                }));
+            }
+            return Ok(false);
+        }
+        let st = os_compress::compress_tree_in_place_filtered_interruptible(
+            &slot_path.join("target"),
+            &[],
+            ctx.in_place_backend,
+            |_| false,
+            &should_stop,
+        )?;
+        drop(lease_lock);
+        if st.yielded {
+            crate::fs_util::debug_log(
+                "pack",
+                format!("yielded in-place compression for {}", slot_path.display()),
+            );
+            record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+            return Ok(false);
+        }
+        if st.files_scanned == 0 && st.before_logical_bytes == 0 {
+            return Ok(false);
+        }
+        if st.skipped_external_links > 0 {
+            state.shared_primary_slots.insert(slot_path.clone());
+        }
+        state.plans.push(json!({
+            "action": "compress_in_place",
+            "path": slot_path.to_string_lossy(),
+            "bytes": st.before_logical_bytes,
+            "disk_before_bytes": st.before_disk_bytes,
+            "disk_after_bytes": st.after_disk_bytes,
+            "files_compressed": st.files_compressed,
+        }));
+        return Ok(false);
+    }
+    let actual_bytes = if ctx.opts.cold_only {
+        pack::cold_size_interruptible(
+            &slot_path.join("target"),
+            existing_archive.as_ref().map(|a| &a.buckets),
+            &should_stop,
+        )?
+    } else {
+        pack::size_interruptible(&slot_path.join("target"), &should_stop)?
+    };
+    let Some(actual_bytes) = actual_bytes else {
+        drop(lease_lock);
+        crate::fs_util::debug_log(
+            "pack",
+            format!("yielded size scan for {}", slot_path.display()),
+        );
+        record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+        return Ok(false);
+    };
+    if actual_bytes == 0 {
+        return Ok(false);
+    }
+    if !can_pack_at(ctx.root, ctx.host_volume, actual_bytes)? {
+        state
+            .plans
+            .push(json!({"action": "skip_low_space", "path": slot_path.to_string_lossy()}));
+        return Ok(false);
+    }
+    let stats = pack::freeze_slot_filtered_interruptible(
+        &slot_path,
+        ctx.objects,
+        ctx.opts.cold_only,
+        &should_stop,
+    )?;
+    if stats.yielded {
+        if !stats.replaced_hashes.is_empty() {
+            state
+                .replaced_by_slot
+                .push((slot_path.clone(), stats.replaced_hashes));
+        }
+        if stats.buckets_packed > 0 {
+            current_meta.bytes = current_meta.bytes.saturating_sub(stats.logical_bytes);
+            persist_meta_logged(&meta_path, &current_meta);
+        }
+        drop(lease_lock);
+        crate::fs_util::debug_log(
+            "pack",
+            format!("yielded archive pack for {}", slot_path.display()),
+        );
+        record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+        return Ok(false);
+    }
+    let Some(remaining_bytes) = pack::size_interruptible(&slot_path.join("target"), &should_stop)?
+    else {
+        if !stats.replaced_hashes.is_empty() {
+            state
+                .replaced_by_slot
+                .push((slot_path.clone(), stats.replaced_hashes));
+        }
+        current_meta.bytes = current_meta.bytes.saturating_sub(stats.logical_bytes);
+        persist_meta_logged(&meta_path, &current_meta);
+        drop(lease_lock);
+        if stats.buckets_packed > 0 {
+            state
+                .plans
+                .push(json!({"action": "pack", "path": slot_path.to_string_lossy(), "bytes": actual_bytes}));
+        }
+        record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+        return Ok(false);
+    };
+    if ctx.opts.cold_only && ctx.in_place_backend.is_supported() && remaining_bytes > 0 {
+        let st = os_compress::compress_tree_in_place_filtered_interruptible(
+            &slot_path.join("target"),
+            &[],
+            ctx.in_place_backend,
+            |_| false,
+            &should_stop,
+        )?;
+        if st.yielded {
+            if !stats.replaced_hashes.is_empty() {
+                state
+                    .replaced_by_slot
+                    .push((slot_path.clone(), stats.replaced_hashes));
+            }
+            current_meta.bytes = remaining_bytes;
+            persist_meta_logged(&meta_path, &current_meta);
+            drop(lease_lock);
+            if stats.buckets_packed > 0 {
+                state
+                    .plans
+                    .push(json!({"action": "pack", "path": slot_path.to_string_lossy(), "bytes": actual_bytes}));
+            }
+            record_yielded_slot(&slot_path, Some(&current_meta.target_dir), state);
+            return Ok(false);
+        }
+        if st.files_compressed > 0 {
+            state.plans.push(json!({
+                "action": "compress_in_place",
+                "path": slot_path.to_string_lossy(),
+                "bytes": remaining_bytes,
+                "disk_before_bytes": st.before_disk_bytes,
+                "disk_after_bytes": st.after_disk_bytes,
+                "files_compressed": st.files_compressed,
+            }));
+        }
+    }
+    current_meta.bytes = remaining_bytes;
+    persist_meta_logged(&meta_path, &current_meta);
+    let archive_for_pool = if !ctx.opts.cold_only
+        && !current_meta.workspace_members.is_empty()
+        && slot_path.join("archive.json").try_exists()?
+    {
+        SlotArchive::read(&slot_path).ok()
+    } else {
+        None
+    };
+    drop(lease_lock);
+
+    state.plans.push(
+        json!({"action": "pack", "path": slot_path.to_string_lossy(), "bytes": actual_bytes}),
+    );
+    if !stats.replaced_hashes.is_empty() {
+        state
+            .replaced_by_slot
+            .push((slot_path, stats.replaced_hashes));
+    }
+    if let Some(archive) = archive_for_pool {
+        let mut store = Store::open()?;
+        store.apply_default_policy();
+        if ctx.opts.require_enabled && !store.policy.enabled {
+            return Ok(true);
+        }
+        if let Some(cap) = ctx.opts.pool_max_size_override {
+            store.policy.pool_max_size = Some(cap);
+        }
+        if matches!(
+            store.harvest_archive_to_pool(&archive, &current_meta),
+            Ok(true)
+        ) {
+            state.harvested = true;
+        }
+    }
+    Ok(false)
+}
+
+fn load_idle_slots_for_follow_up(
+    require_enabled: bool,
+    yielded_slots: &HashSet<PathBuf>,
+    skip_slot: Option<&str>,
+) -> Vec<PathBuf> {
+    Store::open()
+        .ok()
+        .and_then(|mut s| {
+            s.apply_default_policy();
+            if require_enabled && !s.policy.enabled {
+                return None;
+            }
+            s.inventories().ok().map(|list| {
+                list.into_iter()
+                    .filter(|(p, m)| {
+                        let slot_name = p.file_name().and_then(|n| n.to_str());
+                        !m.running
+                            && !is_slot_quarantined(p)
+                            && !yielded_slots.contains(p)
+                            && skip_slot.is_none_or(|skip| slot_name != Some(skip))
+                    })
+                    .map(|(p, _)| p)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlockedOutcome> {
@@ -517,8 +830,8 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
     let store_lock = store.store_lock.clone();
     let host_volume = opts
         .host_volume_override
+        .clone()
         .or_else(|| store.policy.host_volume.clone());
-    let mut plans = Vec::new();
     let mut candidates = Vec::new();
     let rows = store.inventories()?;
     let excluded_targets: HashSet<PathBuf> = rows
@@ -526,6 +839,7 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
         .filter(|(p, m)| {
             let slot_name = p.file_name().and_then(|s| s.to_str());
             m.running
+                || is_slot_quarantined(p)
                 || is_lock_held(&p.join("lease.lock"))
                 || (opts.skip_slot.is_some() && slot_name == opts.skip_slot)
                 || (opts.min_age_days > 0
@@ -538,7 +852,9 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
         collect_safe_final_target_dirs(
             &root,
             rows.iter()
-                .filter(|(p, m)| !m.running && !is_lock_held(&p.join("lease.lock")))
+                .filter(|(p, m)| {
+                    !m.running && !is_slot_quarantined(p) && !is_lock_held(&p.join("lease.lock"))
+                })
                 .map(|(p, m)| (p.as_path(), m, project_missing(&m.project))),
             &excluded_targets,
             opts.min_age_days,
@@ -573,284 +889,38 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
     }
     drop(store);
 
-    let mut replaced_by_slot: Vec<(PathBuf, HashSet<String>)> = Vec::new();
-    let mut shared_primary_slots = HashSet::<PathBuf>::new();
-    let mut yielded_slots = HashSet::<PathBuf>::new();
-    let mut yielded_targets = HashSet::<PathBuf>::new();
-    let mut harvested = false;
+    let ctx = SlotPackLoopCtx {
+        root: &root,
+        objects: &objects,
+        host_volume: host_volume.as_deref(),
+        in_place_backend,
+        opts: &opts,
+    };
+    let mut state = SlotPackLoopState {
+        plans: Vec::new(),
+        replaced_by_slot: Vec::new(),
+        shared_primary_slots: HashSet::new(),
+        yielded_slots: HashSet::new(),
+        yielded_targets: HashSet::new(),
+        harvested: false,
+    };
     for slot_path in candidates {
-        if !is_plain_dir(&slot_path) {
-            continue;
-        }
-        if opts.yield_on_demand && slot_yield_requested(&slot_path) {
-            crate::fs_util::debug_log(
-                "pack",
-                format!("yielding before locking {}", slot_path.display()),
-            );
-            yielded_slots.insert(slot_path.clone());
-            if let Ok(m) = read_json::<Meta>(&slot_path.join("meta.json"))
-                && let Some(td_canon) = canonical_target_if_plain(&m.target_dir)
-            {
-                yielded_targets.insert(td_canon);
-            }
-            plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-            continue;
-        }
-        let lease_lock = match try_open_lock_exclusive(&slot_path.join("lease.lock")) {
-            Ok(Some(guard)) => guard,
-            Ok(None) => continue,
-            Err(err)
-                if err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        let meta_path = slot_path.join("meta.json");
-        let Ok(mut current_meta) = read_json::<Meta>(&meta_path) else {
-            continue;
-        };
-        if current_meta.running || !current_meta.expired(Some(opts.min_age_days)) {
-            continue;
-        }
-        let existing_archive = if slot_path.join("archive.json").try_exists()? {
-            SlotArchive::read(&slot_path).ok()
-        } else {
-            None
-        };
-        if opts.in_place {
-            let should_stop = || opts.yield_on_demand && slot_yield_requested(&slot_path);
-            if !in_place_backend.is_supported() {
-                let Some(bytes) =
-                    pack::size_interruptible(&slot_path.join("target"), &should_stop)?
-                else {
-                    drop(lease_lock);
-                    yielded_slots.insert(slot_path.clone());
-                    if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                        yielded_targets.insert(td_canon);
-                    }
-                    plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-                    continue;
-                };
-                drop(lease_lock);
-                if bytes > 0 {
-                    plans.push(json!({
-                        "action": "skip_unsupported_in_place",
-                        "path": slot_path,
-                        "bytes": bytes,
-                    }));
-                }
-                continue;
-            }
-            let st = os_compress::compress_tree_in_place_filtered_interruptible(
-                &slot_path.join("target"),
-                &[],
-                in_place_backend,
-                |_| false,
-                &should_stop,
-            )?;
-            drop(lease_lock);
-            if st.yielded {
-                crate::fs_util::debug_log(
-                    "pack",
-                    format!("yielded in-place compression for {}", slot_path.display()),
-                );
-                yielded_slots.insert(slot_path.clone());
-                if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                    yielded_targets.insert(td_canon);
-                }
-                plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-                continue;
-            }
-            if st.files_scanned == 0 && st.before_logical_bytes == 0 {
-                continue;
-            }
-            if st.skipped_external_links > 0 {
-                shared_primary_slots.insert(slot_path.clone());
-            }
-            plans.push(json!({
-                "action": "compress_in_place",
-                "path": slot_path,
-                "bytes": st.before_logical_bytes,
-                "disk_before_bytes": st.before_disk_bytes,
-                "disk_after_bytes": st.after_disk_bytes,
-                "files_compressed": st.files_compressed,
-            }));
-            continue;
-        }
-        let should_stop = || opts.yield_on_demand && slot_yield_requested(&slot_path);
-        let actual_bytes = if opts.cold_only {
-            pack::cold_size_interruptible(
-                &slot_path.join("target"),
-                existing_archive.as_ref().map(|a| &a.buckets),
-                &should_stop,
-            )?
-        } else {
-            pack::size_interruptible(&slot_path.join("target"), &should_stop)?
-        };
-        let Some(actual_bytes) = actual_bytes else {
-            drop(lease_lock);
-            crate::fs_util::debug_log(
-                "pack",
-                format!("yielded size scan for {}", slot_path.display()),
-            );
-            yielded_slots.insert(slot_path.clone());
-            if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                yielded_targets.insert(td_canon);
-            }
-            plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-            continue;
-        };
-        if actual_bytes == 0 {
-            continue;
-        }
-        if !can_pack_at(&root, host_volume.as_deref(), actual_bytes)? {
-            plans.push(json!({"action": "skip_low_space", "path": slot_path}));
-            continue;
-        }
-        let stats = pack::freeze_slot_filtered_interruptible(
-            &slot_path,
-            &objects,
-            opts.cold_only,
-            &should_stop,
-        )?;
-        if stats.yielded {
-            if !stats.replaced_hashes.is_empty() {
-                replaced_by_slot.push((slot_path.clone(), stats.replaced_hashes));
-            }
-            if stats.buckets_packed > 0 {
-                current_meta.bytes = current_meta.bytes.saturating_sub(stats.logical_bytes);
-                let _ = write_json(&meta_path, &current_meta);
-            }
-            drop(lease_lock);
-            crate::fs_util::debug_log(
-                "pack",
-                format!("yielded archive pack for {}", slot_path.display()),
-            );
-            yielded_slots.insert(slot_path.clone());
-            if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                yielded_targets.insert(td_canon);
-            }
-            plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-            continue;
-        }
-        let Some(remaining_bytes) =
-            pack::size_interruptible(&slot_path.join("target"), &should_stop)?
-        else {
-            if !stats.replaced_hashes.is_empty() {
-                replaced_by_slot.push((slot_path.clone(), stats.replaced_hashes));
-            }
-            current_meta.bytes = current_meta.bytes.saturating_sub(stats.logical_bytes);
-            let _ = write_json(&meta_path, &current_meta);
-            drop(lease_lock);
-            yielded_slots.insert(slot_path.clone());
-            if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                yielded_targets.insert(td_canon);
-            }
-            if stats.buckets_packed > 0 {
-                plans.push(json!({"action": "pack", "path": slot_path, "bytes": actual_bytes}));
-            }
-            plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-            continue;
-        };
-        if opts.cold_only && in_place_backend.is_supported() && remaining_bytes > 0 {
-            let st = os_compress::compress_tree_in_place_filtered_interruptible(
-                &slot_path.join("target"),
-                &[],
-                in_place_backend,
-                |_| false,
-                &should_stop,
-            )?;
-            if st.yielded {
-                if !stats.replaced_hashes.is_empty() {
-                    replaced_by_slot.push((slot_path.clone(), stats.replaced_hashes));
-                }
-                current_meta.bytes = remaining_bytes;
-                let _ = write_json(&meta_path, &current_meta);
-                drop(lease_lock);
-                yielded_slots.insert(slot_path.clone());
-                if let Some(td_canon) = canonical_target_if_plain(&current_meta.target_dir) {
-                    yielded_targets.insert(td_canon);
-                }
-                if stats.buckets_packed > 0 {
-                    plans.push(json!({"action": "pack", "path": slot_path, "bytes": actual_bytes}));
-                }
-                plans.push(json!({"action": "yield_to_foreground", "path": slot_path}));
-                continue;
-            }
-            if st.files_compressed > 0 {
-                plans.push(json!({
-                    "action": "compress_in_place",
-                    "path": slot_path,
-                    "bytes": remaining_bytes,
-                    "disk_before_bytes": st.before_disk_bytes,
-                    "disk_after_bytes": st.after_disk_bytes,
-                    "files_compressed": st.files_compressed,
-                }));
-            }
-        }
-        current_meta.bytes = remaining_bytes;
-        let _ = write_json(&meta_path, &current_meta);
-        let archive_for_pool = if !opts.cold_only
-            && !current_meta.workspace_members.is_empty()
-            && slot_path.join("archive.json").try_exists()?
-        {
-            SlotArchive::read(&slot_path).ok()
-        } else {
-            None
-        };
-        drop(lease_lock);
-
-        plans.push(json!({"action": "pack", "path": slot_path, "bytes": actual_bytes}));
-        if !stats.replaced_hashes.is_empty() {
-            replaced_by_slot.push((slot_path.clone(), stats.replaced_hashes));
-        }
-        if let Some(archive) = archive_for_pool {
-            let mut store = Store::open()?;
-            store.apply_default_policy();
-            if opts.require_enabled && !store.policy.enabled {
-                break;
-            }
-            if let Some(cap) = opts.pool_max_size_override {
-                store.policy.pool_max_size = Some(cap);
-            }
-            if matches!(
-                store.harvest_archive_to_pool(&archive, &current_meta),
-                Ok(true)
-            ) {
-                harvested = true;
-            }
+        if process_slot_for_pack(&ctx, slot_path, &mut state)? {
+            break;
         }
     }
-    let mut any_yielded = !yielded_slots.is_empty();
+    let mut any_yielded = !state.yielded_slots.is_empty();
     let should_dedup_live =
         opts.only_slot.is_none() && (opts.in_place || opts.cold_only || opts.min_age_days > 0);
     if !(opts.yield_on_demand && any_yielded)
         && should_dedup_live
         && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
     {
-        let idle_slots: Vec<PathBuf> = Store::open()
-            .ok()
-            .and_then(|mut s| {
-                s.apply_default_policy();
-                if opts.require_enabled && !s.policy.enabled {
-                    return None;
-                }
-                s.inventories().ok().map(|list| {
-                    list.into_iter()
-                        .filter(|(p, m)| {
-                            let slot_name = p.file_name().and_then(|n| n.to_str());
-                            !m.running
-                                && !yielded_slots.contains(p)
-                                && opts.skip_slot.is_none_or(|s| slot_name != Some(s))
-                        })
-                        .map(|(p, _)| p)
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        let idle_slots = load_idle_slots_for_follow_up(
+            opts.require_enabled,
+            &state.yielded_slots,
+            opts.skip_slot,
+        );
         if idle_slots.len() >= 2
             && let Ok((dedup_stats, touched_slots, dedup_yielded)) =
                 hot::dedup_live_slots_interruptible(
@@ -860,9 +930,9 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
                 )
         {
             if dedup_stats.files_deduplicated > 0 {
-                plans.push(json!({
+                state.plans.push(json!({
                     "action": "dedup_live",
-                    "path": root.join("slots"),
+                    "path": root.join("slots").to_string_lossy(),
                     "files_deduplicated": dedup_stats.files_deduplicated,
                     "reflinked": dedup_stats.reflinked,
                     "hardlinked": dedup_stats.hardlinked,
@@ -871,55 +941,40 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
             }
             if dedup_yielded {
                 any_yielded = true;
-                yielded_slots.extend(idle_slots);
-                plans.push(json!({
+                state.yielded_slots.extend(idle_slots);
+                state.plans.push(json!({
                     "action": "yield_to_foreground",
                     "scope": "dedup_live",
-                    "path": root.join("slots"),
+                    "path": root.join("slots").to_string_lossy(),
                 }));
             } else if opts.in_place && in_place_backend.is_supported() && dedup_stats.hardlinked > 0
             {
-                shared_primary_slots.extend(touched_slots);
+                state.shared_primary_slots.extend(touched_slots);
             }
         }
     }
     if !(opts.yield_on_demand && any_yielded)
         && opts.in_place
         && in_place_backend.is_supported()
-        && !shared_primary_slots.is_empty()
+        && !state.shared_primary_slots.is_empty()
         && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
     {
-        let idle_slots: Vec<PathBuf> = Store::open()
-            .ok()
-            .and_then(|mut s| {
-                s.apply_default_policy();
-                if opts.require_enabled && !s.policy.enabled {
-                    return None;
-                }
-                s.inventories().ok().map(|list| {
-                    list.into_iter()
-                        .filter(|(p, m)| {
-                            let slot_name = p.file_name().and_then(|n| n.to_str());
-                            !m.running
-                                && !yielded_slots.contains(p)
-                                && opts.skip_slot.is_none_or(|s| slot_name != Some(s))
-                        })
-                        .map(|(p, _)| p)
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        let idle_slots = load_idle_slots_for_follow_up(
+            opts.require_enabled,
+            &state.yielded_slots,
+            opts.skip_slot,
+        );
         if let Some(action) = compress_shared_slots_in_place(
             &root,
             &idle_slots,
-            &shared_primary_slots,
+            &state.shared_primary_slots,
             in_place_backend,
             opts.yield_on_demand,
         )? {
             if action["action"] == "yield_to_foreground" {
                 any_yielded = true;
             }
-            plans.push(action);
+            state.plans.push(action);
         }
     }
     let hot_dir = root.join("hot");
@@ -938,10 +993,10 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
             )
             && st.files_compressed > 0
         {
-            plans.push(json!({
+            state.plans.push(json!({
                 "action": "compress_in_place",
                 "scope": "hot",
-                "path": hot_dir,
+                "path": hot_dir.to_string_lossy(),
                 "bytes": st.before_disk_bytes,
                 "disk_before_bytes": st.before_disk_bytes,
                 "disk_after_bytes": st.after_disk_bytes,
@@ -952,7 +1007,7 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
     if !(opts.yield_on_demand && any_yielded) {
         for td in final_targets {
             if let Some(td_canon) = canonical_target_if_plain(&td.to_string_lossy())
-                && yielded_targets.contains(&td_canon)
+                && state.yielded_targets.contains(&td_canon)
             {
                 continue;
             }
@@ -977,7 +1032,7 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
                 },
             )? {
                 let yielded_here = action["action"] == "yield_to_foreground";
-                plans.push(action);
+                state.plans.push(action);
                 if yielded_here {
                     any_yielded = true;
                     if opts.yield_on_demand {
@@ -995,24 +1050,32 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
         && !(opts.require_enabled && is_policy_disabled_readonly().unwrap_or(false))
         && let Some(action) = cargo_home::compress_cache(true, opts.in_place_fast)?
     {
-        plans.push(action);
+        state.plans.push(action);
     }
     drop(gc_shared);
 
-    if allow_follow_up && !replaced_by_slot.is_empty() {
+    if allow_follow_up && !state.replaced_by_slot.is_empty() {
         let store = Store::open()?;
-        for (slot_path, hashes) in replaced_by_slot {
-            let _ = store.prune_unreferenced_objects(
+        for (slot_path, hashes) in state.replaced_by_slot {
+            if let Err(err) = store.prune_unreferenced_objects(
                 &slot_path,
                 hashes,
                 &slot_path.join("archive.json"),
                 false,
-            );
+            ) {
+                crate::fs_util::debug_log(
+                    "pack",
+                    format!(
+                        "failed to prune replaced blobs for {}: {err:#}",
+                        slot_path.display()
+                    ),
+                );
+            }
         }
     }
     Ok(PackUnlockedOutcome {
-        plans,
-        harvested,
+        plans: state.plans,
+        harvested: state.harvested,
         yielded: any_yielded,
     })
 }
@@ -1050,7 +1113,7 @@ pub(super) fn execute_pack_apply(opts: PackApplyOpts<'_>) -> Result<(PathBuf, Va
         let policy = read_json::<Policy>(&root.join("policy.json"))
             .unwrap_or_else(|_| Policy::built_in_defaults());
         let report = json!({
-            "root": root,
+            "root": root.to_string_lossy(),
             "policy": policy,
             "applied": true,
             "yielded": true,

@@ -1,8 +1,25 @@
 use super::*;
 
 pub(super) const SLOT_STAGING: &str = ".dyrust-slot-";
+pub(crate) const SLOT_STAGING_OWNER_FILE: &str = ".dyrust-slot-staging-owner";
+pub(super) const SLOT_STAGING_OWNER_MAGIC: &str = "dyrust-slot-staging-v1";
 const YIELD_MARKER: &str = ".dyrust-yield";
 const YIELD_TTL_SECS: u64 = 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct StagingFileRecord {
+    pub(super) id: String,
+    pub(super) sha256: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct StagingOwnerMarker {
+    pub(super) owner: String,
+    pub(super) name: String,
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) files: BTreeMap<String, StagingFileRecord>,
+}
 
 pub(crate) fn request_slot_yield(slot: &Path) {
     if !is_plain_dir(slot) {
@@ -54,7 +71,7 @@ impl std::error::Error for Reserve {}
 
 pub(super) type SlotRow = (PathBuf, Meta);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Meta {
     pub project: PathBuf,
     pub target_dir: String,
@@ -64,9 +81,12 @@ pub(crate) struct Meta {
     pub cost_ms: u64,
     #[serde(default)]
     pub bytes: u64,
+    #[serde(default)]
     pub running: bool,
     #[serde(default)]
     pub recoverable: bool,
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default)]
     pub lock_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -95,6 +115,7 @@ impl Meta {
             bytes: 0,
             running: false,
             recoverable: true,
+            generation: 0,
             lock_hash: None,
             lock_packages: Vec::new(),
             workspace_members: Vec::new(),
@@ -113,7 +134,7 @@ impl Meta {
         ))?)))
     }
 
-    fn lock_recoverable_stale(&self, slot: &Path) -> Result<Option<File>> {
+    fn inspect_recoverable_stale(&self, slot: &Path) -> Result<Option<(File, Meta, bool)>> {
         if !self.running || !self.recoverable {
             return Ok(None);
         }
@@ -131,51 +152,60 @@ impl Meta {
         if fs2::FileExt::try_lock_exclusive(&guard).is_err() {
             return Ok(None);
         }
+        let current: Meta = read_json(&slot.join("meta.json"))?;
+        ensure!(current.id()? == self.id()?, "wrong target owner");
+        if !current.running || !current.recoverable || current.generation != self.generation {
+            return Ok(Some((guard, current, false)));
+        }
         let child = slot.join("child.json");
-        match child.symlink_metadata() {
+        let can_recover = match child.symlink_metadata() {
             Ok(_) => {
-                let Ok(record) = auto::read_child_record(&child) else {
-                    return Ok(None);
-                };
-                if !auto::child_process_gone(record) {
-                    return Ok(None);
-                }
-                let target = slot.join("target");
-                if is_plain_dir(&target) && crate::adopt::target_is_locked(&target).unwrap_or(true)
+                if let Ok(record) = auto::read_child_record(&child)
+                    && auto::child_process_gone(record)
                 {
-                    return Ok(None);
+                    let target = slot.join("target");
+                    !(is_plain_dir(&target)
+                        && crate::adopt::target_is_locked(&target).unwrap_or(true))
+                } else {
+                    false
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let target = slot.join("target");
-                if is_plain_dir(&target) && crate::adopt::target_is_locked(&target).unwrap_or(true)
-                {
-                    return Ok(None);
-                }
+                !(is_plain_dir(&target) && crate::adopt::target_is_locked(&target).unwrap_or(true))
             }
-            Err(_) => return Ok(None),
-        }
-        Ok(Some(guard))
+            Err(_) => false,
+        };
+        Ok(Some((guard, current, can_recover)))
     }
 
     pub(super) fn is_stale_running(&self, slot: &Path) -> bool {
-        self.lock_recoverable_stale(slot).ok().flatten().is_some()
+        self.inspect_recoverable_stale(slot)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, _, can_recover)| can_recover)
     }
 
     pub(crate) fn recover(&mut self, slot: &Path) -> Result<()> {
-        let Some(_guard) = self.lock_recoverable_stale(slot)? else {
+        let Some((_guard, mut current, can_recover)) = self.inspect_recoverable_stale(slot)? else {
             return Ok(());
         };
-        let child = slot.join("child.json");
-        self.running = false;
-        if !is_plain_dir(&slot.join("target")) {
-            self.bytes = 0;
+        if !can_recover {
+            *self = current;
+            return Ok(());
         }
-        self.last_used = now_secs();
-        write_json(&slot.join("meta.json"), self)?;
+        let child = slot.join("child.json");
+        current.running = false;
+        current.recoverable = true;
+        if !is_plain_dir(&slot.join("target")) {
+            current.bytes = 0;
+        }
+        current.last_used = now_secs();
+        write_json(&slot.join("meta.json"), &current)?;
         if ensure_regular(&child).is_ok() {
             let _ = fs::remove_file(child);
         }
+        *self = current;
         Ok(())
     }
 
@@ -203,6 +233,7 @@ pub(crate) struct CollectOpts<'a> {
     pub prune: bool,
     pub clear_pool: bool,
     pub keep_recent_quarantine: bool,
+    pub include_quarantined: bool,
     pub gc_exclusive: bool,
     pub protected: Option<&'a Path>,
 }
@@ -239,17 +270,135 @@ pub(super) fn cleanup_slot_temps(slots: &Path) -> Result<()> {
     ensure_dir(slots)?;
     for item in fs::read_dir(slots)? {
         let item = item?;
-        if item
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_prefix(SLOT_STAGING))
+        let fname = item.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str
+            .strip_prefix(SLOT_STAGING)
             .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         {
-            let p = item.path();
-            pack::walk(&p, |_, _| Ok(()))?;
-            if let Err(err) = remove_dir_all_safe(&p) {
-                eprintln!("dyrust: deferred cleanup of {}: {err}", p.display());
+            continue;
+        }
+        let p = item.path();
+        let Ok(actual_id) = crate::fs_util::dir_identity(&p) else {
+            continue;
+        };
+        let marker_path = p.join(SLOT_STAGING_OWNER_FILE);
+        let Ok((marker_bytes, marker_fp)) =
+            crate::fs_util::read_and_hash_stable_regular_file(&marker_path, 1 << 20)
+        else {
+            continue;
+        };
+        let Ok(marker) = serde_json::from_slice::<StagingOwnerMarker>(&marker_bytes) else {
+            continue;
+        };
+        let want_id = crate::fs_util::format_scan_id(&actual_id);
+        if marker.owner != SLOT_STAGING_OWNER_MAGIC
+            || marker.name != name_str
+            || marker.id != want_id
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&p) else {
+            continue;
+        };
+        let mut owned_files_to_remove: Vec<(PathBuf, crate::fs_util::StableFileFingerprint)> =
+            Vec::new();
+        let mut all_owned = true;
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                all_owned = false;
+                break;
+            };
+            let entry_name = entry.file_name();
+            let Some(entry_str) = entry_name.to_str() else {
+                all_owned = false;
+                break;
+            };
+            if entry_str == SLOT_STAGING_OWNER_FILE {
+                continue;
             }
+            let Some(rec) = marker.files.get(entry_str) else {
+                all_owned = false;
+                break;
+            };
+            let entry_path = entry.path();
+            let Ok(meta) = entry_path.symlink_metadata() else {
+                all_owned = false;
+                break;
+            };
+            if !is_plain_path(&entry_path, &meta) || !meta.is_file() {
+                all_owned = false;
+                break;
+            }
+            let Ok(fp) = crate::fs_util::hash_stable_regular_file(&entry_path) else {
+                all_owned = false;
+                break;
+            };
+            if crate::fs_util::format_scan_id(&fp.0) != rec.id || fp.3 != rec.sha256 {
+                all_owned = false;
+                break;
+            }
+            owned_files_to_remove.push((entry_path, fp));
+        }
+        if !all_owned {
+            continue;
+        }
+        if crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id) {
+            continue;
+        }
+        let mut files_removed = true;
+        for (entry_path, expected_fp) in owned_files_to_remove {
+            if crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id)
+                || crate::fs_util::hash_stable_regular_file(&marker_path)
+                    .ok()
+                    .as_ref()
+                    != Some(&marker_fp)
+            {
+                files_removed = false;
+                break;
+            }
+            if crate::fs_util::hash_stable_regular_file(&entry_path)
+                .ok()
+                .as_ref()
+                == Some(&expected_fp)
+            {
+                if let Err(err) = fs::remove_file(&entry_path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "dyrust: deferred cleanup of {}: {err}",
+                        entry_path.display()
+                    );
+                    files_removed = false;
+                }
+            } else if entry_path.symlink_metadata().is_ok() {
+                files_removed = false;
+                break;
+            }
+        }
+        if !files_removed || crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id) {
+            continue;
+        }
+        if crate::fs_util::hash_stable_regular_file(&marker_path)
+            .ok()
+            .as_ref()
+            == Some(&marker_fp)
+            && let Err(err) = fs::remove_file(&marker_path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "dyrust: deferred cleanup of {}: {err}",
+                marker_path.display()
+            );
+            continue;
+        }
+        if crate::fs_util::dir_identity(&p).ok().as_ref() == Some(&actual_id)
+            && let Err(err) = fs::remove_dir(&p)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("dyrust: deferred cleanup of {}: {err}", p.display());
         }
     }
     Ok(())
@@ -281,7 +430,9 @@ pub(crate) fn remove_orphan_object(
         Err(err) => return Err(err.into()),
     };
     if !is_plain_path(path, &meta) || !meta.is_file() {
-        plans.push(json!({"action": "skip_unsafe_orphan", "path": path, "bytes": 0}));
+        plans.push(
+            json!({"action": "skip_unsafe_orphan", "path": path.to_string_lossy(), "bytes": 0}),
+        );
         return Ok(0);
     }
     let bytes = meta.len();
@@ -289,17 +440,69 @@ pub(crate) fn remove_orphan_object(
         ensure_regular(path)?;
         fs::remove_file(path)?;
     }
-    plans.push(json!({"action": "orphan", "path": path, "bytes": bytes}));
+    plans.push(json!({"action": "orphan", "path": path.to_string_lossy(), "bytes": bytes}));
     Ok(bytes)
 }
 
+#[cfg(test)]
+type RemoveSlotHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_REMOVE_SLOT_DELETE_HOOK: std::cell::RefCell<Option<(PathBuf, RemoveSlotHook)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_before_remove_slot_delete_hook(slot_parent: PathBuf, hook: RemoveSlotHook) {
+    BEFORE_REMOVE_SLOT_DELETE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((slot_parent, hook));
+    });
+}
+
+#[cfg(test)]
+fn before_remove_slot_delete_hook(moved: &Path) {
+    let hook = BEFORE_REMOVE_SLOT_DELETE_HOOK.with(|slot| {
+        let mut cur = slot.borrow_mut();
+        let matches = moved
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|p| cur.as_ref().is_some_and(|(want, _)| want == p));
+        if matches {
+            cur.take().map(|(_, f)| f)
+        } else {
+            None
+        }
+    });
+    if let Some(f) = hook {
+        f(moved);
+    }
+}
+
 pub(crate) fn remove_slot(slot: &Path) -> Result<()> {
-    ensure_dir(slot)?;
-    pack::walk(slot, |_, _| Ok(()))?;
+    let slot_inv = crate::fs_util::snapshot_owned_tree(slot)?;
     let parent = slot.parent().context("missing slots parent")?;
-    let trash = slot_staging_dir(parent)?;
-    let moved = trash.path().join("slot");
-    pack::publish_directory(slot, &moved)?;
-    remove_dir_all_safe(&moved)?;
+    let trash = tempfile::Builder::new()
+        .prefix(".dyrust-remove-")
+        .rand_bytes(12)
+        .tempdir_in(parent)?;
+    let trash_id = crate::fs_util::dir_identity(trash.path())?;
+    let trash_path = trash.keep();
+    let _trash_guard = crate::fs_util::EmptyDirRemoveOnDrop::new(trash_path.clone(), trash_id);
+    let moved = trash_path.join("slot");
+    match pack::publish_directory_checked_outcome(slot, &moved, &slot_inv.root_id) {
+        Ok(()) => {}
+        Err(pack::CheckedMoveError::MovedVerifyFailed(err)) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "moved slot verification failed; preserved at {}",
+                    moved.display()
+                )
+            });
+        }
+        Err(pack::CheckedMoveError::NotMoved(err)) => return Err(err.into()),
+    }
+    #[cfg(test)]
+    before_remove_slot_delete_hook(&moved);
+    crate::fs_util::remove_owned_tree_checked(&moved, &slot_inv)?;
     Ok(())
 }

@@ -15,13 +15,61 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Resolve and verify release ref
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable commit and verify Cargo.toml version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "Release tag not found: refs/tags/${tag}" >&2
+            exit 1
+          fi
+          sha="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_SHA" != "$sha" ]; then
+            echo "workflow_dispatch must be run from tag ${tag} (${sha}), got GITHUB_SHA=${GITHUB_SHA}" >&2
+            exit 1
+          fi
+          version="$(git show "${sha}:Cargo.toml" | awk -F'"' '/^version = / { print $2; exit }')"
+          if [ -z "$version" ] || [ "v${version}" != "$tag" ]; then
+            echo "Tag ${tag} does not match Cargo.toml version ${version:-<missing>} at ${sha}" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: prepare
     permissions:
       contents: read
     uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
 
   build:
-    needs: verify
+    needs: [prepare, verify]
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -59,25 +107,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$REF_NAME"
-          fi
-          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-            echo "Invalid release tag: $tag" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -115,21 +146,58 @@ jobs:
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
-          pkg="dyrust-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          pkg="dyrust-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "staging/$pkg" dist
           cp "target/${{ matrix.target }}/release/dyrust" "staging/$pkg/"
           cp README.md LICENSE-APACHE LICENSE-MIT "staging/$pkg/"
           tar -C staging -czf "dist/$pkg.tar.gz" "$pkg"
 
+      - name: Smoke test packaged Unix binary
+        if: matrix.archive_ext == 'tar.gz' && !matrix.cross_aarch64
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          pkg="dyrust-${TAG}-${{ matrix.target }}"
+          mkdir -p smoke/store
+          tar -xzf "dist/$pkg.tar.gz" -C smoke
+          bin="smoke/$pkg/dyrust"
+          ver="$("$bin" --version)"
+          echo "$ver"
+          expected="dyrust ${TAG#v}"
+          test "$ver" = "$expected"
+          DYRUST_STORAGE_DIR="$PWD/smoke/store" "$bin" status --json > smoke/status.json
+          test ! -e smoke/store/managed-v1
+
       - name: Package Windows archive
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         run: |
-          $pkg = "dyrust-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          $pkg = "dyrust-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "staging/$pkg", "dist" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/dyrust.exe" "staging/$pkg/"
           Copy-Item "README.md", "LICENSE-APACHE", "LICENSE-MIT" "staging/$pkg/"
           Compress-Archive -Path "staging/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+
+      - name: Smoke test packaged Windows binary
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $pkg = "dyrust-$env:TAG-${{ matrix.target }}"
+          $store = Join-Path $PWD "smoke\store"
+          New-Item -ItemType Directory -Force -Path $store | Out-Null
+          Expand-Archive -Path "dist\$pkg.zip" -DestinationPath "smoke" -Force
+          $bin = "smoke\$pkg\dyrust.exe"
+          $ver = (& $bin --version).Trim()
+          Write-Host $ver
+          $expected = "dyrust $($env:TAG.TrimStart('v'))"
+          if ($ver -ne $expected) { throw "unexpected version: $ver != $expected" }
+          $env:DYRUST_STORAGE_DIR = $store
+          & $bin status --json > "smoke\status.json"
+          if ($LASTEXITCODE -ne 0) { throw "status --json failed" }
+          if (Test-Path (Join-Path $store "managed-v1")) { throw "status --json initialized store" }
 
       - uses: actions/upload-artifact@v6
         with:
@@ -139,31 +207,16 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$REF_NAME"
-          fi
-          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-            echo "Invalid release tag: $tag" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v7
         with:
@@ -183,8 +236,21 @@ jobs:
         with:
           subject-path: dist/*
 
+      - name: Confirm release tag still points to verified commit
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force
+          actual="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "Release tag ${TAG} moved: expected ${EXPECTED_SHA}, got ${actual}" >&2
+            exit 1
+          fi
+
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: dist/*

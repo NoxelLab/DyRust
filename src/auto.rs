@@ -292,11 +292,209 @@ fn lean_candidate(cmd: &Command) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CleanAction {
     None,
     Full,
-    DropMatching,
+    DropBuckets { profile: Option<String>, doc: bool },
+}
+
+impl CleanAction {
+    pub(crate) fn matches_bucket(&self, bucket: &str) -> bool {
+        if bucket == crate::pack::ROOT_BUCKET {
+            return false;
+        }
+        match self {
+            Self::None => false,
+            Self::Full => true,
+            Self::DropBuckets { doc: true, .. } => bucket == "doc",
+            Self::DropBuckets {
+                profile: Some(p),
+                doc: false,
+            } => {
+                bucket == p
+                    || bucket == format!("{p}@incremental")
+                    || bucket == format!("{p}@debuginfo")
+            }
+            Self::DropBuckets {
+                profile: None,
+                doc: false,
+            } => false,
+        }
+    }
+}
+
+pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
+    let mut args = cmd.get_args().peekable();
+    let mut seen_locked = false;
+    let mut seen_frozen = false;
+    let mut seen_offline = false;
+    let mut seen_quiet = false;
+    let mut verbose_count = 0u8;
+    let mut seen_color = false;
+    let mut seen_manifest_path = false;
+    let mut saw_toolchain = false;
+
+    let is_valid_color = |val: &str| matches!(val, "auto" | "always" | "never");
+    let parse_common = |s: &str,
+                        iter: &mut std::iter::Peekable<std::process::CommandArgs<'_>>,
+                        allow_manifest: bool,
+                        seen_locked: &mut bool,
+                        seen_frozen: &mut bool,
+                        seen_offline: &mut bool,
+                        seen_quiet: &mut bool,
+                        verbose_count: &mut u8,
+                        seen_color: &mut bool,
+                        seen_manifest_path: &mut bool|
+     -> Option<bool> {
+        match s {
+            "--locked" => {
+                if *seen_locked {
+                    return Some(false);
+                }
+                *seen_locked = true;
+                Some(true)
+            }
+            "--frozen" => {
+                if *seen_frozen {
+                    return Some(false);
+                }
+                *seen_frozen = true;
+                Some(true)
+            }
+            "--offline" => {
+                if *seen_offline {
+                    return Some(false);
+                }
+                *seen_offline = true;
+                Some(true)
+            }
+            "-q" | "--quiet" => {
+                if *seen_quiet || *verbose_count > 0 {
+                    return Some(false);
+                }
+                *seen_quiet = true;
+                Some(true)
+            }
+            "-v" | "--verbose" => {
+                if *seen_quiet || *verbose_count >= 2 {
+                    return Some(false);
+                }
+                *verbose_count += 1;
+                Some(true)
+            }
+            "-vv" => {
+                if *seen_quiet || *verbose_count > 0 {
+                    return Some(false);
+                }
+                *verbose_count = 2;
+                Some(true)
+            }
+            "--color" => {
+                if *seen_color {
+                    return Some(false);
+                }
+                let Some(val) = iter.next().and_then(|v| v.to_str()) else {
+                    return Some(false);
+                };
+                if !is_valid_color(val) {
+                    return Some(false);
+                }
+                *seen_color = true;
+                Some(true)
+            }
+            _ if s.starts_with("--color=") => {
+                if *seen_color {
+                    return Some(false);
+                }
+                let val = s.strip_prefix("--color=")?;
+                if !is_valid_color(val) {
+                    return Some(false);
+                }
+                *seen_color = true;
+                Some(true)
+            }
+            "--manifest-path" if allow_manifest => {
+                if *seen_manifest_path {
+                    return Some(false);
+                }
+                let Some(val) = iter.next().and_then(|v| v.to_str()) else {
+                    return Some(false);
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return Some(false);
+                }
+                *seen_manifest_path = true;
+                Some(true)
+            }
+            _ if allow_manifest && s.starts_with("--manifest-path=") => {
+                if *seen_manifest_path {
+                    return Some(false);
+                }
+                let val = s.strip_prefix("--manifest-path=")?;
+                if val.is_empty() || val.starts_with('-') {
+                    return Some(false);
+                }
+                *seen_manifest_path = true;
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+
+    let mut seen_clean = false;
+    while let Some(arg) = args.next() {
+        let Some(s) = arg.to_str() else {
+            return false;
+        };
+        if !seen_clean {
+            if !saw_toolchain && s.starts_with('+') && s.len() > 1 {
+                saw_toolchain = true;
+                continue;
+            }
+            if let Some(ok) = parse_common(
+                s,
+                &mut args,
+                false,
+                &mut seen_locked,
+                &mut seen_frozen,
+                &mut seen_offline,
+                &mut seen_quiet,
+                &mut verbose_count,
+                &mut seen_color,
+                &mut seen_manifest_path,
+            ) {
+                if !ok {
+                    return false;
+                }
+                continue;
+            }
+            if s == "clean" {
+                seen_clean = true;
+                continue;
+            }
+            return false;
+        }
+        if let Some(ok) = parse_common(
+            s,
+            &mut args,
+            true,
+            &mut seen_locked,
+            &mut seen_frozen,
+            &mut seen_offline,
+            &mut seen_quiet,
+            &mut verbose_count,
+            &mut seen_color,
+            &mut seen_manifest_path,
+        ) {
+            if !ok {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    seen_clean
 }
 
 fn incremental_disabled(cmd: &Command) -> bool {
@@ -435,7 +633,19 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         "check" | "clippy" | "doc" | "metadata" | "tree"
     );
     let action = if is_clean && !has_package {
-        CleanAction::DropMatching
+        if include_doc {
+            CleanAction::DropBuckets {
+                profile: None,
+                doc: true,
+            }
+        } else if profile.is_some() {
+            CleanAction::DropBuckets {
+                profile: profile.clone(),
+                doc: false,
+            }
+        } else {
+            CleanAction::Full
+        }
     } else {
         CleanAction::None
     };
@@ -532,25 +742,123 @@ fn should_bypass_arg(arg: &str) -> bool {
     ) || (!arg.starts_with("--") && (arg.starts_with("-C") || arg.starts_with("-Z")))
 }
 
+pub(crate) fn is_valid_dir_component(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 {
+        return false;
+    }
+    if raw == "." || raw == ".." || raw.starts_with('.') || raw.ends_with('.') || raw.ends_with(' ')
+    {
+        return false;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return false;
+    }
+    if raw.bytes().any(|b| {
+        matches!(
+            b,
+            b'/' | b'\\' | b':' | b'@' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+        )
+    }) {
+        return false;
+    }
+    let stem = raw.split('.').next().unwrap_or(raw);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+pub(crate) fn is_valid_profile_name(raw: &str) -> bool {
+    is_valid_dir_component(raw)
+        && !crate::pack::is_reserved_bucket_segment(raw)
+        && !matches!(
+            raw,
+            "doc" | "deps" | "build" | "incremental" | "examples" | "CACHEDIR.TAG" | "_root"
+        )
+}
+
+fn is_valid_target_component(raw: &str) -> bool {
+    is_valid_dir_component(raw)
+        && !crate::pack::is_reserved_bucket_segment(raw)
+        && !raw.to_ascii_lowercase().ends_with(".json")
+}
+
 fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
     let mut iter = raw_args.iter();
     let mut first_positional = None;
+    let is_nextest = op == "nextest";
     while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
         }
         let s = arg.to_string_lossy();
-        if should_bypass_arg(&s) || short_cluster_bypass(&s, op == "clean", op == "nextest") {
+        if should_bypass_arg(&s) || short_cluster_bypass(&s, op == "clean", is_nextest) {
             return true;
         }
+        if is_nextest {
+            if let Some(val) = s.strip_prefix("--cargo-profile=") {
+                if !is_valid_profile_name(val) {
+                    return true;
+                }
+                continue;
+            }
+            if s == "--cargo-profile" {
+                let Some(val) = iter.next() else {
+                    return true;
+                };
+                if !is_valid_profile_name(&val.to_string_lossy()) {
+                    return true;
+                }
+                continue;
+            }
+        } else {
+            if let Some(val) = s.strip_prefix("--profile=") {
+                if !is_valid_profile_name(val) {
+                    return true;
+                }
+                continue;
+            }
+            if s == "--profile" {
+                let Some(val) = iter.next() else {
+                    return true;
+                };
+                if !is_valid_profile_name(&val.to_string_lossy()) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if let Some(val) = s.strip_prefix("--target=") {
+            let norm = normalize_target_triple(op, val);
+            if !is_valid_target_component(&norm) {
+                return true;
+            }
+            continue;
+        }
+        if s == "--target" {
+            let Some(val) = iter.next() else {
+                return true;
+            };
+            let norm = normalize_target_triple(op, &val.to_string_lossy());
+            if !is_valid_target_component(&norm) {
+                return true;
+            }
+            continue;
+        }
         if matches!(s.as_ref(), "--manifest-path" | "--color")
-            || (op == "nextest"
+            || (is_nextest
                 && matches!(
                     s.as_ref(),
                     "-p" | "--package"
                         | "-j"
                         | "--jobs"
-                        | "--target"
                         | "-F"
                         | "--features"
                         | "--bin"
@@ -566,7 +874,6 @@ fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
                         | "--workspace-remap"
                         | "--target-dir-remap"
                         | "--archive-file"
-                        | "--cargo-profile"
                 ))
         {
             let _ = iter.next();
@@ -576,20 +883,43 @@ fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
             first_positional = Some(s.into_owned());
         }
     }
-    op == "nextest"
+    is_nextest
         && matches!(
             first_positional.as_deref(),
             Some("self" | "show-config" | "debug")
         )
 }
 
-fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)>> {
+fn prepare(
+    cmd: &mut Command,
+    lean_enabled: bool,
+    deadline: Instant,
+) -> Result<Option<(Lease, bool)>> {
     let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
     let Some(parsed) = parse_cargo_invocation(&raw) else {
         return Ok(None);
     };
     let clean = parsed.op == "clean";
     if should_bypass_invocation(&parsed.op, &parsed.rest) {
+        return Ok(None);
+    }
+    if let Some((_, env_opt)) = cmd
+        .get_envs()
+        .filter(|(k, _)| *k == "CARGO_BUILD_TARGET")
+        .last()
+    {
+        if let Some(env_target) = env_opt {
+            let raw_t = env_target.to_string_lossy();
+            if !raw_t.is_empty()
+                && !is_valid_target_component(&normalize_target_triple(&parsed.op, &raw_t))
+            {
+                return Ok(None);
+            }
+        }
+    } else if let Ok(env_target) = std::env::var("CARGO_BUILD_TARGET")
+        && !env_target.is_empty()
+        && !is_valid_target_component(&normalize_target_triple(&parsed.op, &env_target))
+    {
         return Ok(None);
     }
     if crate::store::is_policy_disabled_readonly()? {
@@ -659,21 +989,44 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
             )
             .canonicalize()?;
             let packages: Vec<&Value> = data["packages"].as_array().into_iter().flatten().collect();
+            let mut package_names = HashSet::new();
             let mut workspace_members = HashSet::new();
             let mut member_manifests = Vec::new();
             for p in &packages {
                 if let Some(name) = p["name"].as_str() {
+                    package_names.insert(name.to_owned());
                     workspace_members.insert(name.to_owned());
+                }
+                for target in p["targets"].as_array().into_iter().flatten() {
+                    let is_lib_like = target["kind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(target["crate_types"].as_array().into_iter().flatten())
+                        .any(|item| {
+                            matches!(
+                                item.as_str(),
+                                Some(
+                                    "lib"
+                                        | "rlib"
+                                        | "dylib"
+                                        | "cdylib"
+                                        | "staticlib"
+                                        | "proc-macro"
+                                )
+                            )
+                        });
+                    if is_lib_like && let Some(target_name) = target["name"].as_str() {
+                        workspace_members.insert(target_name.to_owned());
+                    }
                 }
                 if let Some(manifest) = p["manifest_path"].as_str() {
                     let p = std::path::PathBuf::from(manifest);
                     member_manifests.push(p.canonicalize().unwrap_or(p));
                 }
             }
-            let member_norm_names: HashSet<String> = workspace_members
-                .iter()
-                .map(|m| m.replace('-', "_"))
-                .collect();
+            let member_norm_names: HashSet<String> =
+                package_names.iter().map(|m| m.replace('-', "_")).collect();
             let mut member_info = Vec::new();
             for p in &packages {
                 let Some(name) = p["name"].as_str() else {
@@ -721,8 +1074,8 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
                 for dep in p["dependencies"].as_array().into_iter().flatten() {
                     let dep_name = dep["name"].as_str().unwrap_or_default();
                     let dep_norm = dep_name.replace('-', "_");
-                    let is_ws_dep = workspace_members.contains(dep_name)
-                        || member_norm_names.contains(&dep_norm);
+                    let is_ws_dep =
+                        package_names.contains(dep_name) || member_norm_names.contains(&dep_norm);
                     if let Some(dep_path_raw) = dep["path"].as_str() {
                         let dep_path = Path::new(dep_path_raw)
                             .canonicalize()
@@ -769,7 +1122,7 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
     {
         return Ok(None);
     }
-    let mut store = Store::open()?;
+    let mut store = Store::open_with_deadline(deadline)?;
     store.apply_default_policy();
     if !store.policy.enabled {
         return Ok(None);
@@ -794,6 +1147,7 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
     }
     let lean_active = lean_enabled && lean_will_activate(cmd);
     let (mut restore_filter, clean_action) = requested_restore(cmd);
+    let recover_quarantine = is_unscoped_quarantine_clean(cmd);
     if lean_active
         && let RestoreFilter::Profiles {
             ref mut include_debuginfo,
@@ -809,6 +1163,7 @@ fn prepare(cmd: &mut Command, lean_enabled: bool) -> Result<Option<(Lease, bool)
         slot,
         restore_filter,
         clean_action,
+        recover_quarantine,
         workspace_members: resolved.workspace_members,
         workspace_member_info: resolved.member_info,
         toolchain_arg: parsed.toolchain,
@@ -1155,7 +1510,7 @@ fn execute(
         }
     };
     ctrl_guard.track_child(child.id());
-    let Some((lease, lean_active)) = lease_info else {
+    let Some((mut lease, lean_active)) = lease_info else {
         return Ok(ctrl_guard.wait_and_disarm_child(&mut child)?);
     };
     let slot = lease.target.parent().context("missing slot")?;
@@ -1173,8 +1528,15 @@ fn execute(
         crate::fs_util::sync_parent_dir(&child_path);
         Ok(())
     };
-    if let Err(err) = register() {
-        eprintln!("dyrust: cannot register child, crash recovery disabled: {err:#}");
+    match register() {
+        Ok(()) => {
+            if let Err(err) = lease.mark_registered() {
+                eprintln!("dyrust: cannot mark child registered, crash recovery disabled: {err:#}");
+            }
+        }
+        Err(err) => {
+            eprintln!("dyrust: cannot register child, crash recovery disabled: {err:#}");
+        }
     }
     let status = ctrl_guard.wait_and_disarm_child(&mut child)?;
     let raw: Vec<OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
@@ -1182,7 +1544,7 @@ fn execute(
     let in_place_eligible = status.success() && !is_clean;
     let pack =
         status.success() && settings.is_some_and(|s| s.pack_after_test) && test_intermediates(cmd);
-    lease.finish(pack, in_place_eligible, lean_active)?;
+    lease.finish(status.success(), pack, in_place_eligible, lean_active)?;
     Ok(status)
 }
 
@@ -1194,7 +1556,7 @@ fn parse_busy_wait_secs(raw: Option<&str>) -> u64 {
         .map_or(DEFAULT_BUSY_WAIT_SECS, |secs| secs.clamp(1, 3600))
 }
 
-fn busy_wait_limit() -> Duration {
+pub(crate) fn busy_wait_limit() -> Duration {
     let raw = std::env::var("DYRUST_BUSY_WAIT_SECS").ok();
     Duration::from_secs(parse_busy_wait_secs(raw.as_deref()))
 }
@@ -1212,9 +1574,10 @@ fn invoke(cmd: &mut Command) -> Result<ExitStatus> {
     }
     let start = Instant::now();
     let limit = busy_wait_limit();
+    let deadline = start + limit;
     let mut warned = false;
     loop {
-        match prepare(cmd, settings.lean_test) {
+        match prepare(cmd, settings.lean_test, deadline) {
             Err(err) if err.is::<Busy>() && start.elapsed() < limit => {
                 if !warned && start.elapsed() >= BUSY_WARN_AFTER {
                     warned = true;
@@ -1321,18 +1684,30 @@ mod tests {
         assert_eq!(clean, CleanAction::Full);
 
         let (f, clean) = requested_restore(&cargo(&["clean", "--release"]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(
+            clean,
+            CleanAction::DropBuckets {
+                profile: Some("release".into()),
+                doc: false
+            }
+        );
         assert!(f.matches("release"));
 
         let (f, clean) = requested_restore(&cargo(&["clean", "--doc"]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(
+            clean,
+            CleanAction::DropBuckets {
+                profile: None,
+                doc: true
+            }
+        );
         assert!(f.matches("doc"));
         assert!(!f.matches("debug"));
         assert!(!f.matches("release"));
 
         let (f, clean) =
             requested_restore(&cargo(&["clean", "--target", "x86_64-unknown-linux-musl"]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(clean, CleanAction::Full);
         assert!(f.matches("x86_64-unknown-linux-musl/debug"));
         assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
         assert!(f.matches("x86_64-unknown-linux-musl/release"));
@@ -1406,7 +1781,11 @@ mod tests {
             "--target",
             "b-unknown-linux-gnu",
         ]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(clean, CleanAction::Full);
+        assert!(clean.matches_bucket("a-unknown-linux-gnu/debug"));
+        assert!(clean.matches_bucket("b-unknown-linux-gnu/release"));
+        assert!(clean.matches_bucket("c-unknown-linux-gnu/debug"));
+        assert!(!clean.matches_bucket(crate::pack::ROOT_BUCKET));
         assert!(f.matches("a-unknown-linux-gnu/debug"));
         assert!(f.matches("b-unknown-linux-gnu/release"));
         assert!(!f.matches("c-unknown-linux-gnu/debug"));
@@ -1417,7 +1796,16 @@ mod tests {
             "--target",
             "x86_64-unknown-linux-musl",
         ]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(
+            clean,
+            CleanAction::DropBuckets {
+                profile: Some("release".to_owned()),
+                doc: false,
+            }
+        );
+        assert!(clean.matches_bucket("release"));
+        assert!(clean.matches_bucket("release@incremental"));
+        assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/release"));
         assert!(f.matches("x86_64-unknown-linux-musl/release"));
         assert!(!f.matches("release"));
         assert!(!f.matches("release@incremental"));
@@ -1428,7 +1816,15 @@ mod tests {
             "--target",
             "x86_64-unknown-linux-musl",
         ]));
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(
+            clean,
+            CleanAction::DropBuckets {
+                profile: None,
+                doc: true,
+            }
+        );
+        assert!(clean.matches_bucket("doc"));
+        assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/doc"));
         assert!(f.matches("x86_64-unknown-linux-musl/doc"));
         assert!(!f.matches("doc"));
 
@@ -1483,7 +1879,7 @@ mod tests {
             "x86_64-unknown-linux-musl",
         ]);
         let (f, clean) = requested_restore(&clean_off);
-        assert_eq!(clean, CleanAction::DropMatching);
+        assert_eq!(clean, CleanAction::Full);
         assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
 
         let mut build_on = Command::new("cargo");
@@ -1566,10 +1962,85 @@ mod tests {
 
         let (f, action) =
             requested_restore(Command::new("cargo").args(["clean", "--doc", "--release"]));
-        assert_eq!(action, CleanAction::DropMatching);
+        assert_eq!(
+            action,
+            CleanAction::DropBuckets {
+                profile: None,
+                doc: true
+            }
+        );
         assert!(f.matches("doc"));
         assert!(!f.matches("release"));
         assert!(!f.matches("release@incremental"));
+    }
+
+    #[test]
+    fn unscoped_quarantine_clean_rejects_scoped_dry_run_and_unknown_args() {
+        let cargo = |args: &[&str]| {
+            let mut cmd = Command::new("cargo");
+            cmd.args(args);
+            cmd
+        };
+        for ok_args in [
+            vec!["clean"],
+            vec!["+stable", "clean"],
+            vec!["--locked", "clean"],
+            vec!["--color", "auto", "clean"],
+            vec!["clean", "-v"],
+            vec!["clean", "-vv"],
+            vec!["clean", "--quiet", "--frozen", "--locked", "--offline"],
+            vec!["clean", "--color", "never"],
+            vec!["clean", "--color=always"],
+            vec!["clean", "--manifest-path", "Cargo.toml"],
+            vec!["clean", "--manifest-path=Cargo.toml"],
+        ] {
+            assert!(
+                is_unscoped_quarantine_clean(&cargo(&ok_args)),
+                "expected allowed: {ok_args:?}"
+            );
+        }
+        for bad_args in [
+            vec!["build"],
+            vec!["clean", "-qv"],
+            vec!["clean", "-vq"],
+            vec!["clean", "-qq"],
+            vec!["clean", "-vvv"],
+            vec!["clean", "-v", "-q"],
+            vec!["--quiet", "clean", "--verbose"],
+            vec!["clean", "--locked", "--locked"],
+            vec!["clean", "--color", "--dry-run"],
+            vec!["clean", "--color=invalid"],
+            vec!["--color=invalid", "clean"],
+            vec!["--color", "auto", "clean", "--color", "never"],
+            vec!["clean", "--manifest-path", "--dry-run"],
+            vec!["clean", "--target", "x86_64-unknown-linux-musl"],
+            vec![
+                "clean",
+                "--target",
+                "a-unknown-linux-gnu",
+                "--target",
+                "b-unknown-linux-gnu",
+            ],
+            vec!["clean", "--release"],
+            vec!["clean", "-r"],
+            vec!["clean", "--profile", "dev"],
+            vec!["clean", "--doc"],
+            vec!["clean", "-p", "demo"],
+            vec!["clean", "--package", "demo"],
+            vec!["clean", "--workspace"],
+            vec!["clean", "-n"],
+            vec!["clean", "--dry-run"],
+            vec!["clean", "--bogus"],
+            vec!["clean", "--color"],
+            vec!["clean", "--manifest-path"],
+            vec!["clean", "extra"],
+            vec!["clean", "--"],
+        ] {
+            assert!(
+                !is_unscoped_quarantine_clean(&cargo(&bad_args)),
+                "expected rejected: {bad_args:?}"
+            );
+        }
     }
 
     #[test]
@@ -1616,6 +2087,47 @@ mod tests {
             &os(&["-p", "self", "run"])
         ));
         assert!(!should_bypass_invocation("test", &os(&["--", "--version"])));
+    }
+
+    #[test]
+    fn profile_and_target_validation_bypasses_unsafe_components() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!should_bypass_invocation(
+            "build",
+            &os(&["--profile", "dev-fast"])
+        ));
+        assert!(!should_bypass_invocation(
+            "build",
+            &os(&["--target", "x86_64-unknown-linux-gnu"])
+        ));
+        assert!(!should_bypass_invocation(
+            "zigbuild",
+            &os(&["--target", "x86_64-unknown-linux-gnu.2.17"])
+        ));
+        assert!(!should_bypass_invocation(
+            "nextest",
+            &os(&["run", "--cargo-profile", "dev-fast"])
+        ));
+        for bad in [
+            vec!["--profile", "../../escape"],
+            vec!["--profile=/abs"],
+            vec!["--profile", "CON"],
+            vec!["--profile", "doc"],
+            vec!["--profile", "deps"],
+            vec!["--profile", "_root"],
+            vec!["--profile", "a/b"],
+            vec!["--profile"],
+            vec!["--target", "../evil"],
+            vec!["--target=custom.json"],
+            vec!["--target", "C:\\temp"],
+            vec!["--target"],
+        ] {
+            assert!(should_bypass_invocation("build", &os(&bad)), "{bad:?}");
+        }
+        assert!(should_bypass_invocation(
+            "nextest",
+            &os(&["run", "--cargo-profile", "../escape"])
+        ));
     }
 
     #[test]

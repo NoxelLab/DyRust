@@ -1,5 +1,36 @@
 use super::*;
 
+fn validate_optional_slot_id(slot_id: Option<&str>) -> Result<()> {
+    if let Some(id) = slot_id {
+        ensure!(valid_key(id), "invalid slot id");
+    }
+    Ok(())
+}
+
+fn resolve_prune_policy(base: Policy, all: bool, limits: &crate::PruneLimits) -> Result<Policy> {
+    if all {
+        return Ok(Policy {
+            enabled: true,
+            inactive_days: Some(0),
+            ..Policy::default()
+        });
+    }
+    if limits.any_retention_limit_set()
+        || limits.pool_max_size.is_some()
+        || limits.hot_max_size.is_some()
+    {
+        let mut policy = Policy::default();
+        policy.merge(limits.clone().into_limits())?;
+        return Ok(policy);
+    }
+    if limits.host_volume.is_some() {
+        let mut policy = base;
+        policy.merge(limits.clone().into_limits())?;
+        return Ok(policy);
+    }
+    Ok(base)
+}
+
 fn merge_cargo_cache_report(report: &mut Value, cache: Value) {
     let extra = cache["planned_removal_bytes"].as_u64().unwrap_or(0);
     report["planned_removal_bytes"] = json!(
@@ -17,75 +48,17 @@ fn merge_cargo_cache_report(report: &mut Value, cache: Value) {
     report["cargo_cache"] = cache;
 }
 
-pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
-    if uninitialized_root()?.is_some() {
-        return Ok(Vec::new());
-    }
-    let init = Store::open()?;
-    let gc_path = init.gc_lock.clone();
-    drop(init);
-    let _gc_guard = open_lock(&gc_path)?;
-    let mut store = Store::open()?;
-    store.apply_default_policy();
-
+pub(super) fn reclaim_orphans_and_expired_incrementals_in(store: &mut Store) -> Result<Vec<Value>> {
     let slots = store.inventories()?;
-    let mut refs = BTreeMap::<String, usize>::new();
-    let pool = PoolIndex::load(&store.root)?;
-    for item in pool.profiles.values().flat_map(BTreeMap::values) {
-        for e in item.entries.values().filter(|e| !e.hash.is_empty()) {
-            *refs.entry(e.hash.clone()).or_default() += 1;
-        }
-    }
-    let mut live_ids = HashSet::<scan::Id>::new();
-    let mut live_inode_refs = HashMap::<scan::Id, (u64, usize)>::new();
-    let mut idle: Vec<IdleSlot<'_>> = Vec::new();
-    for (path, meta) in &slots {
-        let has_archive = path.join("archive.json").try_exists()?;
-        let archive = if has_archive {
-            Some(SlotArchive::read(path)?)
-        } else {
-            None
-        };
-        for item in archive
-            .iter()
-            .flat_map(|a| a.buckets.values())
-            .flat_map(|b| b.entries.values())
-            .filter(|e| !e.hash.is_empty())
-        {
-            *refs.entry(item.hash.clone()).or_default() += 1;
-        }
-        let slot_busy = meta.running || is_lock_held(&path.join("lease.lock"));
-        if slot_busy {
-            continue;
-        }
-        let size_report =
-            pack::size_pair_with_inodes_tolerant(&path.join("target"), &mut live_ids)?;
-        for (id, len) in &size_report.inodes {
-            #[cfg(not(any(unix, windows)))]
-            let key = id.clone();
-            #[cfg(any(unix, windows))]
-            let key = *id;
-            let entry = live_inode_refs.entry(key).or_insert((*len, 0));
-            entry.1 += 1;
-        }
-        let unpacked_bytes = size_report.slot_logical;
-        let archived = has_archive && unpacked_bytes == 0;
-        let orphaned = project_missing(&meta.project);
-        idle.push(IdleSlot {
-            path,
-            meta,
-            size: unpacked_bytes,
-            archived,
-            orphaned,
-            archive,
-            inodes: size_report.inodes,
-        });
-    }
+    let scan = store.scan_slots_and_refs(&slots, false, None, false, false)?;
+    let mut refs = scan.refs;
+    let mut live_inode_refs = scan.live_inode_refs;
+    let mut idle = scan.idle;
 
     let mut plans = Vec::new();
     let mut removed = HashSet::new();
     for slot in &idle {
-        if !slot.orphaned {
+        if !slot.orphaned || is_slot_quarantined(slot.path) {
             continue;
         }
         let mut state = EvictState {
@@ -99,7 +72,10 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
         removed.insert(slot.path);
     }
     for slot in &mut idle {
-        if removed.contains(slot.path) || !slot.meta.expired(store.policy.incremental_days) {
+        if removed.contains(slot.path)
+            || is_slot_quarantined(slot.path)
+            || !slot.meta.expired(store.policy.incremental_days)
+        {
             continue;
         }
         if !slot.archived {
@@ -113,7 +89,7 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
                 }
                 plans.push(json!({
                     "action": "incremental",
-                    "path": path,
+                    "path": path.to_string_lossy(),
                     "bytes": inc_report.slot_logical,
                 }));
                 remove_dir_all_safe(&path)?;
@@ -139,6 +115,19 @@ pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
     Ok(plans)
 }
 
+pub(crate) fn reclaim_orphans_and_expired_incrementals() -> Result<Vec<Value>> {
+    if uninitialized_root()?.is_some() {
+        return Ok(Vec::new());
+    }
+    let init = Store::open()?;
+    let gc_path = init.gc_lock.clone();
+    drop(init);
+    let _gc_guard = open_lock(&gc_path)?;
+    let mut store = Store::open()?;
+    store.apply_default_policy();
+    reclaim_orphans_and_expired_incrementals_in(&mut store)
+}
+
 pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     if uninitialized_root()?.is_some() {
@@ -151,12 +140,17 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
         return Ok(actions);
     }
     let readonly = Store::open_readonly()?;
-    let (_, incompatible) = readonly.inventories_readonly()?;
+    let (readonly_slots, incompatible) = readonly.inventories_readonly()?;
     ensure!(
         incompatible.is_empty(),
         "managed storage contains {} incompatible slot(s); use a fresh DYRUST_STORAGE_DIR or remove legacy slots first",
         incompatible.len()
     );
+    for (slot_path, _) in &readonly_slots {
+        if slot_path.join("archive.json").try_exists()? {
+            let _ = SlotArchive::read(slot_path)?;
+        }
+    }
     let _ = PoolIndex::load(&readonly.root)?;
     drop(readonly);
     let disabled = is_policy_disabled_readonly()?;
@@ -184,7 +178,7 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
             actions.push(json!({
                 "action": "enable_background_policy",
                 "mode": "in_place",
-                "path": store.root.join("policy.json"),
+                "path": store.root.join("policy.json").to_string_lossy(),
             }));
         }
     }
@@ -226,7 +220,7 @@ pub(crate) fn apply_doctor_optimizations() -> Result<Vec<Value>> {
         {
             actions.push(json!({
                 "action": "dedup_live",
-                "path": root.join("slots"),
+                "path": root.join("slots").to_string_lossy(),
                 "files_deduplicated": dedup_stats.files_deduplicated,
                 "reflinked": dedup_stats.reflinked,
                 "hardlinked": dedup_stats.hardlinked,
@@ -245,6 +239,13 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     {
         ensure!(dir.is_absolute(), "DYRUST_STORAGE_DIR must be absolute");
         let _ = STORAGE_DIR_OVERRIDE.set(dir.clone());
+    }
+    match &command {
+        CommandKind::Pack { slot_id, .. } => validate_optional_slot_id(slot_id.as_deref())?,
+        CommandKind::Prune { protect_slot, .. } => {
+            validate_optional_slot_id(protect_slot.as_deref())?;
+        }
+        _ => {}
     }
     if let CommandKind::Pack {
         apply,
@@ -281,6 +282,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         ..
     } = &command
     {
+        validate_optional_slot_id(slot_id.as_deref())?;
         let root = storage_base()?.join("managed-v1");
         let mode = resolve_pack_mode(
             &root,
@@ -392,7 +394,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         && let Some(root) = uninitialized_root()?
     {
         let policy = Policy::built_in_defaults();
-        let report = json!({ "root": root, "policy": policy, "exists": false });
+        let report = json!({ "root": root.to_string_lossy(), "policy": policy, "exists": false });
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -418,6 +420,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
     {
         let is_worker = *if_enabled || *background_worker;
         let run_pack = || -> Result<Option<(PathBuf, Value)>> {
+            validate_optional_slot_id(slot_id.as_deref())?;
             if *if_enabled
                 && (!settings::Settings::load()?.enabled
                     || uninitialized_root()?.is_some()
@@ -489,9 +492,7 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             {
                 return Ok(None);
             }
-            if let Some(ref id) = protect_slot {
-                ensure!(valid_key(id), "invalid slot id");
-            }
+            validate_optional_slot_id(protect_slot.as_deref())?;
             if if_enabled {
                 let mut check = Store::open()?;
                 check.apply_default_policy();
@@ -511,30 +512,15 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 }
             }
             let protected_path = protect_slot.as_deref().map(|id| store.slots.join(id));
-            if all {
-                store.policy = Policy {
-                    enabled: true,
-                    inactive_days: Some(0),
-                    ..Policy::default()
-                };
-            } else if limits.any_retention_limit_set()
-                || limits.pool_max_size.is_some()
-                || limits.hot_max_size.is_some()
-            {
-                store.policy = Policy::default();
-                store.policy.merge(limits.into_limits())?;
-            } else if limits.host_volume.is_some() {
-                store.apply_default_policy();
-                store.policy.merge(limits.into_limits())?;
-            } else {
-                store.apply_default_policy();
-            }
+            store.apply_default_policy();
+            store.policy = resolve_prune_policy(store.policy.clone(), all, &limits)?;
             let mut report = store.collect(CollectOpts {
                 apply: true,
                 pack_days: None,
                 prune: true,
                 clear_pool: all,
                 keep_recent_quarantine: if_enabled && !all,
+                include_quarantined: all,
                 gc_exclusive: true,
                 protected: protected_path.as_deref(),
                 ..Default::default()
@@ -621,6 +607,173 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         }
         return Ok(0);
     }
+    if let CommandKind::Pack {
+        apply: false,
+        min_age_days,
+        archive,
+        cold_only,
+        in_place,
+        in_place_fast,
+        include_target,
+        background: false,
+        slot_id,
+        if_enabled,
+        json,
+        ..
+    } = &command
+    {
+        validate_optional_slot_id(slot_id.as_deref())?;
+        if let Some(root) = uninitialized_root()? {
+            let mut report = uninitialized_managed_report(&root);
+            let mode = resolve_pack_mode(
+                &root,
+                *archive,
+                *cold_only,
+                *in_place,
+                *in_place_fast,
+                *include_target,
+            );
+            if mode.in_place
+                && mode.include_cargo_home
+                && slot_id.is_none()
+                && let Some(action) = cargo_home::compress_cache(false, mode.in_place_fast)?
+                && let Some(actions) = report["actions"].as_array_mut()
+            {
+                actions.push(action);
+            }
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", display::render(ReportKind::Pack, &root, &report));
+            }
+            return Ok(0);
+        }
+        let mut store = Store::open_readonly()?;
+        store.apply_default_policy();
+        if *if_enabled && !store.policy.enabled {
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"skipped": true}))?
+                );
+            }
+            return Ok(0);
+        }
+        let mode = resolve_pack_mode(
+            &store.root,
+            *archive,
+            *cold_only,
+            *in_place,
+            *in_place_fast,
+            *include_target,
+        );
+        let report = store.collect(CollectOpts {
+            apply: false,
+            pack_days: Some(*min_age_days),
+            cold_only: mode.cold_only,
+            in_place: mode.in_place,
+            in_place_fast: mode.in_place_fast,
+            include_target: mode.include_target,
+            include_cargo_home: mode.include_cargo_home,
+            only_slot: slot_id.as_deref(),
+            ..Default::default()
+        })?;
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!(
+                "{}",
+                display::render(ReportKind::Pack, &store.root, &report)
+            );
+        }
+        return Ok(0);
+    }
+    if let CommandKind::Prune {
+        apply: false,
+        limits,
+        cargo_cache,
+        all,
+        if_enabled,
+        protect_slot,
+        json,
+        ..
+    } = &command
+    {
+        validate_optional_slot_id(protect_slot.as_deref())?;
+        if let Some(root) = uninitialized_root()? {
+            let policy = resolve_prune_policy(Policy::built_in_defaults(), *all, limits)?;
+            if *if_enabled && !policy.enabled {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"skipped": true}))?
+                    );
+                }
+                return Ok(0);
+            }
+            let host_free = policy
+                .host_volume
+                .as_ref()
+                .map(available_space)
+                .transpose()?;
+            let mut report = uninitialized_managed_report(&root);
+            let floor = policy.min_free_space.unwrap_or_default();
+            let free = report["free_before_bytes"].as_u64().unwrap_or(0);
+            let free_deficit = floor
+                .saturating_sub(free)
+                .max(host_free.map_or(0, |hf| floor.saturating_sub(hf)));
+            report["policy"] = serde_json::to_value(&policy)?;
+            report["host_free_bytes"] = json!(host_free);
+            report["requested_bytes"] = json!(free_deficit);
+            if *cargo_cache {
+                merge_cargo_cache_report(&mut report, cargo_home::prune_cache(false)?);
+            }
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", display::render(ReportKind::Prune, &root, &report));
+            }
+            return Ok(0);
+        }
+        let mut store = Store::open_readonly()?;
+        if *if_enabled {
+            store.apply_default_policy();
+            if !store.policy.enabled {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"skipped": true}))?
+                    );
+                }
+                return Ok(0);
+            }
+        }
+        let protected_path = protect_slot.as_deref().map(|id| store.slots.join(id));
+        store.apply_default_policy();
+        store.policy = resolve_prune_policy(store.policy.clone(), *all, limits)?;
+        let mut report = store.collect(CollectOpts {
+            apply: false,
+            pack_days: store.policy.cold_days,
+            prune: true,
+            clear_pool: *all,
+            keep_recent_quarantine: *if_enabled && !*all,
+            include_quarantined: *all,
+            protected: protected_path.as_deref(),
+            ..Default::default()
+        })?;
+        if *cargo_cache {
+            merge_cargo_cache_report(&mut report, cargo_home::prune_cache(false)?);
+        }
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!(
+                "{}",
+                display::render(ReportKind::Prune, &store.root, &report)
+            );
+        }
+        return Ok(0);
+    }
     let mut store = Store::open()?;
     if let CommandKind::Prune {
         if_enabled: true,
@@ -640,102 +793,6 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
         }
     }
     let (kind, report, json) = match command {
-        CommandKind::Pack {
-            apply,
-            min_age_days,
-            archive,
-            cold_only,
-            in_place,
-            in_place_fast,
-            include_target,
-            slot_id,
-            if_enabled,
-            json,
-            ..
-        } => {
-            store.apply_default_policy();
-            if if_enabled && !store.policy.enabled {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({"skipped": true}))?
-                    );
-                }
-                return Ok(0);
-            }
-            let mode = resolve_pack_mode(
-                &store.root,
-                archive,
-                cold_only,
-                in_place,
-                in_place_fast,
-                include_target,
-            );
-            (
-                ReportKind::Pack,
-                store.collect(CollectOpts {
-                    apply,
-                    pack_days: Some(min_age_days),
-                    cold_only: mode.cold_only,
-                    in_place: mode.in_place,
-                    in_place_fast: mode.in_place_fast,
-                    include_target: mode.include_target,
-                    include_cargo_home: mode.include_cargo_home,
-                    only_slot: slot_id.as_deref(),
-                    ..Default::default()
-                })?,
-                json,
-            )
-        }
-        CommandKind::Prune {
-            apply: false,
-            limits,
-            cargo_cache,
-            all,
-            if_enabled,
-            protect_slot,
-            json,
-            ..
-        } => {
-            if let Some(ref id) = protect_slot {
-                ensure!(valid_key(id), "invalid slot id");
-            }
-            let protected_path = protect_slot.as_deref().map(|id| store.slots.join(id));
-            if all {
-                store.policy = Policy {
-                    enabled: true,
-                    inactive_days: Some(0),
-                    ..Policy::default()
-                };
-            } else if limits.any_retention_limit_set()
-                || limits.pool_max_size.is_some()
-                || limits.hot_max_size.is_some()
-            {
-                store.policy = Policy::default();
-                store.policy.merge(limits.into_limits())?;
-            } else if limits.host_volume.is_some() {
-                store.apply_default_policy();
-                store.policy.merge(limits.into_limits())?;
-            } else {
-                store.apply_default_policy();
-            }
-            let mut report = store.collect(CollectOpts {
-                apply: false,
-                pack_days: store.policy.cold_days,
-                prune: true,
-                clear_pool: all,
-                keep_recent_quarantine: if_enabled && !all,
-                protected: protected_path.as_deref(),
-                ..Default::default()
-            })?;
-            if cargo_cache {
-                merge_cargo_cache_report(&mut report, cargo_home::prune_cache(false)?);
-            }
-            (ReportKind::Prune, report, json)
-        }
-        CommandKind::Prune { apply: true, .. } => {
-            anyhow::bail!("internal error: prune --apply handled earlier");
-        }
         CommandKind::Policy {
             limits,
             background,
@@ -781,11 +838,18 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
             }
             (
                 ReportKind::Policy,
-                json!({"root": store.root, "policy": store.policy, "exists": true}),
+                json!({"root": store.root.to_string_lossy(), "policy": store.policy, "exists": true}),
                 json,
             )
         }
-        _ => unreachable!(),
+        CommandKind::Pack { .. }
+        | CommandKind::Prune { .. }
+        | CommandKind::Status { .. }
+        | CommandKind::Scan { .. }
+        | CommandKind::Setup { .. }
+        | CommandKind::Doctor { .. } => {
+            anyhow::bail!("internal error: command already handled");
+        }
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

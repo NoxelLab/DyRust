@@ -106,7 +106,8 @@ class RealWorldBenchTests(unittest.TestCase):
             "hot_disk_bytes": 200,
             "slots": [{"seeded_bytes": 50, "packed_profiles": ["debug@debuginfo"]}],
         }
-        with patch.object(rw, "generate_lockfile", fake_gen), \
+        with patch.dict(os.environ, {"CARGO_HOME": str(self.base / "missing-cargo-home")}, clear=False), \
+             patch.object(rw, "generate_lockfile", fake_gen), \
              patch.object(rw, "run_cmd", fake_run), \
              patch.object(rw, "read_status", return_value=fake_status), \
              patch.object(rw.base, "usage", side_effect=lambda *a, **kw: 1000):
@@ -117,13 +118,139 @@ class RealWorldBenchTests(unittest.TestCase):
         self.assertIn("active_bytes", res["cargo"])
         self.assertIn("restore_cold_test_ms", res["dyrust_auto"])
         self.assertIn("restore_hot_test_ms", res["dyrust_auto"])
+        self.assertTrue(res["dyrust_auto"]["hot_layer_populated"])
         self.assertTrue(res["dyrust_auto"]["debuginfo_skipped_on_check"])
         self.assertIn("packed_7d_bytes", res["dyrust_auto"])
         self.assertIn("packed_7d_bytes", res["dyrust_lean"])
         self.assertEqual(res["dyrust_auto"]["doctor_ms"], 42)
 
+    def test_empty_hot_layer_skips_hot_restore_timing_and_isolates_cargo_home(self):
+        fake_src = self.base / "real-cargo-home"
+        (fake_src / "registry/cache").mkdir(parents=True)
+        (fake_src / "registry/index").mkdir(parents=True)
+        (fake_src / "registry/src").mkdir(parents=True)
+        (fake_src / "registry/cache/a.crate").write_bytes(b"crate")
+        (fake_src / "registry/index/idx").write_bytes(b"idx")
+        (fake_src / "registry/src/unpacked.rs").write_text("fn x() {}", encoding="utf-8")
+        (fake_src / "config.toml").write_text("[net]\noffline = true\n", encoding="utf-8")
+        iso = self.base / "iso-cargo-home"
+        with patch.dict(os.environ, {"CARGO_HOME": str(fake_src)}, clear=False):
+            got = rw.prepare_isolated_cargo_home(iso)
+        self.assertEqual(got, iso)
+        self.assertTrue((iso / "registry/cache/a.crate").is_file())
+        self.assertTrue((iso / "registry/index/idx").is_file())
+        self.assertTrue((iso / "config.toml").is_file())
+        self.assertFalse((iso / "registry/src").exists())
+
+        def fake_gen(proj, env, offline_only):
+            dest = proj / "Cargo.lock"
+            dest.write_text("version = 3\n", encoding="utf-8")
+            return dest
+
+        def fake_run(cmd, cwd, env, expect_tests=False, expected_inv=None):
+            if cmd[1] == "pack":
+                if "--min-age-days" in cmd:
+                    return 5.0, json.dumps({"actions": []}), None
+                return 12.5, json.dumps({"in_place_supported": False, "in_place_backend": "none"}), None
+            if cmd[1] == "doctor":
+                return 4.0, json.dumps({"elapsed_ms": 10}), None
+            if cmd[1] == "prune":
+                return 9.0, json.dumps({"applied": True}), None
+            return 10.0, TEST_OUTPUT, ([("tests::smoke", "ok")] if expect_tests else None)
+
+        fake_status = {
+            "pool_crates": 0,
+            "pool_logical_bytes": 0,
+            "archive_objects_bytes": 0,
+            "pool_only_objects_bytes": 0,
+            "hot_bytes": 0,
+            "hot_disk_bytes": 0,
+            "slots": [{"seeded_bytes": 0, "packed_profiles": []}],
+        }
+        with patch.dict(os.environ, {"CARGO_HOME": str(self.base / "missing-cargo-home")}, clear=False), \
+             patch.object(rw, "generate_lockfile", fake_gen), \
+             patch.object(rw, "run_cmd", fake_run), \
+             patch.object(rw, "read_status", return_value=fake_status), \
+             patch.object(rw.base, "usage", side_effect=lambda *a, **kw: 1000):
+            res = rw.run_scenario("single", "dyrust", self.base, {}, offline_only=True)
+        self.assertFalse(res["dyrust_auto"]["hot_layer_populated"])
+        self.assertIsNone(res["dyrust_auto"]["restore_hot_test_ms"])
+
+    def test_make_arm_projects_and_workspace_worktrees_propagate_isolated_cargo_home(self):
+        seen_homes = []
+        iso = self.base / "iso-ch"
+
+        def fake_gen(proj, env, offline_only):
+            seen_homes.append(env.get("CARGO_HOME"))
+            dest = proj / "Cargo.lock"
+            dest.write_text("version = 3\n", encoding="utf-8")
+            return dest
+
+        with patch.object(rw, "generate_lockfile", fake_gen):
+            rw.make_arm_projects(self.base / "arm", [("web-api", "base")], {}, offline_only=True, cargo_home=iso)
+        self.assertEqual(seen_homes, [str(iso)])
+
+        wt_homes = []
+
+        def fake_init_pair(root, lib_count=16, cargo_home=None):
+            wt_homes.append(cargo_home)
+            wt0 = root / "wt-0"
+            wt1 = root / "wt-1"
+            wt0.mkdir(parents=True, exist_ok=True)
+            wt1.mkdir(parents=True, exist_ok=True)
+            return wt0, wt1
+
+        run_homes = []
+
+        def fake_run(cmd, cwd, env, expect_tests=False, expected_inv=None):
+            run_homes.append(env.get("CARGO_HOME"))
+            if cmd[1] == "doctor":
+                return 1.0, json.dumps({"elapsed_ms": 5}), None
+            return 10.0, "", None
+
+        with patch.object(rw, "init_workspace_git_pair", fake_init_pair), \
+             patch.object(rw, "run_cmd", fake_run), \
+             patch.object(rw, "read_status", return_value={"slots": []}):
+            rw.measure_workspace_worktrees("dyrust", self.base, cargo_home=iso)
+        self.assertTrue(all(h == iso for h in wt_homes) and len(wt_homes) == 4)
+        self.assertTrue(all(h == str(iso) for h in run_homes) and len(run_homes) >= 8)
+
+    def test_make_arm_projects_fetches_into_isolated_cargo_home_when_online(self):
+        iso = self.base / "iso-cold"
+        calls = []
+
+        def fake_subprocess_run(cmd, cwd=None, env=None, **kwargs):
+            calls.append((cmd, (env or {}).get("CARGO_HOME")))
+            if cmd[:2] == ["cargo", "generate-lockfile"] and "--offline" not in cmd:
+                (Path(cwd) / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+                return rw.subprocess.CompletedProcess(cmd, 0, "", "")
+            if "--offline" in cmd:
+                return rw.subprocess.CompletedProcess(cmd, 1, "", "offline miss")
+            return rw.subprocess.CompletedProcess(cmd, 0, "", "")
+
+        lock_cache = {}
+        with patch.object(rw.subprocess, "run", side_effect=fake_subprocess_run):
+            rw.make_arm_projects(
+                self.base / "arm-cold-1",
+                [("web-api", "base")],
+                lock_cache,
+                offline_only=False,
+                cargo_home=iso,
+            )
+            self.assertIn("web-api", lock_cache)
+            rw.make_arm_projects(
+                self.base / "arm-cold-2",
+                [("web-api", "base")],
+                lock_cache,
+                offline_only=False,
+                cargo_home=iso,
+            )
+        self.assertTrue(any(cmd[:2] == ["cargo", "fetch"] for cmd, _ in calls))
+        self.assertTrue(all(ch == str(iso) for _, ch in calls))
+        self.assertGreaterEqual(len(calls), 5)
+
     def test_workspace_worktrees_scenario_schema_with_mocks(self):
-        def fake_init_pair(root, lib_count=16):
+        def fake_init_pair(root, lib_count=16, cargo_home=None):
             wt0 = root / "wt-0"
             wt1 = root / "wt-1"
             wt0.mkdir(parents=True, exist_ok=True)
