@@ -145,9 +145,12 @@ fn parse_config_target_dir(content: &str) -> Option<String> {
     None
 }
 
-fn find_config_target_dir(project: &Path) -> Option<(PathBuf, String)> {
+fn find_config_target_dir_in(
+    project: &Path,
+    cargo_home: Option<&Path>,
+) -> Option<(PathBuf, String)> {
     for anc in project.ancestors() {
-        for name in ["config.toml", "config"] {
+        for name in ["config", "config.toml"] {
             let cfg_path = anc.join(".cargo").join(name);
             let Ok(meta) = cfg_path.symlink_metadata() else {
                 continue;
@@ -171,7 +174,37 @@ fn find_config_target_dir(project: &Path) -> Option<(PathBuf, String)> {
             }
         }
     }
+    if let Some(home) = cargo_home {
+        for name in ["config", "config.toml"] {
+            let cfg_path = home.join(name);
+            let Ok(meta) = cfg_path.symlink_metadata() else {
+                continue;
+            };
+            if !is_plain_path(&cfg_path, &meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&cfg_path) else {
+                continue;
+            };
+            if let Some(raw) = parse_config_target_dir(&content)
+                && !raw.is_empty()
+            {
+                let parsed = PathBuf::from(&raw);
+                let resolved = if parsed.is_absolute() {
+                    parsed
+                } else {
+                    home.join(parsed)
+                };
+                return Some((resolved, format!("$CARGO_HOME/{name}")));
+            }
+        }
+    }
     None
+}
+
+fn find_config_target_dir(project: &Path) -> Option<(PathBuf, String)> {
+    let cargo_home = crate::cargo_home::cargo_home_dir();
+    find_config_target_dir_in(project, cargo_home.as_deref())
 }
 
 fn resolve_external_target(
@@ -218,7 +251,12 @@ fn measure_target(target: &Path) -> Result<(u64, u64, u64, u64, Vec<String>)> {
                 let path = entry?.path();
                 let meta = path.symlink_metadata()?;
                 if is_plain_path(&path, &meta) && meta.is_file() {
-                    if let Ok(mtime) = meta.modified()
+                    let is_lock_file = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| layout::CARGO_LOCK_FILES.contains(&n));
+                    if !is_lock_file
+                        && let Ok(mtime) = meta.modified()
                         && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
                     {
                         latest = latest.max(dur.as_secs());
@@ -737,7 +775,7 @@ fn slot_exists_readonly(project: &Path, target_dir: &Path) -> Result<bool> {
     let Ok(base) = crate::store::storage_base() else {
         return Ok(false);
     };
-    let slots = base.join("managed-v1/slots");
+    let slots = base.join("managed-v1").join("slots");
     if !is_plain_dir(&slots) {
         return Ok(false);
     }
@@ -1822,5 +1860,61 @@ target-dir = "q\"s\\n\n\t\r"
             parse_config_target_dir("[build]\ntarget-dir = ''").as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn find_config_target_dir_prefers_config_and_falls_back_to_cargo_home() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let proj = temp.path().join("proj");
+        let ch = temp.path().join("cargo-home");
+        fs::create_dir_all(proj.join(".cargo"))?;
+        fs::create_dir_all(&ch)?;
+        fs::write(
+            proj.join(".cargo").join("config.toml"),
+            "[build]\ntarget-dir = \"from-toml\"\n",
+        )?;
+        fs::write(
+            proj.join(".cargo").join("config"),
+            "[build]\ntarget-dir = \"from-config\"\n",
+        )?;
+        let (dir, src) = find_config_target_dir_in(&proj, Some(&ch)).unwrap();
+        assert_eq!(dir, proj.join("from-config"));
+        assert_eq!(src, ".cargo/config");
+
+        let bare = temp.path().join("bare");
+        fs::create_dir_all(&bare)?;
+        fs::write(
+            ch.join("config.toml"),
+            "[build]\ntarget-dir = \"global-out\"\n",
+        )?;
+        let (dir, src) = find_config_target_dir_in(&bare, Some(&ch)).unwrap();
+        assert_eq!(dir, ch.join("global-out"));
+        assert_eq!(src, "$CARGO_HOME/config.toml");
+        Ok(())
+    }
+
+    #[test]
+    fn measure_target_ignores_root_bucket_lock_file_mtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let deps = target.join("debug").join("deps");
+        fs::create_dir_all(&deps)?;
+        let rlib = deps.join("libdemo.rlib");
+        fs::write(&rlib, vec![1u8; 64])?;
+        let lock = target.join(".cargo-lock");
+        fs::write(&lock, b"")?;
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let new = UNIX_EPOCH + std::time::Duration::from_secs(9_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&rlib)?
+            .set_modified(old)?;
+        fs::File::options()
+            .write(true)
+            .open(&lock)?
+            .set_modified(new)?;
+        let (_, _, _, latest, _) = measure_target(&target)?;
+        assert_eq!(latest, 100);
+        Ok(())
     }
 }

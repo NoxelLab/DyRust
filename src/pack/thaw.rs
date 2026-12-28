@@ -441,6 +441,7 @@ fn publish_directory_bucket(
                             ))
                             .into());
                         }
+                        let _ = tmp.demote_to_staging();
                         return Err(err.into());
                     }
                 }
@@ -488,6 +489,9 @@ fn publish_directory_bucket(
                             kept_tmp.join("incremental").display()
                         ));
                     } else {
+                        if moved_live_inc {
+                            let _ = tmp.demote_to_staging();
+                        }
                         drop(tmp);
                     }
                     if dir_restore_failed {
@@ -503,6 +507,9 @@ fn publish_directory_bucket(
                         notes.join(", ")
                     ))
                     .into());
+                }
+                if moved_live_inc {
+                    let _ = tmp.demote_to_staging();
                 }
                 drop(tmp);
             } else {
@@ -641,7 +648,9 @@ pub(crate) fn thaw_slot_with_hot(
             slot_archive.buckets.remove(bucket);
         }
         let archive_res = if slot_archive.buckets.is_empty() {
-            fs::remove_file(archive_path).map_err(anyhow::Error::from)
+            fs::remove_file(archive_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| crate::fs_util::sync_dir_strict(slot))
         } else {
             write_json_atomic(&archive_path, &slot_archive, true)
         };
@@ -694,9 +703,10 @@ fn restore_staged_buckets_with_hot(
     verify_sha256: bool,
 ) -> Result<()> {
     let mut links = Vec::new();
+    let mut unsafe_alias_targets: HashSet<(usize, &str)> = HashSet::new();
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for (root, entries) in buckets {
+    for (bucket_idx, (root, entries)) in buckets.iter().enumerate() {
         for (name, e) in *entries {
             if let Some(alias) = &e.link {
                 let original = entries.get(alias).context("missing hard link source")?;
@@ -713,7 +723,18 @@ fn restore_staged_buckets_with_hot(
                     original.mode == e.mode,
                     "inconsistent hard link permissions"
                 );
-                links.push((root.join(relative(alias)?), root.join(relative(name)?)));
+                if hot
+                    .is_some_and(|ctx| !hot::is_hardlink_safe_artifact(name, ctx.workspace_members))
+                {
+                    unsafe_alias_targets.insert((bucket_idx, alias.as_str()));
+                }
+                let alias_dest = root.join(relative(name)?);
+                if let Some(parent) = alias_dest.parent()
+                    && parent != *root
+                {
+                    dirs.push(parent.to_owned());
+                }
+                links.push((root.join(relative(alias)?), alias_dest));
             }
         }
         for (name, e) in *entries {
@@ -730,7 +751,7 @@ fn restore_staged_buckets_with_hot(
             {
                 dirs.push(parent.to_owned());
             }
-            files.push((dest, name.as_str(), e));
+            files.push((bucket_idx, dest, name.as_str(), e));
         }
     }
     dirs.sort_by(|a, b| {
@@ -745,20 +766,21 @@ fn restore_staged_buckets_with_hot(
             fs::create_dir_all(&dir)?;
         }
     }
-    files.sort_unstable_by_key(|(_, _, e)| std::cmp::Reverse(e.size));
+    files.sort_unstable_by_key(|(_, _, _, e)| std::cmp::Reverse(e.size));
     let force_verify =
         verify_sha256 || std::env::var_os("DYRUST_VERIFY_RESTORE").is_some_and(|v| v == "1");
     parallel_with_init(
         &mut files,
         jobs(),
         blob::RestoreScratch::new,
-        |scratch, (dest, rel, e)| {
+        |scratch, (bucket_idx, dest, rel, e)| {
             let eligible_hot = hot.is_some_and(|ctx| {
                 e.size >= hot::HOT_MIN_FILE_BYTES
                     && hot::is_immutable_dep_artifact(rel, ctx.workspace_members)
             });
-            let allow_hardlink =
-                hot.is_some_and(|ctx| hot::is_hardlink_safe_artifact(rel, ctx.workspace_members));
+            let allow_hardlink = !unsafe_alias_targets.contains(&(*bucket_idx, *rel))
+                && hot
+                    .is_some_and(|ctx| hot::is_hardlink_safe_artifact(rel, ctx.workspace_members));
             if !force_verify
                 && eligible_hot
                 && let Some(ctx) = hot
@@ -898,7 +920,6 @@ pub(crate) fn publish_entry_noclobber_outcome(
     };
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
         let ensure_dst_absent = || -> std::io::Result<()> {
             match dst.symlink_metadata() {
@@ -907,8 +928,8 @@ pub(crate) fn publish_entry_noclobber_outcome(
                 Err(err) => Err(err),
             }
         };
-        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        let src_w = crate::fs_util::windows_wide_path(src).map_err(CheckedMoveError::NotMoved)?;
+        let dst_w = crate::fs_util::windows_wide_path(dst).map_err(CheckedMoveError::NotMoved)?;
         for delay in [0, 2, 8, 32, 128] {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -1012,41 +1033,31 @@ fn publish_directory_inner(
     };
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let src: Vec<u16> = if durable {
-            staging.as_os_str().encode_wide().chain(Some(0)).collect()
-        } else {
-            Vec::new()
-        };
-        let dst: Vec<u16> = if durable {
-            target.as_os_str().encode_wide().chain(Some(0)).collect()
-        } else {
-            Vec::new()
-        };
+        let src = crate::fs_util::windows_wide_path(staging).map_err(CheckedMoveError::NotMoved)?;
+        let dst = crate::fs_util::windows_wide_path(target).map_err(CheckedMoveError::NotMoved)?;
+        let flags = if durable { MOVEFILE_WRITE_THROUGH } else { 0 };
         for delay in [0, 2, 8, 32, 128] {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
             ensure_staging_id().map_err(CheckedMoveError::NotMoved)?;
-            let res = if durable {
-                // SAFETY: src and dst are NUL-terminated UTF-16 paths valid for the call.
-                let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
-                if ok != 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            } else {
-                fs::rename(staging, target)
-            };
-            match res {
-                Ok(()) => return ensure_target_id(),
-                Err(e)
-                    if delay < 128
-                        && matches!(e.raw_os_error(), Some(5 | 32))
-                        && !target.try_exists().map_err(CheckedMoveError::NotMoved)? => {}
-                Err(e) => return Err(CheckedMoveError::NotMoved(e)),
+            // SAFETY: src and dst are NUL-terminated UTF-16 paths valid for the call.
+            let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+            if ok != 0 {
+                return ensure_target_id();
+            }
+            let e = std::io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(80 | 183)) {
+                return Err(CheckedMoveError::NotMoved(std::io::Error::from(
+                    std::io::ErrorKind::AlreadyExists,
+                )));
+            }
+            if delay >= 128
+                || !matches!(e.raw_os_error(), Some(5 | 32))
+                || target.try_exists().map_err(CheckedMoveError::NotMoved)?
+            {
+                return Err(CheckedMoveError::NotMoved(e));
             }
         }
         Err(CheckedMoveError::NotMoved(std::io::Error::last_os_error()))

@@ -244,15 +244,16 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
             );
             meta.lock_hash = crate::fs_util::sha256_file(&proj.join("Cargo.lock"), 1 << 20)?;
             meta.toolchain_key = Some("tc-1".into());
+            meta.workspace_members = vec!["donor".into()];
             crate::fs_util::write_json(&slot_dir.join("meta.json"), &meta)?;
             Ok((false, 1, false, 0, slot_dir, meta))
         };
 
     let lock_dest = root.join("dest-Cargo.lock");
-    let lock_a = "version = 3\n\n[[package]]\nname = \"wanted_a\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"unwanted\"\nversion = \"2.0.0\"\n";
-    let lock_b = "version = 3\n\n[[package]]\nname = \"wanted_b\"\nversion = \"1.0.0\"\n";
-    let lock_c = "version = 3\n\n[[package]]\nname = \"from_none\"\nversion = \"1.0.0\"\n";
-    let lock_d = "version = 3\n\n[[package]]\nname = \"wanted_a\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"wanted_b\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"from_none\"\nversion = \"1.0.0\"\n";
+    let lock_a = "version = 3\n\n[[package]]\nname = \"wanted_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"a1\"\n\n[[package]]\nname = \"unwanted\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"u2\"\n";
+    let lock_b = "version = 3\n\n[[package]]\nname = \"wanted_b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"b1\"\n";
+    let lock_c = "version = 3\n\n[[package]]\nname = \"from_none\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"c1\"\n";
+    let lock_d = "version = 3\n\n[[package]]\nname = \"wanted_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"a1\"\n\n[[package]]\nname = \"wanted_b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"b1\"\n\n[[package]]\nname = \"from_none\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"c1\"\n";
     fs::write(&lock_dest, lock_d)?;
     let wanted = lock_all_fingerprints(&lock_dest)?;
 
@@ -265,6 +266,9 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
         ],
     )?;
     let cand_b = make_sibling("b", lock_b, &[("wanted_b", "3333333333333333")])?;
+    let mut cand_empty_members =
+        make_sibling("empty", lock_b, &[("wanted_b", "5555555555555555")])?;
+    cand_empty_members.5.workspace_members.clear();
     let mut cand_none = make_sibling("c", lock_c, &[("from_none", "4444444444444444")])?;
     cand_none.5.toolchain_key = None;
 
@@ -285,7 +289,10 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
         existing_hashes: &empty_hashes,
         seeded_hashes: HashSet::new(),
     };
-    let bytes = seed_from_packed_siblings(&mut ctx, vec![cand_a, cand_b, cand_none])?;
+    let bytes = seed_from_packed_siblings(
+        &mut ctx,
+        vec![cand_a, cand_b, cand_empty_members, cand_none],
+    )?;
     assert_eq!(bytes, 40);
     assert!(
         staging
@@ -311,6 +318,12 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
             .join("deps/libfrom_none-4444444444444444.rmeta")
             .exists()
     );
+    assert!(
+        !staging
+            .path()
+            .join("deps/libwanted_b-5555555555555555.rmeta")
+            .exists()
+    );
     Ok(())
 }
 
@@ -323,7 +336,7 @@ fn try_seed_skips_slot_with_held_lease_lock() -> Result<()> {
     let proj_dst = root.join("dst_proj");
     fs::create_dir_all(&proj_src)?;
     fs::create_dir_all(&proj_dst)?;
-    let lock_text = "version = 3\n\n[[package]]\nname = \"dep_a\"\nversion = \"1.0.0\"\n";
+    let lock_text = "version = 3\n\n[[package]]\nname = \"dep_a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\n";
     let lock_dst = proj_dst.join("Cargo.lock");
     fs::write(proj_src.join("Cargo.lock"), lock_text)?;
     fs::write(&lock_dst, lock_text)?;
@@ -907,7 +920,7 @@ fn pending_seed_slot_is_excluded_from_external_and_workspace_donors() -> Result<
     let lock_path = temp.path().join("Cargo.lock");
     fs::write(
         &lock_path,
-        "version = 3\n\n[[package]]\nname = \"ext_dep\"\nversion = \"1.0.0\"\n",
+        "version = 3\n\n[[package]]\nname = \"ext_dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\n",
     )?;
     let (lock_hash, lock_packages) = crate::lockfile::read_lock_summary(&lock_path)?;
     let lock_hash = lock_hash.unwrap();
@@ -922,6 +935,7 @@ fn pending_seed_slot_is_excluded_from_external_and_workspace_donors() -> Result<
     meta.toolchain_key = Some("tc".into());
     meta.lock_hash = Some(lock_hash.clone());
     meta.lock_packages = lock_packages.clone();
+    meta.workspace_members = vec!["donor".into()];
     meta.last_used = 20;
     meta.builds = 1;
     let hash = "3333333333333333";
@@ -953,6 +967,7 @@ fn pending_seed_slot_is_excluded_from_external_and_workspace_donors() -> Result<
     packed_meta.toolchain_key = Some("tc".into());
     packed_meta.lock_hash = Some(lock_hash.clone());
     packed_meta.lock_packages = lock_packages.clone();
+    packed_meta.workspace_members = vec!["packed_donor".into()];
     packed_meta.last_used = 15;
     packed_meta.builds = 1;
     let packed_hash = "4444444444444444";

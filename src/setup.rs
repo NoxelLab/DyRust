@@ -592,10 +592,52 @@ fn windows_documents_dir() -> Option<PathBuf> {
 fn powershell_profile_candidates_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(roots.len() * 2);
     for docs in roots {
-        out.push(docs.join("PowerShell/Microsoft.PowerShell_profile.ps1"));
-        out.push(docs.join("WindowsPowerShell/Microsoft.PowerShell_profile.ps1"));
+        out.push(
+            docs.join("PowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+        );
+        out.push(
+            docs.join("WindowsPowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+        );
     }
     out
+}
+
+#[cfg(any(windows, test))]
+fn select_powershell_profile_in(roots: &[PathBuf]) -> Option<PathBuf> {
+    let primary = roots.first()?;
+    let candidates = powershell_profile_candidates_in(roots);
+    if let Some((installed, _)) = find_installed_profile(&candidates) {
+        return Some(installed);
+    }
+    if let Some(existing) = candidates.into_iter().find(|p| p.exists()) {
+        return Some(existing);
+    }
+    if !primary.join("PowerShell").exists()
+        && !primary.join("WindowsPowerShell").exists()
+        && let Some(od_dir) = roots.iter().skip(1).find_map(|docs| {
+            ["PowerShell", "WindowsPowerShell"]
+                .into_iter()
+                .find(|sub| docs.join(sub).exists())
+                .map(|sub| docs.join(sub).join("Microsoft.PowerShell_profile.ps1"))
+        })
+    {
+        return Some(od_dir);
+    }
+    if !primary.exists()
+        && let Some(od) = roots.iter().skip(1).find(|p| p.exists())
+    {
+        return Some(
+            od.join("PowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+        );
+    }
+    Some(
+        primary
+            .join("PowerShell")
+            .join("Microsoft.PowerShell_profile.ps1"),
+    )
 }
 
 #[cfg(windows)]
@@ -681,20 +723,24 @@ fn default_shell_path(target: &str) -> Result<PathBuf> {
             #[cfg(windows)]
             {
                 let appdata = std::env::var_os("APPDATA").context("missing APPDATA")?;
-                Ok(PathBuf::from(appdata).join("nushell/config.nu"))
+                Ok(PathBuf::from(appdata).join("nushell").join("config.nu"))
             }
             #[cfg(target_os = "macos")]
             {
-                Ok(home.join("Library/Application Support/nushell/config.nu"))
+                Ok(home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("nushell")
+                    .join("config.nu"))
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 if let Some(xdg) =
                     std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
                 {
-                    Ok(PathBuf::from(xdg).join("nushell/config.nu"))
+                    Ok(PathBuf::from(xdg).join("nushell").join("config.nu"))
                 } else {
-                    Ok(home.join(".config/nushell/config.nu"))
+                    Ok(home.join(".config").join("nushell").join("config.nu"))
                 }
             }
         }
@@ -702,30 +748,14 @@ fn default_shell_path(target: &str) -> Result<PathBuf> {
             #[cfg(windows)]
             {
                 let roots = powershell_profile_roots(&home);
-                let candidates = powershell_profile_candidates_in(&roots);
-                if let Some(existing) = candidates.into_iter().find(|p| p.exists()) {
-                    Ok(existing)
-                } else if !roots[0].join("PowerShell").exists()
-                    && !roots[0].join("WindowsPowerShell").exists()
-                    && let Some(od_dir) = roots.iter().skip(1).find_map(|docs| {
-                        ["PowerShell", "WindowsPowerShell"]
-                            .into_iter()
-                            .find(|sub| docs.join(sub).exists())
-                            .map(|sub| docs.join(sub).join("Microsoft.PowerShell_profile.ps1"))
-                    })
-                {
-                    Ok(od_dir)
-                } else if !roots[0].exists()
-                    && let Some(od) = roots.iter().skip(1).find(|p| p.exists())
-                {
-                    Ok(od.join("PowerShell/Microsoft.PowerShell_profile.ps1"))
-                } else {
-                    Ok(roots[0].join("PowerShell/Microsoft.PowerShell_profile.ps1"))
-                }
+                select_powershell_profile_in(&roots).context("missing powershell profile root")
             }
             #[cfg(not(windows))]
             {
-                Ok(home.join(".config/powershell/Microsoft.PowerShell_profile.ps1"))
+                Ok(home
+                    .join(".config")
+                    .join("powershell")
+                    .join("Microsoft.PowerShell_profile.ps1"))
             }
         }
         _ => bail!("unsupported shell target: {target}"),
@@ -736,17 +766,29 @@ fn default_ide_path() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let appdata = std::env::var_os("APPDATA").context("missing APPDATA")?;
-        Ok(PathBuf::from(appdata).join("Code/User/settings.json"))
+        Ok(PathBuf::from(appdata)
+            .join("Code")
+            .join("User")
+            .join("settings.json"))
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::home_dir().context("missing home directory")?;
-        Ok(home.join("Library/Application Support/Code/User/settings.json"))
+        Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join("Code")
+            .join("User")
+            .join("settings.json"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let home = std::env::home_dir().context("missing home directory")?;
-        Ok(home.join(".config/Code/User/settings.json"))
+        Ok(home
+            .join(".config")
+            .join("Code")
+            .join("User")
+            .join("settings.json"))
     }
 }
 
@@ -2214,6 +2256,10 @@ mod tests {
             find_installed_profile(&candidates)
                 .map(|(p, _)| p)
                 .as_deref(),
+            Some(candidates[1].as_path())
+        );
+        assert_eq!(
+            select_powershell_profile_in(&[temp.path().to_owned()]).as_deref(),
             Some(candidates[1].as_path())
         );
         let fresh = install_shell_text("", BASH_HOOK)?;

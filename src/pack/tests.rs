@@ -1267,7 +1267,7 @@ fn thaw_aborts_on_restore_marker_failure_and_quarantines_after_publish_interrupt
     let lock_path = temp_q.path().join("Cargo.lock");
     fs::write(
         &lock_path,
-        "version = 3\n\n[[package]]\nname = \"ext_dep\"\nversion = \"1.0.0\"\n",
+        "version = 3\n\n[[package]]\nname = \"ext_dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\n",
     )?;
     let (lock_hash, lock_packages) = crate::lockfile::read_lock_summary(&lock_path)?;
     let lock_hash = lock_hash.unwrap();
@@ -1282,6 +1282,7 @@ fn thaw_aborts_on_restore_marker_failure_and_quarantines_after_publish_interrupt
     donor_meta.toolchain_key = Some("tc".into());
     donor_meta.lock_hash = Some(lock_hash.clone());
     donor_meta.lock_packages = lock_packages.clone();
+    donor_meta.workspace_members = vec!["donor".into()];
     donor_meta.builds = 1;
     let donor_slot = store.slots.join(donor_meta.id()?);
     let hash = "7777777777777777";
@@ -1462,5 +1463,112 @@ fn thaw_failed_decode_cleans_completed_bucket_and_partial_copies_without_leaking
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn restore_creates_parent_dirs_for_hardlink_aliases_and_rejects_reserved_names() -> Result<()> {
+    for bad in ["CON", "nul.txt", "deps/COM1", "deps/lpt9.rlib", "aux/a"] {
+        assert!(
+            relative(bad).is_err(),
+            "expected reserved rejection for {bad}"
+        );
+    }
+    let temp = tempfile::tempdir()?;
+    let objects = temp.path().join("objects");
+    let root = temp.path().join("restore_root");
+    fs::create_dir_all(&objects)?;
+    fs::create_dir_all(&root)?;
+    let src = temp.path().join("src.pdb");
+    fs::write(&src, b"pdb-bytes")?;
+    let hash = blob::publish_file(&objects, &src, 9)?;
+    let mut entries = Archive::new();
+    entries.insert(
+        "deps/app.pdb".to_owned(),
+        Entry {
+            link: None,
+            hash: hash.clone(),
+            size: 9,
+            mtime: Duration::from_secs(10),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    entries.insert(
+        "examples/app.pdb".to_owned(),
+        Entry {
+            link: Some("deps/app.pdb".to_owned()),
+            hash,
+            size: 9,
+            mtime: Duration::from_secs(10),
+            #[cfg(unix)]
+            mode: 0o644,
+        },
+    );
+    restore_files_with_hot(&root, &objects, entries, None)?;
+    assert_eq!(fs::read(root.join("examples/app.pdb"))?, b"pdb-bytes");
+    Ok(())
+}
+
+#[test]
+fn freeze_skips_empty_already_archived_bucket_and_demotes_backup_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let slot = temp.path().join("slot");
+    let objects = temp.path().join("objects");
+    let deps = slot.join("target/debug/deps");
+    fs::create_dir_all(&deps)?;
+    fs::create_dir_all(&objects)?;
+    fs::write(deps.join("liba.rlib"), b"bytes")?;
+    freeze_slot(&slot, &objects)?;
+    fs::create_dir_all(&deps)?;
+    let stats = freeze_slot(&slot, &objects)?;
+    assert_eq!(stats.buckets_packed, 0);
+    assert!(!slot.join("target/debug").exists());
+
+    let mut staged = staging_dir(&slot)?;
+    let staged_path = staged.path().to_owned();
+    fs::create_dir_all(staged_path.join("incremental"))?;
+    staged.promote_to_backup()?;
+    staged.demote_to_staging()?;
+    drop(staged);
+    assert!(!staged_path.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn publish_directory_checked_is_noclobber_and_supports_long_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src_dir");
+    let existing = temp.path().join("existing_empty");
+    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&existing)?;
+    let src_id = crate::fs_util::dir_identity(&src)?;
+    let err = publish_directory_checked(&src, &existing, &src_id).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(src.is_dir());
+    assert!(existing.is_dir());
+
+    let mut deep = temp.path().to_owned();
+    for i in 0..8 {
+        deep.push(format!("long_segment_{i}_{}", "x".repeat(28)));
+    }
+    let deep_w = crate::fs_util::windows_wide_path(&deep)?;
+    let deep_verbatim = PathBuf::from(String::from_utf16(&deep_w[..deep_w.len() - 1]).unwrap());
+    fs::create_dir_all(&deep_verbatim)?;
+    let long_src = deep.join("s");
+    let long_dst = deep.join("d");
+    assert!(long_dst.to_string_lossy().len() > 260);
+    let long_src_w = crate::fs_util::windows_wide_path(&long_src)?;
+    let long_src_path =
+        PathBuf::from(String::from_utf16(&long_src_w[..long_src_w.len() - 1]).unwrap());
+    let long_dst_w = crate::fs_util::windows_wide_path(&long_dst)?;
+    let long_dst_path =
+        PathBuf::from(String::from_utf16(&long_dst_w[..long_dst_w.len() - 1]).unwrap());
+    fs::create_dir(&long_src_path)?;
+    let long_id = crate::fs_util::dir_identity(&long_src_path)?;
+    publish_directory_checked(&long_src_path, &long_dst_path, &long_id)?;
+    assert!(long_dst_path.is_dir());
+    assert!(!long_src_path.exists());
     Ok(())
 }

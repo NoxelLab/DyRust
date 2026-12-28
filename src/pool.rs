@@ -301,6 +301,7 @@ impl PoolIndex {
         wanted_toolchain: Option<&str>,
         excluded_dirs: &HashSet<String>,
         excluded_hashes: &HashSet<String>,
+        excluded_members: &HashSet<String>,
     ) -> Vec<(String, &PoolCrate)> {
         let Some(crates) = self.profiles.get(profile) else {
             return Vec::new();
@@ -315,6 +316,7 @@ impl PoolIndex {
                 tc_match
                     && !excluded_dirs.contains(*dir)
                     && !excluded_hashes.contains(&item.hash)
+                    && !excluded_members.contains(&item.pkg.replace('-', "_"))
                     && item.lock_pkgs.iter().any(|fp| wanted_fps.contains(fp))
             })
             .map(|(dir, item)| (dir.clone(), item))
@@ -519,9 +521,21 @@ mod tests {
             Some("tc-1"),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].1.pkg, "dep_a");
+        assert!(
+            pool.matching_crates(
+                "debug",
+                &wanted,
+                Some("tc-1"),
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashSet::from(["dep_a".to_owned()]),
+            )
+            .is_empty()
+        );
 
         let mut refs = BTreeMap::from([
             (h1.clone(), 1usize),
@@ -722,6 +736,7 @@ mod tests {
                 &wanted,
                 Some("0123456789abcdef"),
                 &HashSet::new(),
+                &HashSet::new(),
                 &HashSet::new()
             )
             .len(),
@@ -733,13 +748,21 @@ mod tests {
                 &wanted,
                 Some("fedcba9876543210"),
                 &HashSet::new(),
+                &HashSet::new(),
                 &HashSet::new()
             )
             .is_empty()
         );
         assert!(
-            pool.matching_crates("debug", &wanted, None, &HashSet::new(), &HashSet::new())
-                .is_empty()
+            pool.matching_crates(
+                "debug",
+                &wanted,
+                None,
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashSet::new()
+            )
+            .is_empty()
         );
         pool.profiles
             .get_mut("debug")
@@ -748,8 +771,15 @@ mod tests {
             .unwrap()
             .toolchain_key = None;
         assert!(
-            pool.matching_crates("debug", &wanted, None, &HashSet::new(), &HashSet::new())
-                .is_empty()
+            pool.matching_crates(
+                "debug",
+                &wanted,
+                None,
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashSet::new()
+            )
+            .is_empty()
         );
         Ok(())
     }

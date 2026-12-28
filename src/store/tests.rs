@@ -205,6 +205,7 @@ fn drop_archived_buckets_removes_only_matching_buckets_and_unreferenced_blobs() 
 
     let action = auto::CleanAction::DropBuckets {
         profile: Some("release".into()),
+        target_triples: Vec::new(),
         doc: false,
     };
     store.drop_archived_buckets(&slot, &action)?;
@@ -587,7 +588,7 @@ fn collect_reports_pool_only_objects_and_disk_bytes() -> Result<()> {
     let lock_path = proj.join("Cargo.lock");
     fs::write(
         &lock_path,
-        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nchecksum = \"1111111111111111\"\n",
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111\"\n",
     )?;
     let lock_hash = crate::fs_util::sha256_file(&lock_path, 1 << 20)?.unwrap();
 
@@ -1441,6 +1442,7 @@ fn lease_begin_restores_idle_meta_when_slot_sync_fails() -> Result<()> {
             include_host_for_targets: false,
         },
         clean_action: auto::CleanAction::None,
+        is_clean: false,
         recover_quarantine: false,
         workspace_members: HashSet::new(),
         workspace_member_info: Vec::new(),
@@ -1534,6 +1536,7 @@ fn lease_begin_skips_gc_without_stranding_slot_when_thread_spawn_fails() -> Resu
             include_host_for_targets: false,
         },
         clean_action: auto::CleanAction::None,
+        is_clean: false,
         recover_quarantine: false,
         workspace_members: HashSet::new(),
         workspace_member_info: Vec::new(),
@@ -1634,6 +1637,7 @@ fn lease_begin_persists_unsafe_seed_rollback_and_blocks_second_lease() -> Result
             include_host_for_targets: false,
         },
         clean_action: crate::auto::CleanAction::None,
+        is_clean: false,
         recover_quarantine: false,
         workspace_members: HashSet::new(),
         workspace_member_info: Vec::new(),
@@ -1659,6 +1663,7 @@ fn lease_begin_persists_unsafe_seed_rollback_and_blocks_second_lease() -> Result
             include_host_for_targets: false,
         },
         clean_action: crate::auto::CleanAction::None,
+        is_clean: false,
         recover_quarantine: false,
         workspace_members: HashSet::new(),
         workspace_member_info: Vec::new(),
@@ -1863,8 +1868,10 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
         restore_filter: pack::RestoreFilter::All,
         clean_action: crate::auto::CleanAction::DropBuckets {
             profile: Some("debug".into()),
+            target_triples: Vec::new(),
             doc: false,
         },
+        is_clean: true,
         recover_quarantine: false,
         workspace_members: HashSet::from(["proj".into()]),
         workspace_member_info: Vec::new(),
@@ -1894,6 +1901,7 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
             slot: "default".into(),
             restore_filter,
             clean_action,
+            is_clean: true,
             recover_quarantine,
             workspace_members: HashSet::from(["proj".into()]),
             workspace_member_info: Vec::new(),
@@ -1914,6 +1922,7 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
         slot: "default".into(),
         restore_filter: pack::RestoreFilter::All,
         clean_action: crate::auto::CleanAction::Full,
+        is_clean: true,
         recover_quarantine: true,
         workspace_members: HashSet::from(["proj".into()]),
         workspace_member_info: Vec::new(),
@@ -1937,6 +1946,7 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
             slot: "default".into(),
             restore_filter: pack::RestoreFilter::All,
             clean_action: crate::auto::CleanAction::Full,
+            is_clean: true,
             recover_quarantine: false,
             workspace_members: HashSet::from(["proj".into()]),
             workspace_member_info: Vec::new(),
@@ -1953,6 +1963,7 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
         slot: "default".into(),
         restore_filter: pack::RestoreFilter::All,
         clean_action: crate::auto::CleanAction::Full,
+        is_clean: true,
         recover_quarantine: true,
         workspace_members: HashSet::from(["proj".into()]),
         workspace_member_info: Vec::new(),
@@ -1970,6 +1981,7 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
         slot: "default".into(),
         restore_filter: pack::RestoreFilter::All,
         clean_action: crate::auto::CleanAction::None,
+        is_clean: false,
         recover_quarantine: false,
         workspace_members: HashSet::from(["proj".into()]),
         workspace_member_info: Vec::new(),
@@ -2125,5 +2137,116 @@ fn quarantined_slot_survives_expiry_orphan_budget_and_doctor_until_prune_all() -
         ..Default::default()
     })?;
     assert!(!slot.exists());
+    Ok(())
+}
+
+#[test]
+fn drop_archived_buckets_scopes_to_target_triples() -> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let meta = Meta::new(
+        store.root.join("p"),
+        store.root.join("p/target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    let slot = store.slots.join(meta.id()?);
+    let target_triple = "x86_64-unknown-linux-musl";
+    fs::create_dir_all(slot.join("target/release/deps"))?;
+    fs::create_dir_all(slot.join(format!("target/{target_triple}/release/deps")))?;
+    fs::write(
+        slot.join("target/CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55",
+    )?;
+    fs::write(slot.join("target/release/deps/host.rlib"), vec![1u8; 4096])?;
+    fs::write(
+        slot.join(format!("target/{target_triple}/release/deps/cross.rlib")),
+        vec![2u8; 4096],
+    )?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
+
+    let action = auto::CleanAction::DropBuckets {
+        profile: Some("release".into()),
+        target_triples: vec![target_triple.into()],
+        doc: false,
+    };
+    store.drop_archived_buckets(&slot, &action)?;
+
+    let after = SlotArchive::read(&slot)?;
+    assert!(after.buckets.contains_key("release"));
+    assert!(
+        !after
+            .buckets
+            .contains_key(&format!("{target_triple}/release"))
+    );
+    assert!(after.buckets.contains_key(pack::ROOT_BUCKET));
+    Ok(())
+}
+
+#[test]
+fn clean_bypasses_min_free_space_and_clean_pkg_preserves_builds_count() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("store-base");
+    let mut store = Store::open_at_base(base.clone())?;
+    store.policy.enabled = true;
+    store.policy.min_free_space = Some(u64::MAX);
+    let proj = temp.path().join("proj");
+    let target = proj.join("target");
+    fs::create_dir_all(&proj)?;
+    let mut meta = Meta::new(
+        proj.clone(),
+        target.to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.builds = 3;
+    meta.running = false;
+    meta.recoverable = true;
+    let slot = store.slots.join(meta.id()?);
+    fs::create_dir_all(&slot)?;
+    write_json(&slot.join("meta.json"), &meta)?;
+    let prov_path = slot.join("workspace-provenance.json");
+    fs::write(&prov_path, r#"{"version":2,"profiles":{}}"#)?;
+
+    let clean_lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store,
+        project: proj.clone(),
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: auto::CleanAction::Full,
+        is_clean: true,
+        recover_quarantine: true,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    clean_lease.abort()?;
+    let after_full: Meta = read_json(&slot.join("meta.json"))?;
+    assert_eq!(after_full.builds, 3);
+    assert!(!after_full.running);
+
+    let mut store3 = Store::open_at_base(base)?;
+    store3.policy.enabled = true;
+    store3.policy.min_free_space = None;
+    let failed_lease = crate::lease::Lease::begin(crate::lease::LeaseRequest {
+        store: store3,
+        project: proj,
+        target_dir: target.to_string_lossy().into_owned(),
+        slot: "default".into(),
+        restore_filter: pack::RestoreFilter::All,
+        clean_action: auto::CleanAction::None,
+        is_clean: false,
+        recover_quarantine: false,
+        workspace_members: HashSet::new(),
+        workspace_member_info: Vec::new(),
+        toolchain_arg: None,
+        lean_test: false,
+    })?;
+    failed_lease.finish(false, false, false, false)?;
+    let after_fail: Meta = read_json(&slot.join("meta.json"))?;
+    assert!(!after_fail.running);
+    assert!(after_fail.recoverable);
+    assert_eq!(after_fail.builds, 3);
+    assert!(!prov_path.exists());
     Ok(())
 }

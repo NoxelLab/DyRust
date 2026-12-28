@@ -152,6 +152,32 @@ pub(crate) fn json_msg_fresh(stdout: &[u8], pkg_name: &str) -> Option<bool> {
     None
 }
 
+pub(crate) fn add_vendored_crates(vendor_dir: &Path, crates: &[(&str, &str, &str)]) {
+    for (name, version, lib_rs) in crates {
+        let dir = vendor_dir.join(format!("{name}-{version}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+        fs::write(dir.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+    }
+}
+
+pub(crate) fn write_vendor_config(project_dir: &Path, vendor_dir: &Path) {
+    let vendor_path = vendor_dir.to_string_lossy().replace('\\', "/");
+    fs::create_dir_all(project_dir.join(".cargo")).unwrap();
+    fs::write(
+        project_dir.join(".cargo/config.toml"),
+        format!(
+            "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.vendored-sources]\ndirectory = \"{vendor_path}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
 pub(crate) fn create_workspace_fixture(root: &Path) {
     fs::create_dir_all(root.join("crates/core_lib/src")).unwrap();
     fs::create_dir_all(root.join("crates/mid_lib/src")).unwrap();

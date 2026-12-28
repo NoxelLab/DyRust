@@ -441,6 +441,29 @@ fn merge_member_tracked_digests<'a>(
     saw_any.then_some(merged)
 }
 
+fn is_lib_unit_digests(file_digests: &BTreeMap<String, String>) -> bool {
+    file_digests.keys().any(|rel| {
+        rel.rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("lib-") && !name.ends_with(".json"))
+    })
+}
+
+fn member_input_digest_from_units<'a>(
+    units: impl IntoIterator<Item = (&'a BTreeMap<String, String>, &'a BTreeMap<String, String>)>,
+) -> Option<BTreeMap<String, String>> {
+    let collected: Vec<_> = units.into_iter().collect();
+    let has_lib = collected
+        .iter()
+        .any(|(files, _)| is_lib_unit_digests(files));
+    merge_member_tracked_digests(
+        collected
+            .into_iter()
+            .filter(|(files, _)| !has_lib || is_lib_unit_digests(files))
+            .map(|(_, tracked)| tracked),
+    )
+}
+
 pub(crate) mod parsers;
 use parsers::{
     parse_rustc_dep_file, src_root_variants, verify_cargo_dep_info_bin, verify_fingerprint_json,
@@ -791,6 +814,14 @@ fn collect_baseline_stable_unbounded(
     Some(out)
 }
 
+fn source_map_key(rel: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        std::borrow::Cow::Owned(rel.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(rel)
+    }
+}
+
 fn snapshot_member_sources(
     project: &Path,
     target_dir: &Path,
@@ -809,7 +840,13 @@ fn snapshot_member_sources(
         }
         if let Some(ref tp) = target_under_project {
             let tp_str = tp.to_string_lossy().replace('\\', "/");
-            if !tp_str.is_empty() && rel == tp_str {
+            if !tp_str.is_empty()
+                && if cfg!(windows) {
+                    rel.eq_ignore_ascii_case(&tp_str)
+                } else {
+                    rel == tp_str
+                }
+            {
                 return true;
             }
         }
@@ -849,6 +886,7 @@ fn snapshot_member_sources(
                     continue;
                 };
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
+                let key = source_map_key(&rel).into_owned();
                 let Ok(meta) = path.symlink_metadata() else {
                     continue;
                 };
@@ -860,10 +898,10 @@ fn snapshot_member_sources(
                         stack.push(path);
                     }
                 } else if meta.is_file()
-                    && !out.contains_key(&rel)
+                    && !out.contains_key(&key)
                     && let Some(stable) = hash_stable_file(&path)
                 {
-                    out.insert(rel, stable);
+                    out.insert(key, stable);
                 }
             }
         }
@@ -1160,27 +1198,35 @@ fn load_provenance(slot_dir: &Path) -> Option<SlotWorkspaceProvenance> {
     (prov.version == PROVENANCE_VERSION).then_some(prov)
 }
 
-pub(crate) fn invalidate_profile_provenance(slot_dir: &Path, profile: Option<&str>) {
+pub(crate) fn invalidate_profile_provenance(slot_dir: &Path, profile: Option<&str>) -> Result<()> {
     let path = slot_dir.join(PROVENANCE_FILE);
     let Some(profile) = profile else {
-        if path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&path);
+        match path.symlink_metadata() {
+            Ok(_) => fs::remove_file(&path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        return;
+        return Ok(());
     };
-    let Ok(mut prov) = read_json::<SlotWorkspaceProvenance>(&path) else {
-        if path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&path);
+    let mut prov = match read_json::<SlotWorkspaceProvenance>(&path) {
+        Ok(p) => p,
+        Err(_) => {
+            match path.symlink_metadata() {
+                Ok(_) => fs::remove_file(&path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            return Ok(());
         }
-        return;
     };
     if prov.profiles.remove(profile).is_some() {
         if prov.profiles.is_empty() {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         } else {
-            let _ = write_json_atomic(&path, &prov, true);
+            write_json_atomic(&path, &prov, true)?;
         }
     }
+    Ok(())
 }
 
 type DigestMap = BTreeMap<String, String>;
@@ -1273,7 +1319,7 @@ fn collect_member_provenance(
                     ok = false;
                     break;
                 };
-                if pre.sources.get(rel) != Some(post_entry) {
+                if pre.sources.get(source_map_key(rel).as_ref()) != Some(post_entry) {
                     ok = false;
                     break;
                 }
@@ -1299,11 +1345,11 @@ pub(crate) fn record_profile_provenance(
     let path = slot_dir.join(PROVENANCE_FILE);
     let profile_dir = slot_dir.join("target").join(profile);
     if !is_plain_dir(&profile_dir) || member_info.is_empty() {
-        invalidate_profile_provenance(slot_dir, Some(profile));
+        invalidate_profile_provenance(slot_dir, Some(profile))?;
         return Ok(());
     }
     let Some(post_baseline_stable) = collect_baseline_stable_unbounded(project) else {
-        invalidate_profile_provenance(slot_dir, Some(profile));
+        invalidate_profile_provenance(slot_dir, Some(profile))?;
         return Ok(());
     };
     let baseline_digests: BTreeMap<String, Option<String>> = post_baseline_stable
@@ -1429,9 +1475,12 @@ pub(crate) fn record_profile_provenance(
                 progressed = true;
                 continue;
             }
-            let merged_digest =
-                merge_member_tracked_digests(units_out.values().map(|u| &u.tracked_digests))
-                    .map(|map| digest_tracked_map(&map));
+            let merged_digest = member_input_digest_from_units(
+                units_out
+                    .values()
+                    .map(|u| (&u.file_digests, &u.tracked_digests)),
+            )
+            .map(|map| digest_tracked_map(&map));
             member_input_digests.insert(m.name.clone(), merged_digest);
             next_members.insert(
                 m.name.clone(),
@@ -1630,9 +1679,11 @@ fn select_verified_donor_units(
         ) else {
             continue;
         };
-        let Some(merged) =
-            merge_member_tracked_digests(accepted.iter().map(|(_, pu)| &pu.tracked_digests))
-        else {
+        let Some(merged) = member_input_digest_from_units(
+            accepted
+                .iter()
+                .map(|(_, pu)| (&pu.file_digests, &pu.tracked_digests)),
+        ) else {
             continue;
         };
         verified_members.insert(m.name.clone());
@@ -1698,8 +1749,11 @@ fn select_verified_donor_units(
                     dest_sha_cache,
                     ctx.now,
                 );
-                let recomputed_merged =
-                    merge_member_tracked_digests(units.iter().map(|(_, pu)| &pu.tracked_digests));
+                let recomputed_merged = member_input_digest_from_units(
+                    units
+                        .iter()
+                        .map(|(_, pu)| (&pu.file_digests, &pu.tracked_digests)),
+                );
                 if let (Some(mt), Some(merged)) = (recomputed_mtime, recomputed_merged) {
                     member_max_mtime.insert(name.clone(), mt);
                     member_input_digests.insert(name.clone(), digest_tracked_map(&merged));

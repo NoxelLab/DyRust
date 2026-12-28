@@ -10,24 +10,19 @@ use std::{
 fn worktree_warm_seed_reuses_external_dependency_across_checkouts() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let dep = holder.path().join("shared_dep");
-    fs::create_dir_all(dep.join("src")).unwrap();
-    fs::write(
-        dep.join("Cargo.toml"),
-        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(dep.join("src/lib.rs"), "pub fn answer() -> u32 { 7 }\n").unwrap();
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[("shared_dep", "0.1.0", "pub fn answer() -> u32 { 7 }\n")],
+    );
 
     let make_wt = |name: &str| {
         let wt = holder.path().join(name);
         fs::create_dir_all(wt.join("src")).unwrap();
-        let dep_path = dep.to_string_lossy().replace('\\', "/");
+        write_vendor_config(&wt, &vendor);
         fs::write(
             wt.join("Cargo.toml"),
-            format!(
-                "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{dep_path}'}}\n"
-            ),
+            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n",
         )
         .unwrap();
         fs::write(
@@ -107,30 +102,21 @@ fn worktree_warm_seed_reuses_external_dependency_across_checkouts() {
 fn worktree_warm_seed_reuses_external_dependency_with_modified_cargo_lock() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let shared = holder.path().join("shared_dep");
-    let extra = holder.path().join("extra_dep");
-    for (dir, name, body) in [
-        (&shared, "shared_dep", "pub fn answer() -> u32 { 7 }\n"),
-        (&extra, "extra_dep", "pub fn extra() -> u32 { 11 }\n"),
-    ] {
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
-        )
-        .unwrap();
-        fs::write(dir.join("src/lib.rs"), body).unwrap();
-    }
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[
+            ("shared_dep", "0.1.0", "pub fn answer() -> u32 { 7 }\n"),
+            ("extra_dep", "0.1.0", "pub fn extra() -> u32 { 11 }\n"),
+        ],
+    );
 
-    let shared_path = shared.to_string_lossy().replace('\\', "/");
-    let extra_path = extra.to_string_lossy().replace('\\', "/");
     let wt1 = holder.path().join("wt1");
     fs::create_dir_all(wt1.join("src")).unwrap();
+    write_vendor_config(&wt1, &vendor);
     fs::write(
         wt1.join("Cargo.toml"),
-        format!(
-            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
-        ),
+        "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n",
     )
     .unwrap();
     fs::write(
@@ -144,11 +130,10 @@ fn worktree_warm_seed_reuses_external_dependency_with_modified_cargo_lock() {
 
     let wt2 = holder.path().join("wt2");
     fs::create_dir_all(wt2.join("src")).unwrap();
+    write_vendor_config(&wt2, &vendor);
     fs::write(
         wt2.join("Cargo.toml"),
-        format!(
-            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\nextra_dep={{path='{extra_path}'}}\n"
-        ),
+        "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\nextra_dep='0.1.0'\n",
     )
     .unwrap();
     fs::write(
@@ -204,23 +189,20 @@ fn worktree_warm_seed_reuses_external_dependency_with_modified_cargo_lock() {
 fn global_pool_seeds_unrelated_project_and_clears_on_prune_all() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let shared = holder.path().join("shared_dep");
-    fs::create_dir_all(shared.join("src")).unwrap();
-    fs::write(
-        shared.join("Cargo.toml"),
-        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(shared.join("src/lib.rs"), "pub fn answer() -> u32 { 7 }\n").unwrap();
-    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[("shared_dep", "0.1.0", "pub fn answer() -> u32 { 7 }\n")],
+    );
 
     let make_app = |dir_name: &str, pkg: &str| {
         let dir = holder.path().join(dir_name);
         fs::create_dir_all(dir.join("src")).unwrap();
+        write_vendor_config(&dir, &vendor);
         fs::write(
             dir.join("Cargo.toml"),
             format!(
-                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n"
             ),
         )
         .unwrap();
@@ -313,30 +295,21 @@ fn global_pool_seeds_unrelated_project_and_clears_on_prune_all() {
 fn delta_reseed_syncs_new_dependency_into_existing_slot() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let shared = holder.path().join("shared_dep");
-    let extra = holder.path().join("extra_dep");
-    for (dir, name, body) in [
-        (&shared, "shared_dep", "pub fn answer() -> u32 { 7 }\n"),
-        (&extra, "extra_dep", "pub fn extra() -> u32 { 11 }\n"),
-    ] {
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
-        )
-        .unwrap();
-        fs::write(dir.join("src/lib.rs"), body).unwrap();
-    }
-    let shared_path = shared.to_string_lossy().replace('\\', "/");
-    let extra_path = extra.to_string_lossy().replace('\\', "/");
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[
+            ("shared_dep", "0.1.0", "pub fn answer() -> u32 { 7 }\n"),
+            ("extra_dep", "0.1.0", "pub fn extra() -> u32 { 11 }\n"),
+        ],
+    );
 
     let app = holder.path().join("app");
     fs::create_dir_all(app.join("src")).unwrap();
+    write_vendor_config(&app, &vendor);
     fs::write(
         app.join("Cargo.toml"),
-        format!(
-            "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
-        ),
+        "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n",
     )
     .unwrap();
     fs::write(
@@ -381,9 +354,7 @@ fn delta_reseed_syncs_new_dependency_into_existing_slot() {
 
     fs::write(
         app.join("Cargo.toml"),
-        format!(
-            "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\nextra_dep={{path='{extra_path}'}}\n"
-        ),
+        "[package]\nname='delta_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\nextra_dep='0.1.0'\n",
     )
     .unwrap();
     fs::write(
@@ -428,27 +399,24 @@ fn delta_reseed_syncs_new_dependency_into_existing_slot() {
 fn hot_layer_accelerates_pool_seed_and_clears_on_prune_all() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let shared = holder.path().join("shared_dep");
-    fs::create_dir_all(shared.join("src")).unwrap();
-    fs::write(
-        shared.join("Cargo.toml"),
-        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(
-        shared.join("src/lib.rs"),
-        "pub static TABLE: [u8; 131_072] = [0x33u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 7 }\n",
-    )
-    .unwrap();
-    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[(
+            "shared_dep",
+            "0.1.0",
+            "pub static TABLE: [u8; 131_072] = [0x33u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 7 }\n",
+        )],
+    );
 
     let make_app = |dir_name: &str, pkg: &str| {
         let dir = holder.path().join(dir_name);
         fs::create_dir_all(dir.join("src")).unwrap();
+        write_vendor_config(&dir, &vendor);
         fs::write(
             dir.join("Cargo.toml"),
             format!(
-                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
+                "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n"
             ),
         )
         .unwrap();
@@ -515,26 +483,21 @@ fn hot_layer_accelerates_pool_seed_and_clears_on_prune_all() {
 fn single_slot_restore_skips_hot_by_default_and_respects_hot_max_size() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let shared = holder.path().join("shared_dep");
-    fs::create_dir_all(shared.join("src")).unwrap();
-    fs::write(
-        shared.join("Cargo.toml"),
-        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(
-        shared.join("src/lib.rs"),
-        "pub static TABLE: [u8; 131_072] = [0x44u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 1 }\n",
-    )
-    .unwrap();
-    let shared_path = shared.to_string_lossy().replace('\\', "/");
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[(
+            "shared_dep",
+            "0.1.0",
+            "pub static TABLE: [u8; 131_072] = [0x44u8; 131_072];\npub fn answer() -> u32 { TABLE[0] as u32 + 1 }\n",
+        )],
+    );
     let app = holder.path().join("app");
     fs::create_dir_all(app.join("src")).unwrap();
+    write_vendor_config(&app, &vendor);
     fs::write(
         app.join("Cargo.toml"),
-        format!(
-            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{shared_path}'}}\n"
-        ),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n",
     )
     .unwrap();
     fs::write(
@@ -1077,25 +1040,20 @@ fn first_release_build_seeds_after_prior_debug_build() {
     let store = base.path().join("store");
     let cargo_home = base.path().join("cargo_home");
     fs::create_dir_all(&cargo_home).unwrap();
-    let dep = base.path().join("ext_dep");
-    fs::create_dir_all(dep.join("src")).unwrap();
-    fs::write(
-        dep.join("Cargo.toml"),
-        "[package]\nname='ext_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(dep.join("src/lib.rs"), "pub fn num() -> u32 { 7 }\n").unwrap();
-    let dep_path = dep.to_string_lossy().replace('\\', "/");
+    let vendor = base.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[("ext_dep", "0.1.0", "pub fn num() -> u32 { 7 }\n")],
+    );
 
     let wt1 = base.path().join("wt1");
     let wt2 = base.path().join("wt2");
     for repo in [&wt1, &wt2] {
         fs::create_dir_all(repo.join("src")).unwrap();
+        write_vendor_config(repo, &vendor);
         fs::write(
             repo.join("Cargo.toml"),
-            format!(
-                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\next_dep={{path='{dep_path}'}}\n"
-            ),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\next_dep='0.1.0'\n",
         )
         .unwrap();
         fs::write(
@@ -1538,4 +1496,86 @@ fn partial_fingerprint_rollback_with_foreign_file_causes_cargo_rebuild() {
     }
     assert_eq!(fresh, Some(false), "{stdout}");
     assert_eq!(fs::read(&foreign).unwrap(), b"preserve-me");
+}
+
+#[test]
+fn local_path_dependency_is_excluded_from_external_pool_and_seeding() {
+    let holder = tempfile::tempdir().unwrap();
+    let store = holder.path().join("store");
+    let dep = holder.path().join("local_lib");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='local_lib'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(dep.join("src/lib.rs"), "pub fn answer() -> u32 { 1 }\n").unwrap();
+    let dep_path = dep.to_string_lossy().replace('\\', "/");
+
+    let make_app = |name: &str| {
+        let dir = holder.path().join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal_lib={{path='{dep_path}'}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/main.rs"),
+            "fn main() { println!(\"{}\", local_lib::answer()); }\n",
+        )
+        .unwrap();
+        dir
+    };
+
+    let app_a = make_app("app_a");
+    if !cargo_supports_build_dir(&app_a) {
+        return;
+    }
+    let app_b = make_app("app_b");
+
+    let run_dy = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dyrust"))
+            .current_dir(cwd)
+            .env("DYRUST_STORAGE_DIR", &store)
+            .env("DYRUST_STORAGE_MODE", "auto")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_dy(&app_a, &["build", "--offline"]).status.success());
+    assert!(
+        run_dy(&app_a, &["pack", "--archive", "--apply"])
+            .status
+            .success()
+    );
+    let status_a: Value =
+        serde_json::from_slice(&run_dy(&app_a, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(status_a["managed"]["pool_crates"], 0, "{status_a}");
+
+    let lockgen = Command::new("cargo")
+        .current_dir(&app_b)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lockgen.status.success(), "{lockgen:?}");
+
+    let out_b = run_dy(&app_b, &["build", "--offline", "--message-format=json"]);
+    assert!(out_b.status.success(), "{out_b:?}");
+    assert_eq!(json_msg_fresh(&out_b.stdout, "local_lib"), Some(false));
+    let status_b: Value =
+        serde_json::from_slice(&run_dy(&app_b, &["status", "--json"]).stdout).unwrap();
+    let slot_b = status_b["managed"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["project"].as_str().unwrap().ends_with("app_b"))
+        .unwrap();
+    assert_eq!(slot_b["seeded_bytes"], 0, "{slot_b}");
 }

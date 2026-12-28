@@ -1439,3 +1439,45 @@ fn collect_donor_units_rejects_oversized_fingerprint_json_and_dep_info() {
     let units_big_dep = snapshot_profile_unit_digests(&slot.join("target"), "debug", &proj, &info);
     assert!(units_big_dep.units.is_empty());
 }
+
+#[test]
+fn unc_variants_env_escapes_lib_digest_stability_and_case_key_lookup() {
+    let unc = src_root_variants(Path::new(r"\\?\UNC\server\share\wt1"));
+    assert!(unc.iter().any(|v| v == r"\\server\share\wt1"), "{unc:?}");
+    assert!(unc.iter().any(|v| v == "//server/share/wt1"), "{unc:?}");
+
+    let env = test_env(&[("MULTI", "line1\nline2\r\tval"), ("WIN", r"C:\new\tab")]);
+    let dep = "a.d: crates/core/src/lib.rs\n# env-dep:MULTI=line1\\nline2\\r\\tval\n# env-dep:WIN=C:\\\\new\\\\tab\n";
+    let tracked = parse_rustc_dep_file(dep, "crates/core", &unc, &env).unwrap();
+    assert!(tracked.contains("crates/core/src/lib.rs"));
+
+    let lib_files = BTreeMap::from([("deps/lib-core".to_owned(), "aaa".to_owned())]);
+    let lib_tracked = BTreeMap::from([("crates/core/src/lib.rs".to_owned(), "111".to_owned())]);
+    let test_files = BTreeMap::from([("deps/test-lib-core".to_owned(), "bbb".to_owned())]);
+    let test_tracked = BTreeMap::from([
+        ("crates/core/src/lib.rs".to_owned(), "111".to_owned()),
+        ("crates/core/tests/extra.rs".to_owned(), "222".to_owned()),
+    ]);
+    let only_lib = member_input_digest_from_units([(&lib_files, &lib_tracked)]).unwrap();
+    let lib_and_test =
+        member_input_digest_from_units([(&lib_files, &lib_tracked), (&test_files, &test_tracked)])
+            .unwrap();
+    assert_eq!(only_lib, lib_and_test);
+
+    let temp = tempfile::tempdir().unwrap();
+    let proj = temp.path();
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(proj.join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+    fs::write(proj.join("src/MyFile.rs"), "pub fn f() {}\n").unwrap();
+    let info = vec![WorkspaceMemberInfo {
+        name: "c".into(),
+        rel_dir: ".".into(),
+        has_proc_macro: false,
+        has_build_script: false,
+        has_external_path_dep: false,
+        workspace_deps: vec![],
+    }];
+    let snap = snapshot_member_sources(proj, &proj.join("target"), &info);
+    assert!(snap.contains_key(source_map_key("Cargo.toml").as_ref()));
+    assert!(snap.contains_key(source_map_key("src/MyFile.rs").as_ref()));
+}

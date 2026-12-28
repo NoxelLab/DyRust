@@ -22,14 +22,49 @@ pub(crate) use manifest::*;
 pub(crate) use thaw::*;
 pub(crate) use walk::*;
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(crate) fn relative(name: &str) -> Result<&Path> {
     let p = Path::new(name);
     ensure!(
         !name.is_empty()
             && !name.contains([':', '\\', '\0'])
-            && name
-                .split('/')
-                .all(|s| !s.is_empty() && s != "." && s != ".." && !s.ends_with([' ', '.']))
+            && name.split('/').all(|s| !s.is_empty()
+                && s != "."
+                && s != ".."
+                && !s.ends_with([' ', '.'])
+                && !is_windows_reserved_name(s))
             && p.components().all(|c| matches!(c, Component::Normal(_))),
         "unsafe archive path"
     );
@@ -271,9 +306,12 @@ pub(crate) fn unpacked_profiles(target: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+type SnapshotResult = (Archive, u64, BTreeMap<String, scan::Id>);
+
 #[derive(Default)]
 struct SnapshotBuilder {
     entries: Archive,
+    file_ids: BTreeMap<String, scan::Id>,
     #[cfg(any(windows, unix))]
     identities: BTreeMap<scan::Id, Vec<String>>,
     logical: u64,
@@ -307,6 +345,7 @@ impl SnapshotBuilder {
                     .checked_add(meta.len())
                     .context("size overflow")?;
             }
+            self.file_ids.insert(name.clone(), id);
             #[cfg(any(windows, unix))]
             self.identities.entry(id).or_default().push(name.clone());
         }
@@ -314,7 +353,7 @@ impl SnapshotBuilder {
         Ok(())
     }
 
-    fn finish(mut self) -> (Archive, u64) {
+    fn finish(mut self) -> SnapshotResult {
         #[cfg(any(windows, unix))]
         for mut aliases in self.identities.into_values() {
             if aliases.len() > 1 {
@@ -327,7 +366,7 @@ impl SnapshotBuilder {
                 }
             }
         }
-        (self.entries, self.logical)
+        (self.entries, self.logical, self.file_ids)
     }
 }
 
@@ -344,7 +383,7 @@ fn snapshot_dir_interruptible(
     root: &Path,
     files_only: bool,
     should_stop: &impl Fn() -> bool,
-) -> Result<Option<(Archive, u64)>> {
+) -> Result<Option<SnapshotResult>> {
     if should_stop() {
         return Ok(None);
     }
@@ -379,7 +418,12 @@ fn snapshot_dir_interruptible(
     Ok(Some(builder.finish()))
 }
 
-fn verify_unchanged(before: &Archive, after: &Archive) -> Result<()> {
+fn verify_unchanged(
+    before: &Archive,
+    before_ids: &BTreeMap<String, scan::Id>,
+    after: &Archive,
+    after_ids: &BTreeMap<String, scan::Id>,
+) -> Result<()> {
     ensure!(after.len() == before.len(), "target changed while packing");
     for (name, e) in before {
         let current = after.get(name).context("target changed while packing")?;
@@ -390,6 +434,12 @@ fn verify_unchanged(before: &Archive, after: &Archive) -> Result<()> {
                 && current.link == e.link,
             "file changed while packing: {name}"
         );
+        if !e.hash.is_empty() {
+            ensure!(
+                before_ids.get(name) == after_ids.get(name),
+                "file identity changed while packing: {name}"
+            );
+        }
         #[cfg(unix)]
         ensure!(
             current.mode == e.mode,
@@ -686,7 +736,7 @@ fn merge_retained_debuginfo(
             } else if let Some(key) = unhashed_stem_key(name) {
                 reg_stem_max_mtime
                     .get(&key)
-                    .is_none_or(|&max_mtime| max_mtime <= e.mtime)
+                    .is_some_and(|&max_mtime| max_mtime <= e.mtime)
             } else {
                 false
             };
@@ -828,16 +878,39 @@ fn rollback_frozen_archive(
     debug_bucket_name: Option<&str>,
     prev_debug_bucket: Option<BucketManifest>,
 ) -> Option<anyhow::Error> {
-    let mut rb_err = None;
-    if let Some(dbg_name) = debug_bucket_name
-        && let Err(e) = rollback_archive(archive_path, slot_archive, dbg_name, prev_debug_bucket)
-    {
-        rb_err = Some(e);
+    if let Some(dbg_name) = debug_bucket_name {
+        match prev_debug_bucket {
+            Some(old) => {
+                slot_archive.buckets.insert(dbg_name.to_owned(), old);
+            }
+            None => {
+                slot_archive.buckets.remove(dbg_name);
+            }
+        }
     }
-    if let Err(e) = rollback_archive(archive_path, slot_archive, bucket, prev_bucket) {
-        rb_err = Some(e);
+    match prev_bucket {
+        Some(old) => {
+            slot_archive.buckets.insert(bucket.to_owned(), old);
+        }
+        None => {
+            slot_archive.buckets.remove(bucket);
+        }
     }
-    rb_err
+    let res = if slot_archive.buckets.is_empty() {
+        archive_path
+            .try_exists()
+            .and_then(|exists| {
+                if exists {
+                    fs::remove_file(archive_path)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(anyhow::Error::from)
+    } else {
+        write_json_atomic(archive_path, slot_archive, true)
+    };
+    res.err()
 }
 
 fn commit_frozen_directory_bucket(
@@ -1059,26 +1132,29 @@ pub(crate) fn freeze_slot_filtered_interruptible(
         if !root.try_exists()? {
             continue;
         }
-        ensure!(
-            bucket == ROOT_BUCKET
-                || is_incremental_bucket(&bucket)
-                || is_debuginfo_bucket(&bucket)
-                || !slot_archive.buckets.contains_key(&bucket),
-            "bucket already archived: {bucket}"
-        );
         let root_id = if !files_only {
             Some(crate::fs_util::dir_identity(&root)?)
         } else {
             None
         };
-        let Some((entries, logical_bytes)) =
+        let Some((entries, logical_bytes, before_ids)) =
             snapshot_dir_interruptible(&root, files_only, should_stop)?
         else {
             stats.yielded = true;
             return Ok(stats);
         };
-        if entries.is_empty() {
+        if entries.values().all(|e| e.hash.is_empty()) {
             if !files_only && let Some(rid) = root_id {
+                let mut empty_dirs: Vec<PathBuf> = entries
+                    .keys()
+                    .filter_map(|rel| relative(rel).ok().map(|p| root.join(p)))
+                    .collect();
+                empty_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+                for dir in empty_dirs {
+                    if let Ok(did) = crate::fs_util::dir_identity(&dir) {
+                        let _ = crate::fs_util::remove_empty_dir_checked(&dir, &did);
+                    }
+                }
                 crate::fs_util::remove_empty_dir_checked(&root, &rid)?;
                 if let Some(parent) = root.parent()
                     && parent != target
@@ -1089,6 +1165,13 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             }
             continue;
         }
+        ensure!(
+            bucket == ROOT_BUCKET
+                || is_incremental_bucket(&bucket)
+                || is_debuginfo_bucket(&bucket)
+                || !slot_archive.buckets.contains_key(&bucket),
+            "bucket already archived: {bucket}"
+        );
         if bucket == ROOT_BUCKET
             && let Some(prev) = slot_archive.buckets.get(&bucket)
         {
@@ -1109,11 +1192,13 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             stats.yielded = true;
             return Ok(stats);
         }
-        let Some((after, _)) = snapshot_dir_interruptible(&root, files_only, should_stop)? else {
+        let Some((after, _, after_ids)) =
+            snapshot_dir_interruptible(&root, files_only, should_stop)?
+        else {
             stats.yielded = true;
             return Ok(stats);
         };
-        verify_unchanged(&packed, &after)?;
+        verify_unchanged(&packed, &before_ids, &after, &after_ids)?;
         if let Some(rid) = root_id {
             ensure!(
                 crate::fs_util::dir_identity(&root)? == rid,
@@ -1160,6 +1245,21 @@ pub(crate) fn freeze_slot_filtered_interruptible(
         } else {
             (raw_debug_entries, raw_debug_bytes)
         };
+        if std::env::var_os("DYRUST_VERIFY_PACK").is_some_and(|v| v == "1") {
+            let fresh_keys: HashSet<&str> = live_keys.iter().map(String::as_str).collect();
+            for (name, e) in regular_entries.iter().chain(debug_entries.iter()) {
+                if !e.hash.is_empty() && e.link.is_none() && !fresh_keys.contains(name.as_str()) {
+                    ensure!(
+                        matches!(
+                            blob::verify_detailed(objects, &e.hash, e.size),
+                            blob::BlobCheck::Ok
+                        ),
+                        "corrupt retained blob for {name}: {}",
+                        e.hash
+                    );
+                }
+            }
+        }
         if let Some(old_dbg) = &prev_debug_bucket {
             old_hashes.extend(
                 old_dbg
@@ -1280,7 +1380,7 @@ pub(crate) fn freeze_external_buckets(
     let jobs = jobs();
     let mut stats = PackStats::default();
     for item in buckets {
-        let (entries, logical_bytes) =
+        let (entries, logical_bytes, before_ids) =
             snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
         if entries.is_empty() {
             continue;
@@ -1293,8 +1393,9 @@ pub(crate) fn freeze_external_buckets(
         };
         let (packed, hits, hashed, _) =
             pack_entries(&item.bucket, &item.root, entries, &pack_ctx, &|| false)?;
-        let (after, _) = snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
-        verify_unchanged(&packed, &after)?;
+        let (after, _, after_ids) =
+            snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
+        verify_unchanged(&packed, &before_ids, &after, &after_ids)?;
         index.record_bucket(&item.bucket, &packed);
         slot_archive.buckets.insert(
             item.bucket,
@@ -1325,7 +1426,7 @@ fn snapshot_selected(
     root: &Path,
     subdirs: &[String],
     expected_v2_units: Option<&BTreeSet<(String, String)>>,
-) -> Result<(Archive, u64)> {
+) -> Result<SnapshotResult> {
     let mut builder = SnapshotBuilder::default();
     ensure_dir(root)?;
     for sub in subdirs {

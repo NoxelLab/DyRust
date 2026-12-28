@@ -9,7 +9,11 @@ fn is_forbidden_env_key(key: &str) -> bool {
 
 pub(super) fn src_root_variants(src_root: &Path) -> Vec<String> {
     let raw = src_root.to_string_lossy().into_owned();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    };
     let mut out = Vec::new();
     for base in [raw, stripped] {
         let slash = base.replace('\\', "/");
@@ -61,6 +65,9 @@ fn unescape_dep_token(raw: &str) -> Option<String> {
                 Some(':') => out.push(':'),
                 Some('#') => out.push('#'),
                 Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -141,7 +148,12 @@ fn path_within_member(norm: &str, rel_dir: &str) -> bool {
         true
     } else {
         let prefix = format!("{rel_dir}/");
-        norm.starts_with(&prefix)
+        if cfg!(windows) {
+            norm.to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        } else {
+            norm.starts_with(&prefix)
+        }
     }
 }
 

@@ -126,17 +126,11 @@ impl Meta {
         ))?)))
     }
 
-    fn inspect_recoverable_stale(&self, slot: &Path) -> Result<Option<(LockGuard, Meta, bool)>> {
-        if !self.running || !self.recoverable {
-            return Ok(None);
-        }
-        let Some(Some(guard)) = try_open_lock_existing_exclusive(&slot.join("lease.lock"))? else {
-            return Ok(None);
-        };
+    fn recover_state_locked(&self, slot: &Path) -> Result<(Meta, bool)> {
         let current: Meta = read_json(&slot.join("meta.json"))?;
         ensure!(current.id()? == self.id()?, "wrong target owner");
         if !current.running || !current.recoverable || current.generation != self.generation {
-            return Ok(Some((guard, current, false)));
+            return Ok((current, false));
         }
         let child = slot.join("child.json");
         let can_recover = match child.symlink_metadata() {
@@ -157,6 +151,17 @@ impl Meta {
             }
             Err(_) => false,
         };
+        Ok((current, can_recover))
+    }
+
+    fn inspect_recoverable_stale(&self, slot: &Path) -> Result<Option<(LockGuard, Meta, bool)>> {
+        if !self.running || !self.recoverable {
+            return Ok(None);
+        }
+        let Some(Some(guard)) = try_open_lock_existing_exclusive(&slot.join("lease.lock"))? else {
+            return Ok(None);
+        };
+        let (current, can_recover) = self.recover_state_locked(slot)?;
         Ok(Some((guard, current, can_recover)))
     }
 
@@ -167,10 +172,12 @@ impl Meta {
             .is_some_and(|(_, _, can_recover)| can_recover)
     }
 
-    pub(crate) fn recover(&mut self, slot: &Path) -> Result<()> {
-        let Some((_guard, mut current, can_recover)) = self.inspect_recoverable_stale(slot)? else {
-            return Ok(());
-        };
+    fn apply_recovery_locked(
+        &mut self,
+        slot: &Path,
+        mut current: Meta,
+        can_recover: bool,
+    ) -> Result<()> {
         if !can_recover {
             *self = current;
             return Ok(());
@@ -188,6 +195,21 @@ impl Meta {
         }
         *self = current;
         Ok(())
+    }
+
+    pub(crate) fn recover_locked(&mut self, slot: &Path) -> Result<()> {
+        if !self.running || !self.recoverable {
+            return Ok(());
+        }
+        let (current, can_recover) = self.recover_state_locked(slot)?;
+        self.apply_recovery_locked(slot, current, can_recover)
+    }
+
+    pub(crate) fn recover(&mut self, slot: &Path) -> Result<()> {
+        let Some((_guard, current, can_recover)) = self.inspect_recoverable_stale(slot)? else {
+            return Ok(());
+        };
+        self.apply_recovery_locked(slot, current, can_recover)
     }
 
     pub(super) fn retention(&self) -> u128 {

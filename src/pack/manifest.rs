@@ -124,6 +124,30 @@ impl OwnedRestoreStaging {
         Ok(())
     }
 
+    pub(crate) fn demote_to_staging(&mut self) -> Result<()> {
+        if !self.is_backup {
+            return Ok(());
+        }
+        let name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid restore staging dir name")?
+            .to_owned();
+        let marker = RestoreStagingOwnerMarker {
+            owner: RESTORE_OWNER_MAGIC.to_owned(),
+            kind: RESTORE_KIND_DISPOSABLE.to_owned(),
+            name,
+            id: crate::fs_util::format_scan_id(&self.dir_id),
+        };
+        write_json_atomic(&self.owner_path, &marker, true)?;
+        if let Some(parent) = self.owner_path.parent() {
+            crate::fs_util::sync_dir_strict(parent)?;
+        }
+        self.is_backup = false;
+        Ok(())
+    }
+
     fn remove_owner_receipt(&self) {
         if ensure_regular(&self.owner_path).is_ok() {
             let _ = fs::remove_file(&self.owner_path);

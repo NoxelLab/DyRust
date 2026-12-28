@@ -266,6 +266,39 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<std::ffi::CString> {
         .with_context(|| format!("invalid path bytes in {}", path.display()))
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs = std::path::absolute(path)?;
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let backslash = b'\\' as u16;
+    let question = b'?' as u16;
+    if raw.len() >= 4
+        && raw[0] == backslash
+        && raw[1] == backslash
+        && raw[2] == question
+        && raw[3] == backslash
+    {
+        let mut out = raw;
+        out.push(0);
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(raw.len() + 9);
+    if raw.len() >= 2 && raw[0] == backslash && raw[1] == backslash {
+        for ch in r"\\?\UNC\".encode_utf16() {
+            out.push(ch);
+        }
+        out.extend_from_slice(&raw[2..]);
+    } else {
+        for ch in r"\\?\".encode_utf16() {
+            out.push(ch);
+        }
+        out.extend_from_slice(&raw);
+    }
+    out.push(0);
+    Ok(out)
+}
+
 fn persist_with_retry_durable(
     tmp: tempfile::NamedTempFile,
     path: &Path,
@@ -274,13 +307,12 @@ fn persist_with_retry_durable(
     #[cfg(windows)]
     {
         if durable {
-            use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::{
                 MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
             };
             let (src_path, expected_id, mut guard) = prepare_durable_temp(tmp, path)?;
-            let src: Vec<u16> = src_path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let src = windows_wide_path(&src_path)?;
+            let dst = windows_wide_path(path)?;
             for attempt in 0u64..10 {
                 let id_ok = open_regular_read(&src_path)
                     .ok()
@@ -429,11 +461,10 @@ pub(crate) fn persist_noclobber_with_retry(
 ) -> Result<bool> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         let (src_path, expected_id, mut guard) = prepare_durable_temp(tmp, path)?;
-        let src: Vec<u16> = src_path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let src = windows_wide_path(&src_path)?;
+        let dst = windows_wide_path(path)?;
         for attempt in 0u64..10 {
             let id_ok = open_regular_read(&src_path)
                 .ok()

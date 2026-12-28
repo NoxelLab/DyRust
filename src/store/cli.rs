@@ -809,7 +809,15 @@ pub(crate) fn execute(command: CommandKind) -> Result<i32> {
                 emit_report(ReportKind::Policy, &root, &report, json)?;
                 Ok(0)
             } else {
-                execute_policy_cmd(command)
+                let mut store = Store::open_readonly()?;
+                store.apply_default_policy();
+                let report = json!({
+                    "root": store.root.to_string_lossy(),
+                    "policy": store.policy,
+                    "exists": true,
+                });
+                emit_report(ReportKind::Policy, &store.root, &report, json)?;
+                Ok(0)
             }
         }
         cmd @ CommandKind::Policy { .. } => execute_policy_cmd(cmd),

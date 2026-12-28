@@ -160,8 +160,7 @@ fn fuzz_lockfile_parser_never_panics_and_preserves_determinism() {
     let lock_path = temp.path().join("Cargo.lock");
     let mut rng = Xorshift64(0x1122_3344_5566_7788);
     let alphabet = b"[]\"'=\n nameversionchecksumdependencies0123456789abcdef.-_ \r";
-    let base =
-        "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\nchecksum = \"abc123\"\n";
+    let base = "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc123\"\n";
 
     let mut accepted = 0usize;
     let mut rejected = 0usize;

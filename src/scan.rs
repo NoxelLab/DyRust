@@ -309,7 +309,7 @@ impl Scan {
             let (files, skipped) = collect_files_single_root(root, with_disk_bytes);
             self.skipped = self.skipped.saturating_add(skipped);
             #[cfg(windows)]
-            let files: Vec<ScannedFile> = if with_disk_bytes || duplicates {
+            let files: Vec<ScannedFile> = {
                 let mut files = files;
                 let mut size_counts: HashMap<u64, u32> = HashMap::new();
                 for f in &files {
@@ -362,8 +362,6 @@ impl Scan {
                     .enumerate()
                     .filter_map(|(idx, f)| (!drop_flags[idx]).then_some(f))
                     .collect()
-            } else {
-                files
             };
             let mut files = files;
             files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -780,5 +778,21 @@ mod tests {
         assert_eq!(report["duplicates"]["group_count"], 1);
         assert_eq!(report["duplicates"]["bytes"], 3);
         assert_eq!(report["duplicates"]["groups"][0]["copies"], 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_root_deduplicates_hardlinks_without_duplicates_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let first = put(&base, "debug/a", b"123");
+        fs::hard_link(&first, base.join("debug/b")).unwrap();
+        put(&base, "debug/c", b"123");
+        let report = analyze(&[base], false, 5).unwrap();
+        assert_eq!(report["files"], 3);
+        assert_eq!(report["unique_files"], 2);
+        assert_eq!(report["unique_bytes"], 6);
+        assert_eq!(report["hardlinks"], 1);
+        assert_eq!(report["hardlink_bytes"], 3);
     }
 }

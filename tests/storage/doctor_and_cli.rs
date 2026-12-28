@@ -459,12 +459,23 @@ fn readonly_status_and_doctor_do_not_mutate_store_and_report_incompatible_slots(
         r#"{"automatic":true,"project":"/tmp/old","slot":"default","last_used":1,"builds":1,"cost_ms":1,"running":false}"#,
     )
     .unwrap();
+    fs::write(legacy_slot.join("payload.bin"), vec![0x5Au8; 4096]).unwrap();
+    let legacy_probe = root.join("store/managed-v1/probe-legacy.json");
+    fs::write(&legacy_probe, vec![b'x'; 128]).unwrap();
 
     let status_val = report(root, &["status", "--json"]);
     let compat = status_val["managed"]["incompatible_slots"]
         .as_array()
         .unwrap();
     assert_eq!(compat.len(), 1, "{status_val}");
+    assert!(
+        compat[0]["bytes"].as_u64().unwrap_or(0) >= 4096,
+        "{status_val}"
+    );
+    assert!(
+        status_val["managed"]["before_bytes"].as_u64().unwrap_or(0) >= 4096 + 128,
+        "{status_val}"
+    );
 
     let status_text = String::from_utf8(ok(root, &["status"]).stdout).unwrap();
     assert!(
@@ -499,6 +510,24 @@ fn readonly_status_and_doctor_do_not_mutate_store_and_report_incompatible_slots(
     );
     assert!(!root.join("store/managed-v1/policy.json").exists());
     assert_eq!(fs::read(&meta_path).unwrap(), meta_bytes);
+
+    let policy_val = report(root, &["policy", "--json"]);
+    assert_eq!(policy_val["exists"], true);
+    assert_eq!(fs::read(&meta_path).unwrap(), meta_bytes);
+    assert!(child_path.is_file());
+
+    let prune_all_val = report(root, &["prune", "--all", "--apply", "--json"]);
+    assert!(!legacy_slot.exists(), "{prune_all_val}");
+    assert!(!legacy_probe.exists(), "{prune_all_val}");
+    let after_status = report(root, &["status", "--json"]);
+    assert_eq!(
+        after_status["managed"]["incompatible_slots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let _ = report(root, &["prune", "--apply", "--json"]);
 }
 
 #[test]

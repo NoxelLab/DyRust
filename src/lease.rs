@@ -23,6 +23,7 @@ pub(crate) struct Lease {
     pub meta: Meta,
     pub start: Instant,
     clean_action: auto::CleanAction,
+    is_clean: bool,
     restore_filter: RestoreFilter,
     pre_build_units: Option<crate::workspace_seed::PreBuildSnapshot>,
     prev_lock_state: Option<(Option<String>, Vec<u64>)>,
@@ -37,6 +38,7 @@ pub(crate) struct LeaseRequest {
     pub slot: String,
     pub restore_filter: RestoreFilter,
     pub clean_action: auto::CleanAction,
+    pub is_clean: bool,
     pub recover_quarantine: bool,
     pub workspace_members: HashSet<String>,
     pub workspace_member_info: Vec<crate::metadata::WorkspaceMemberInfo>,
@@ -44,27 +46,39 @@ pub(crate) struct LeaseRequest {
     pub lean_test: bool,
 }
 
-fn open_or_create_slot_dir(slots_dir: &Path, meta: &mut Meta) -> Result<PathBuf> {
+fn acquire_slot_dir_and_lock(
+    slots_dir: &Path,
+    meta: &mut Meta,
+) -> Result<Option<(PathBuf, LockGuard)>> {
     let path = slots_dir.join(meta.id()?);
-    if path.try_exists()? {
-        ensure_dir(&path)?;
-        let mut previous: Meta = read_json(&path.join("meta.json"))?;
-        ensure!(previous.id()? == meta.id()?, "wrong target owner");
-        previous.recover(&path)?;
-        ensure!(!previous.running, auto::Busy);
-        *meta = previous;
-        return Ok(path);
+    if !path.try_exists()? {
+        let mut staged = crate::store::slot_staging_dir(slots_dir)?;
+        let meta_path = staged.path().join("meta.json");
+        crate::fs_util::write_json_noclobber(&meta_path, meta, true)?;
+        match pack::publish_directory_checked(staged.path(), &path, &staged.dir_id()) {
+            Ok(()) => {
+                staged.disarm();
+                let owner_marker = path.join(crate::store::SLOT_STAGING_OWNER_FILE);
+                if ensure_regular(&owner_marker).is_ok() {
+                    let _ = fs::remove_file(&owner_marker);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.try_exists()? => {}
+            Err(err) => return Err(err.into()),
+        }
     }
-    let mut staged = crate::store::slot_staging_dir(slots_dir)?;
-    let meta_path = staged.path().join("meta.json");
-    crate::fs_util::write_json_noclobber(&meta_path, meta, true)?;
-    pack::publish_directory_checked(staged.path(), &path, &staged.dir_id())?;
-    staged.disarm();
-    let owner_marker = path.join(crate::store::SLOT_STAGING_OWNER_FILE);
-    if ensure_regular(&owner_marker).is_ok() {
-        let _ = fs::remove_file(&owner_marker);
-    }
-    Ok(path)
+    ensure_dir(&path)?;
+    let Some(lease_lock) = try_open_lock_exclusive(&path.join("lease.lock"))? else {
+        crate::store::request_slot_yield(&path);
+        return Ok(None);
+    };
+    crate::store::clear_slot_yield(&path);
+    let mut previous: Meta = read_json(&path.join("meta.json"))?;
+    ensure!(previous.id()? == meta.id()?, "wrong target owner");
+    previous.recover_locked(&path)?;
+    ensure!(!previous.running, auto::Busy);
+    *meta = previous;
+    Ok(Some((path, lease_lock)))
 }
 
 fn handle_quarantine_markers(
@@ -102,7 +116,7 @@ fn handle_quarantine_markers(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        crate::workspace_seed::invalidate_profile_provenance(path, None);
+        crate::workspace_seed::invalidate_profile_provenance(path, None)?;
         for marker in &quarantine_markers {
             fs::remove_file(marker)?;
         }
@@ -202,6 +216,7 @@ struct PostBuildMetaCtx<'a> {
     start: Instant,
     measured: Option<u64>,
     clean_action: &'a auto::CleanAction,
+    is_clean: bool,
     restore_filter: &'a RestoreFilter,
     pre_build_units: Option<&'a crate::workspace_seed::PreBuildSnapshot>,
     prev_lock_state: PrevLockState,
@@ -229,17 +244,24 @@ fn update_post_build_meta(ctx: PostBuildMetaCtx<'_>) -> Result<HashSet<String>> 
         match ctx.clean_action {
             auto::CleanAction::Full => {
                 clean_gc_candidates = crate::store::clear_archived_buckets_local(ctx.path)?;
-                crate::workspace_seed::invalidate_profile_provenance(ctx.path, None);
+                crate::workspace_seed::invalidate_profile_provenance(ctx.path, None)?;
             }
-            auto::CleanAction::DropBuckets { profile, doc } => {
+            auto::CleanAction::DropBuckets {
+                profile,
+                target_triples,
+                doc,
+            } => {
                 clean_gc_candidates =
                     crate::store::drop_archived_buckets_local(ctx.path, ctx.clean_action)?;
-                if !doc && profile.is_some() {
+                if target_triples.is_empty() && !doc && profile.is_some() {
                     crate::workspace_seed::invalidate_profile_provenance(
                         ctx.path,
                         profile.as_deref(),
-                    );
+                    )?;
                 }
+            }
+            auto::CleanAction::None if ctx.is_clean => {
+                crate::workspace_seed::invalidate_profile_provenance(ctx.path, active_profile)?;
             }
             auto::CleanAction::None => {
                 ctx.meta.toolchain_key =
@@ -269,17 +291,26 @@ fn update_post_build_meta(ctx: PostBuildMetaCtx<'_>) -> Result<HashSet<String>> 
                         format!("failed to record provenance for `{profile}`: {err:#}"),
                     );
                 }
+                ctx.meta.builds = ctx.meta.builds.saturating_add(1);
             }
         }
-        ctx.meta.builds = ctx.meta.builds.saturating_add(1);
-    } else {
+        if *ctx.clean_action != auto::CleanAction::None {
+            ctx.meta.builds = ctx.meta.builds.saturating_add(1);
+        }
+    } else if !ctx.is_clean {
         ctx.meta.toolchain_key = None;
         if let Some((prev_hash, prev_pkgs)) = ctx.prev_lock_state {
             ctx.meta.lock_hash = prev_hash;
             ctx.meta.lock_packages = prev_pkgs;
         }
-        if *ctx.clean_action == auto::CleanAction::None {
-            crate::workspace_seed::invalidate_profile_provenance(ctx.path, active_profile);
+        if *ctx.clean_action == auto::CleanAction::None
+            && let Err(err) =
+                crate::workspace_seed::invalidate_profile_provenance(ctx.path, active_profile)
+        {
+            crate::fs_util::debug_log(
+                "workspace_seed",
+                format!("failed to invalidate provenance: {err:#}"),
+            );
         }
     }
     ctx.meta.last_used = now_secs();
@@ -417,6 +448,7 @@ impl Lease {
             slot,
             restore_filter,
             clean_action,
+            is_clean,
             recover_quarantine,
             workspace_members,
             workspace_member_info,
@@ -424,13 +456,11 @@ impl Lease {
             lean_test,
         } = req;
         let start = Instant::now();
+        let non_clean = !is_clean && clean_action == auto::CleanAction::None;
         let mut meta = Meta::new(project, target_dir, slot);
-        let path = open_or_create_slot_dir(&store.slots, &mut meta)?;
-        let Some(lease_lock) = try_open_lock_exclusive(&path.join("lease.lock"))? else {
-            crate::store::request_slot_yield(&path);
+        let Some((path, lease_lock)) = acquire_slot_dir_and_lock(&store.slots, &mut meta)? else {
             return Err(auto::Busy.into());
         };
-        crate::store::clear_slot_yield(&path);
         handle_quarantine_markers(&path, recover_quarantine, &clean_action)?;
         pack::cleanup_restore(&path)?;
         if !store.recent()
@@ -438,17 +468,14 @@ impl Lease {
         {
             blob::cleanup_temps(&store.objects)?;
         }
-        if let Some(min) = store.policy.min_free_space.filter(|_| store.policy.enabled) {
-            let needed = if clean_action != auto::CleanAction::None {
-                min
-            } else {
-                reserve_bytes(
-                    &path,
-                    min,
-                    &restore_filter,
-                    meta.expired(store.policy.incremental_days),
-                )?
-            };
+        if non_clean && let Some(min) = store.policy.min_free_space.filter(|_| store.policy.enabled)
+        {
+            let needed = reserve_bytes(
+                &path,
+                min,
+                &restore_filter,
+                meta.expired(store.policy.incremental_days),
+            )?;
             let low = available_space(&path)? < needed
                 || match &store.policy.host_volume {
                     Some(host) => available_space(host)? < needed,
@@ -484,7 +511,7 @@ impl Lease {
         meta.workspace_members = members;
         meta.workspace_member_info = workspace_member_info;
         meta.repo_lineage = crate::metadata::repo_lineage(&meta.project);
-        let (prev_lock_state, prev_toolchain_key) = if clean_action == auto::CleanAction::None {
+        let (prev_lock_state, prev_toolchain_key) = if non_clean {
             maybe_seed_profile(SeedProfileCtx {
                 store: &store,
                 path: &path,
@@ -507,9 +534,9 @@ impl Lease {
             ensure_regular(&child)?;
             fs::remove_file(child)?;
         }
-        let pre_build_units = match (&clean_action, &restore_filter) {
+        let pre_build_units = match (non_clean, &restore_filter) {
             (
-                auto::CleanAction::None,
+                true,
                 RestoreFilter::Profiles {
                     profile: Some(p),
                     target_triples,
@@ -572,6 +599,7 @@ impl Lease {
             meta,
             start,
             clean_action,
+            is_clean,
             restore_filter,
             pre_build_units,
             prev_lock_state,
@@ -631,6 +659,7 @@ impl Lease {
             start,
             _lock,
             clean_action,
+            is_clean,
             restore_filter,
             pre_build_units,
             prev_lock_state,
@@ -642,20 +671,40 @@ impl Lease {
         }
         let path = target.parent().context("missing slot")?.to_owned();
         let measured = pack::size(&target).ok();
-        let clean_gc_candidates = update_post_build_meta(PostBuildMetaCtx {
+        let clean_gc_candidates = match update_post_build_meta(PostBuildMetaCtx {
             path: &path,
             target: &target,
             meta: &mut meta,
             start,
             measured,
             clean_action: &clean_action,
+            is_clean,
             restore_filter: &restore_filter,
             pre_build_units: pre_build_units.as_ref(),
             prev_lock_state,
             succeeded,
             lean_test,
-        })?;
+        }) {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                meta.running = false;
+                meta.recoverable = true;
+                meta.last_used = now_secs();
+                let meta_path = path.join("meta.json");
+                if write_json(&meta_path, &meta).is_err() {
+                    let _ = crate::fs_util::write_json_atomic(&meta_path, &meta, false);
+                }
+                let child = path.join("child.json");
+                if ensure_regular(&child).is_ok() {
+                    let _ = fs::remove_file(child);
+                }
+                return Err(err);
+            }
+        };
         drop(_lock);
+        if !succeeded && clean_gc_candidates.is_empty() {
+            return Ok(());
+        }
         run_post_build_maintenance(
             &path,
             &target,
@@ -872,6 +921,7 @@ mod tests {
             meta,
             start: Instant::now(),
             clean_action: auto::CleanAction::None,
+            is_clean: false,
             restore_filter: RestoreFilter::All,
             pre_build_units: None,
             prev_lock_state: Some((Some("old_hash".to_owned()), vec![1, 2])),
@@ -886,6 +936,68 @@ mod tests {
         assert_eq!(persisted.lock_packages, vec![1, 2]);
         assert_eq!(persisted.toolchain_key.as_deref(), Some("old_tc"));
         assert!(!slot.join("child.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn update_post_build_meta_clean_pkg_and_target_drop_preserve_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let slot = temp.path();
+        let target = slot.join("target");
+        fs::create_dir_all(&target)?;
+        let prov_path = slot.join("workspace-provenance.json");
+        fs::write(&prov_path, r#"{"version":2,"profiles":{}}"#)?;
+
+        let mut meta = Meta::new(
+            slot.to_owned(),
+            slot.to_string_lossy().into_owned(),
+            "default".to_owned(),
+        );
+        meta.running = true;
+        meta.builds = 4;
+        meta.toolchain_key = Some("tc_keep".to_owned());
+        let drop_target = auto::CleanAction::DropBuckets {
+            profile: Some("release".to_owned()),
+            target_triples: vec!["x86_64-unknown-linux-musl".to_owned()],
+            doc: false,
+        };
+        let _ = update_post_build_meta(PostBuildMetaCtx {
+            path: slot,
+            target: &target,
+            meta: &mut meta,
+            start: Instant::now(),
+            measured: Some(0),
+            clean_action: &drop_target,
+            is_clean: true,
+            restore_filter: &RestoreFilter::All,
+            pre_build_units: None,
+            prev_lock_state: None,
+            succeeded: true,
+            lean_test: false,
+        })?;
+        assert!(prov_path.exists());
+        assert_eq!(meta.builds, 5);
+        assert!(!meta.running);
+
+        meta.running = true;
+        let _ = update_post_build_meta(PostBuildMetaCtx {
+            path: slot,
+            target: &target,
+            meta: &mut meta,
+            start: Instant::now(),
+            measured: Some(0),
+            clean_action: &auto::CleanAction::None,
+            is_clean: true,
+            restore_filter: &RestoreFilter::All,
+            pre_build_units: None,
+            prev_lock_state: None,
+            succeeded: true,
+            lean_test: false,
+        })?;
+        assert!(!prov_path.exists());
+        assert_eq!(meta.builds, 5);
+        assert_eq!(meta.toolchain_key.as_deref(), Some("tc_keep"));
+        assert!(!meta.running);
         Ok(())
     }
 }

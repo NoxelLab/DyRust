@@ -663,28 +663,23 @@ fn pack_in_place_include_target_compresses_live_hardlinked_binaries() {
 fn pack_in_place_compresses_seeded_cross_slot_hardlinks() {
     let holder = tempfile::tempdir().unwrap();
     let store = holder.path().join("store");
-    let dep = holder.path().join("shared_dep");
-    fs::create_dir_all(dep.join("src")).unwrap();
-    fs::write(
-        dep.join("Cargo.toml"),
-        "[package]\nname='shared_dep'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .unwrap();
-    fs::write(
-        dep.join("src/lib.rs"),
-        "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn answer() -> u8 { PAD[0] }\n",
-    )
-    .unwrap();
+    let vendor = holder.path().join("vendor");
+    add_vendored_crates(
+        &vendor,
+        &[(
+            "shared_dep",
+            "0.1.0",
+            "pub static PAD: [u8; 262_144] = [0x5Au8; 262_144];\npub fn answer() -> u8 { PAD[0] }\n",
+        )],
+    );
 
     let make_wt = |name: &str| {
         let wt = holder.path().join(name);
         fs::create_dir_all(wt.join("src")).unwrap();
-        let dep_path = dep.to_string_lossy().replace('\\', "/");
+        write_vendor_config(&wt, &vendor);
         fs::write(
             wt.join("Cargo.toml"),
-            format!(
-                "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep={{path='{dep_path}'}}\n"
-            ),
+            "[package]\nname='wt_app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared_dep='0.1.0'\n",
         )
         .unwrap();
         fs::write(
@@ -1475,21 +1470,27 @@ fn scoped_archived_clean_matches_cargo_bucket_scope() {
 
     ok(root, &["clean", "--release", "--target", target_triple]);
     let after_rel: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
-    assert!(after_rel["buckets"].get("release").is_none());
     assert!(
         after_rel["buckets"]
             .get(format!("{target_triple}/release"))
-            .is_some(),
-        "host release clean must retain target triple bucket: {after_rel}"
+            .is_none(),
+        "target release clean must drop target triple release bucket: {after_rel}"
+    );
+    assert!(
+        after_rel["buckets"].get("release").is_some(),
+        "target release clean must retain host release bucket: {after_rel}"
     );
 
     ok(root, &["clean", "--doc", "--target", target_triple]);
     let after_doc: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
-    assert!(after_doc["buckets"].get("doc").is_none());
     assert!(
         after_doc["buckets"]
             .get(format!("{target_triple}/doc"))
-            .is_some(),
-        "host doc clean must retain target triple doc bucket: {after_doc}"
+            .is_none(),
+        "target doc clean must drop target triple doc bucket: {after_doc}"
+    );
+    assert!(
+        after_doc["buckets"].get("doc").is_some(),
+        "target doc clean must retain host doc bucket: {after_doc}"
     );
 }

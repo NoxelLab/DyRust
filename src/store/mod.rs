@@ -95,7 +95,8 @@ pub(crate) fn storage_base() -> Result<PathBuf> {
     }
     Ok(std::env::home_dir()
         .context("missing home directory")?
-        .join(".dyrust/storage"))
+        .join(".dyrust")
+        .join("storage"))
 }
 
 pub(crate) fn free_space_for(path: &Path) -> Option<u64> {
@@ -365,6 +366,41 @@ fn object_dir_size_pair(root: &Path) -> Result<(u64, u64)> {
     Ok((logical, disk))
 }
 
+fn scan_incompatible_slot_bytes(slot: &Path) -> (u64, u64) {
+    if !is_plain_dir(slot) {
+        return (0, 0);
+    }
+    pack::size_pair_with_inodes_tolerant(slot, &mut HashSet::new())
+        .map(|r| (r.slot_logical, r.slot_disk))
+        .unwrap_or((0, 0))
+}
+
+fn scan_legacy_probes(root: &Path) -> Vec<(PathBuf, u64, u64)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in entries.flatten() {
+        let name = item.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|s| s.starts_with("probe-") && s.ends_with(".json"))
+        {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
+            continue;
+        }
+        let disk = crate::fs_util::file_disk_bytes(&path, &meta);
+        out.push((path, meta.len(), disk));
+    }
+    out
+}
+
 impl Store {
     #[cfg(test)]
     pub(crate) fn temp_at(root: PathBuf) -> Result<Self> {
@@ -595,7 +631,7 @@ impl Store {
         self.inventory_except(None)
     }
 
-    pub(crate) fn inventories_readonly(&self) -> Result<(Vec<SlotRow>, Vec<Value>)> {
+    fn scan_slot_entries(&self, recover: bool) -> Result<(Vec<SlotRow>, Vec<Value>)> {
         if !is_plain_dir(&self.slots) {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -623,41 +659,66 @@ impl Store {
                     "slot": id_str,
                     "path": slot.to_string_lossy(),
                     "reason": "not a plain directory",
+                    "bytes": 0u64,
+                    "disk_bytes": 0u64,
                 }));
                 continue;
             }
             let mut meta = match read_json::<Meta>(&slot.join("meta.json")) {
                 Ok(m) => m,
                 Err(err) => {
+                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
                     incompatible.push(json!({
                         "slot": id_str,
                         "path": slot.to_string_lossy(),
                         "reason": err.to_string(),
+                        "bytes": bytes,
+                        "disk_bytes": disk_bytes,
                     }));
                     continue;
                 }
             };
             match meta.id() {
                 Ok(computed) if computed == id_str => {
-                    if meta.is_stale_running(&slot) {
+                    if recover {
+                        meta.recover(&slot)?;
+                    } else if meta.is_stale_running(&slot) {
                         meta.running = false;
                     }
                     rows.push((slot, meta));
                 }
-                Ok(_) => incompatible.push(json!({
-                    "slot": id_str,
-                    "path": slot.to_string_lossy(),
-                    "reason": "managed slot identity mismatch",
-                })),
-                Err(err) => incompatible.push(json!({
-                    "slot": id_str,
-                    "path": slot.to_string_lossy(),
-                    "reason": err.to_string(),
-                })),
+                Ok(_) => {
+                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
+                    incompatible.push(json!({
+                        "slot": id_str,
+                        "path": slot.to_string_lossy(),
+                        "reason": "managed slot identity mismatch",
+                        "bytes": bytes,
+                        "disk_bytes": disk_bytes,
+                    }));
+                }
+                Err(err) => {
+                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
+                    incompatible.push(json!({
+                        "slot": id_str,
+                        "path": slot.to_string_lossy(),
+                        "reason": err.to_string(),
+                        "bytes": bytes,
+                        "disk_bytes": disk_bytes,
+                    }));
+                }
             }
         }
         rows.sort_by_key(|(_, m)| (m.retention(), m.last_used));
         Ok((rows, incompatible))
+    }
+
+    pub(crate) fn inventories_readonly(&self) -> Result<(Vec<SlotRow>, Vec<Value>)> {
+        self.scan_slot_entries(false)
+    }
+
+    fn inventories_with_incompatible(&self) -> Result<(Vec<SlotRow>, Vec<Value>)> {
+        self.scan_slot_entries(true)
     }
 
     pub(crate) fn inventory_except(&self, skip: Option<&Path>) -> Result<Vec<(PathBuf, Meta)>> {
@@ -1252,6 +1313,54 @@ impl Store {
                 }
             }
         }
+        if opts.prune && opts.include_quarantined && (!opts.apply || gc_held_exclusive) {
+            let mut kept = Vec::with_capacity(ctx.incompatible_slots.len());
+            for entry in ctx.incompatible_slots.drain(..) {
+                let Some(slot_id) = entry["slot"].as_str().filter(|s| valid_key(s)) else {
+                    kept.push(entry);
+                    continue;
+                };
+                let slot_path = self.slots.join(slot_id);
+                if slot_path.parent() != Some(self.slots.as_path()) || !is_plain_dir(&slot_path) {
+                    kept.push(entry);
+                    continue;
+                }
+                let Ok(Some(lock_guard)) =
+                    try_open_lock_existing_exclusive(&slot_path.join("lease.lock"))
+                else {
+                    kept.push(entry);
+                    continue;
+                };
+                drop(lock_guard);
+                let bytes = entry["bytes"].as_u64().unwrap_or(0);
+                if opts.apply {
+                    remove_dir_all_safe(&slot_path)?;
+                } else {
+                    kept.push(entry);
+                }
+                plans.push(json!({
+                    "action": "evict_incompatible",
+                    "path": slot_path.to_string_lossy(),
+                    "bytes": bytes,
+                }));
+                reclaimed = reclaimed.saturating_add(bytes);
+                managed_reduced = managed_reduced.saturating_add(bytes);
+            }
+            *ctx.incompatible_slots = kept;
+            for (probe_path, len, _) in ctx.legacy_probes {
+                if opts.apply {
+                    ensure_regular(probe_path)?;
+                    fs::remove_file(probe_path)?;
+                }
+                plans.push(json!({
+                    "action": "legacy_probe",
+                    "path": probe_path.to_string_lossy(),
+                    "bytes": *len,
+                }));
+                reclaimed = reclaimed.saturating_add(*len);
+                managed_reduced = managed_reduced.saturating_add(*len);
+            }
+        }
         *ctx.remaining_quarantined = remaining_quarantined;
         *ctx.managed_reduced = managed_reduced;
         *ctx.reclaimed = reclaimed;
@@ -1492,11 +1601,28 @@ impl Store {
         let gc_held_exclusive = opts.gc_exclusive || _gc_guard.is_some();
         let apply_objects = opts.apply && gc_held_exclusive;
         let tolerant_read = self.read_only && !opts.prune;
-        let (slots, incompatible_slots) = if self.read_only {
+        let (slots, mut incompatible_slots) = if self.read_only {
             self.inventories_readonly()?
+        } else if opts.prune && opts.include_quarantined {
+            self.inventories_with_incompatible()?
         } else {
             (self.inventories()?, Vec::new())
         };
+        let legacy_probes = scan_legacy_probes(&self.root);
+        let incompat_bytes: u64 = incompatible_slots
+            .iter()
+            .filter_map(|e| e["bytes"].as_u64())
+            .fold(0u64, u64::saturating_add);
+        let incompat_disk_bytes: u64 = incompatible_slots
+            .iter()
+            .filter_map(|e| e["disk_bytes"].as_u64())
+            .fold(0u64, u64::saturating_add);
+        let probe_bytes: u64 = legacy_probes
+            .iter()
+            .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
+        let probe_disk_bytes: u64 = legacy_probes
+            .iter()
+            .fold(0u64, |acc, (_, _, disk)| acc.saturating_add(*disk));
         let mut plans = vec![];
         let (stored, stored_disk) = object_dir_size_pair(&self.objects)?;
         let (quarantined, quarantined_disk) = object_dir_size_pair(&self.root.join("quarantine"))?;
@@ -1510,10 +1636,14 @@ impl Store {
         )?;
         let mut usage = stored
             .saturating_add(quarantined)
-            .saturating_add(scan.add_logical);
+            .saturating_add(scan.add_logical)
+            .saturating_add(incompat_bytes)
+            .saturating_add(probe_bytes);
         let mut usage_disk = stored_disk
             .saturating_add(quarantined_disk)
-            .saturating_add(scan.add_disk);
+            .saturating_add(scan.add_disk)
+            .saturating_add(incompat_disk_bytes)
+            .saturating_add(probe_disk_bytes);
         let (mut hot_bytes, mut hot_disk_bytes, extra_hot, extra_hot_disk) =
             self.scan_hot_usage(&mut scan.live_ids, &mut scan.live_inode_refs)?;
         usage = usage.saturating_add(extra_hot);
@@ -1568,6 +1698,8 @@ impl Store {
             reclaimed: &mut reclaimed,
             hot_bytes: &mut hot_bytes,
             hot_disk_bytes: &mut hot_disk_bytes,
+            incompatible_slots: &mut incompatible_slots,
+            legacy_probes: &legacy_probes,
             plans: &mut plans,
         };
         self.prune_slots_and_caches(&mut prune_ctx)?;
@@ -1761,6 +1893,8 @@ struct PrunePassCtx<'a, 'b> {
     reclaimed: &'a mut u64,
     hot_bytes: &'a mut u64,
     hot_disk_bytes: &'a mut u64,
+    incompatible_slots: &'a mut Vec<Value>,
+    legacy_probes: &'a [(PathBuf, u64, u64)],
     plans: &'a mut Vec<Value>,
 }
 

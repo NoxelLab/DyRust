@@ -534,14 +534,21 @@ fn crate_stem(file: &str) -> &str {
 
 pub(crate) fn is_immutable_dep_artifact(rel: &str, workspace_members: &HashSet<String>) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
-    let (pkg, file) = match parts.as_slice() {
-        ["deps", file] => (crate_stem(file), *file),
-        ["build", pkg, hash, "out", file] if layout::is_unit_hash(hash) => (*pkg, *file),
+    let pkg = match parts.as_slice() {
+        ["deps", file] => {
+            if !is_immutable_artifact_ext(file) || layout::file_hash(file).is_none() {
+                return false;
+            }
+            crate_stem(file)
+        }
+        ["build", pkg, hash, "out", file] if layout::is_unit_hash(hash) => {
+            if !is_immutable_artifact_ext(file) {
+                return false;
+            }
+            *pkg
+        }
         _ => return false,
     };
-    if !is_immutable_artifact_ext(file) || layout::file_hash(file).is_none() {
-        return false;
-    }
     let norm = pkg.replace('-', "_");
     !workspace_members.contains(&norm)
 }
@@ -835,7 +842,7 @@ pub(crate) fn compress_idle_entries(
             Err(err) if is_transient_fs_err(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
-        let id = match scan::identity(path, &opened_meta) {
+        let id = match scan::identity_from_file(path, &opened) {
             Ok(id) => id,
             Err(err) if is_transient_fs_err(&err) => return Ok(()),
             Err(err) => return Err(err.into()),
@@ -1072,6 +1079,15 @@ mod tests {
         ));
         assert!(is_immutable_dep_artifact(
             "build/serde/0123456789abcdef/out/libserde-0123456789abcdef.rmeta",
+            &members
+        ));
+        assert!(is_immutable_dep_artifact(
+            "build/serde/0123456789abcdef/out/libserde.rlib",
+            &members
+        ));
+        assert!(!is_immutable_dep_artifact("deps/libserde.rlib", &members));
+        assert!(!is_immutable_dep_artifact(
+            "build/my-app/0123456789abcdef/out/libmy_app.rlib",
             &members
         ));
         assert!(!is_immutable_dep_artifact(

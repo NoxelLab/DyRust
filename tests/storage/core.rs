@@ -14,6 +14,11 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
     let mut manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     manifest.push_str("\n[features]\na = []\nb = []\n");
     fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "use std::io::Read;\nfn main() { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); print!(\"PIPE:{s}\"); }\n",
+    )
+    .unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_dyrust")).parent().unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let paths =
@@ -33,11 +38,23 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
         if ($LASTEXITCODE -ne 0) { exit 9 }
         cargo --version
         if ($LASTEXITCODE -ne 0) { exit 10 }
+        $piped = 'hello-from-pipe' | cargo run --offline --quiet
+        if ($LASTEXITCODE -ne 0 -or !($piped -match 'PIPE:hello-from-pipe')) { exit 20 }
+        $flags = @('--offline', '--lib')
+        cargo check $flags
+        if ($LASTEXITCODE -ne 0) { exit 21 }
+        $empty = @()
+        cargo check $empty --offline --lib
+        if ($LASTEXITCODE -ne 0) { exit 22 }
+        $result = cargo test $flags -- --exact check
+        if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 23 }
+        $result = cargo test --offline --lib `
+          -- --exact check
+        if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 24 }
         $targs = @('--offline', '--lib')
         $bargs = @('--exact', 'check')
         $result = cargo test @targs -- @bargs
         if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 16 }
-        $empty = @()
         $result = cargo test @empty --offline --lib -- @bargs
         if ($LASTEXITCODE -ne 0 -or !($result -match '1 passed')) { exit 17 }
         cargo test --offline --lib -- --exact check
@@ -48,6 +65,8 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
         if ($LASTEXITCODE -ne 0 -or !($result -match '0 passed')) { exit 19 }
         cargo check --offline --features a,b
         if ($LASTEXITCODE -ne 0) { exit 12 }
+        cargo check --% --offline --features a,b
+        if ($LASTEXITCODE -ne 0) { exit 25 }
         cargo check --invalid-dyrust-test-flag
         exit $LASTEXITCODE
     "#,
@@ -86,7 +105,7 @@ fn shell_hook_forwards_cargo_arguments_and_failures() {
         "{out:?}"
     );
     assert!(!out.status.success());
-    assert!(!matches!(out.status.code(), Some(9..=19)), "{out:?}");
+    assert!(!matches!(out.status.code(), Some(9..=25)), "{out:?}");
 }
 
 #[test]

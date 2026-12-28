@@ -145,6 +145,7 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
                  deps: &mut Vec<String>| {
         if let Some(pkg) = name.take()
             && !pkg.is_empty()
+            && source.is_some()
         {
             let fp = fingerprint_package(
                 &pkg,
@@ -322,7 +323,7 @@ mod tests {
             r#"version = 3
 
 [[package]]
-name = "shared_dep"
+name = "local_dep"
 version = "0.1.0"
 
 [[package]]
@@ -337,7 +338,7 @@ checksum = "abc"
             r#"version = 3
 
 [[package]]
-name = "shared_dep"
+name = "local_dep"
 version = "0.1.0"
 
 [[package]]
@@ -349,14 +350,16 @@ checksum = "abc"
 [[package]]
 name = "extra_dep"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "def"
 "#,
         )?;
 
         let fp1 = lock_package_fingerprints(&lock1)?;
         let fp2 = lock_package_fingerprints(&lock2)?;
-        assert_eq!(fp1.len(), 2);
-        assert_eq!(fp2.len(), 3);
-        assert_eq!(lock_overlap(&fp1, &fp2), 2);
+        assert_eq!(fp1.len(), 1);
+        assert_eq!(fp2.len(), 2);
+        assert_eq!(lock_overlap(&fp1, &fp2), 1);
         assert!(lock_package_fingerprints(&root.path().join("missing.lock"))?.is_empty());
         Ok(())
     }
@@ -372,6 +375,8 @@ version = "0.2.0"
 [[package]]
 name = "my-dep"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0123"
 "#,
         )?;
         let map = lock_package_map(&lock)?;
@@ -382,27 +387,27 @@ version = "0.1.0"
     }
 
     #[test]
-    fn verified_lock_package_map_checks_hash_and_local_deps() -> Result<()> {
+    fn verified_lock_package_map_checks_hash_and_excludes_local_deps() -> Result<()> {
         let root = tempfile::tempdir()?;
         let lock_a = root.path().join("a.lock");
         let lock_b = root.path().join("b.lock");
-        let text_a = "version = 3\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo\",\n]\n";
+        let text_a = "version = 3\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo\",\n]\n\n[[package]]\nname = \"reg\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\n";
         let text_b = "version = 3\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\ndependencies = [\"bar\"]\n";
         fs::write(&lock_a, text_a)?;
         fs::write(&lock_b, text_b)?;
         let hash_a = crate::fs_util::sha256_file(&lock_a, 1 << 20)?.unwrap();
         let map_a = verified_lock_package_map(&lock_a, &hash_a)?.unwrap();
+        assert!(!map_a.contains_key("local"));
+        assert!(map_a.contains_key("reg"));
         assert!(verified_lock_package_map(&lock_b, &hash_a)?.is_none());
-        let map_b = lock_package_map(&lock_b)?;
-        assert_ne!(map_a["local"], map_b["local"]);
+        assert!(lock_package_map(&lock_b)?.is_empty());
         Ok(())
     }
 
     #[test]
     fn parse_lock_text_handles_ipv6_brackets_inside_dependencies() {
         let lock_a = "version = 3\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 0.1.0 (git+http://[::1]:8080/repo)\",\n \"bar\",\n]\n";
-        let lock_b = "version = 3\n\n[[package]]\nname = \"local\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo 0.1.0 (git+http://[::1]:8080/repo)\",\n \"baz\",\n]\n";
-        assert_ne!(parse_lock_text(lock_a), parse_lock_text(lock_b));
+        assert!(parse_lock_text(lock_a).is_empty());
         assert!(has_unquoted_closing_bracket(" \"foo [::1]\" ] # trailing"));
         assert!(!has_unquoted_closing_bracket(" \"foo [::1]\", # ]"));
         let mut deps = Vec::new();
@@ -418,7 +423,7 @@ version = "0.1.0"
         assert!(parse_lock_text("").is_empty());
         assert!(parse_lock_text("# comment only\nversion = 3\n").is_empty());
 
-        let missing_and_empty = "[[package]]\nversion = \"1.0.0\"\n\n[[package]]\nname = \"\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"real\"\nversion = \"0.1.0\"\n";
+        let missing_and_empty = "[[package]]\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\n[[package]]\nname = \"\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\n[[package]]\nname = \"real\"\nversion = \"0.1.0\"\nsource = \"registry+x\"\n";
         let parsed = parse_lock_text(missing_and_empty);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "real");
@@ -428,13 +433,13 @@ version = "0.1.0"
         extract_dep_strings("\"abc\\", &mut malformed_deps);
         assert!(malformed_deps.is_empty());
 
-        let unclosed_and_tables = "[[package]]\nname = \"first\"\nversion = \"0.1.0\"\ndependencies = [\n\"dep_a\",\n[[package]]\nname = \"second\"\nversion = \"0.2.0\"\n[metadata]\nname = \"ignored\"\n[patch.crates-io]\nname = \"also_ignored\"\n";
+        let unclosed_and_tables = "[[package]]\nname = \"first\"\nversion = \"0.1.0\"\nsource = \"registry+x\"\ndependencies = [\n\"dep_a\",\n[[package]]\nname = \"second\"\nversion = \"0.2.0\"\nsource = \"registry+x\"\n[metadata]\nname = \"ignored\"\nsource = \"registry+x\"\n[patch.crates-io]\nname = \"also_ignored\"\nsource = \"registry+x\"\n";
         let table_parsed = parse_lock_text(unclosed_and_tables);
         assert_eq!(table_parsed.len(), 2);
         assert_eq!(table_parsed[0].0, "first");
         assert_eq!(table_parsed[1].0, "second");
 
-        let lf = "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\n \"b\",\n \"c\",\n]\n";
+        let lf = "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/repo#abc\"\ndependencies = [\n \"b\",\n \"c\",\n]\n";
         let crlf = lf.replace('\n', "\r\n");
         assert_eq!(parse_lock_text(lf), parse_lock_text(&crlf));
 
@@ -442,10 +447,9 @@ version = "0.1.0"
         let reg_b = "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\nchecksum = \"abc\"\ndependencies = [\"b\"]\n";
         assert_eq!(parse_lock_text(reg_a), parse_lock_text(reg_b));
 
-        let local_a = "[[package]]\nname = \"loc\"\nversion = \"0.1.0\"\ndependencies = [\"b\", \"a\", \"a\"]\n";
-        let local_b =
+        let local_only =
             "[[package]]\nname = \"loc\"\nversion = \"0.1.0\"\ndependencies = [\"a\", \"b\"]\n";
-        assert_eq!(parse_lock_text(local_a), parse_lock_text(local_b));
+        assert!(parse_lock_text(local_only).is_empty());
 
         let root = tempfile::tempdir()?;
         assert!(read_lock_with_hash(&root.path().join("nope.lock"))?.is_none());

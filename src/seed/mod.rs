@@ -273,6 +273,17 @@ fn remove_file_checked(path: &Path) -> bool {
     match path.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
         Ok(meta) if crate::fs_util::is_plain_path(path, &meta) && meta.is_file() => {
+            #[cfg(windows)]
+            for delay in [2, 8, 32, 128] {
+                match fs::remove_file(path) {
+                    Ok(()) => return true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    Err(_) => return false,
+                }
+            }
             fs::remove_file(path)
                 .map(|()| true)
                 .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -503,7 +514,7 @@ pub(crate) fn publish_external_delta_units(staging: &Path, dest_profile: &Path) 
                 let src = staging.join(&rel_item);
                 let dst_parent = unit_staging.path().join(&rel_parent);
                 fs::create_dir_all(&dst_parent)?;
-                fs::rename(&src, dst_parent.join(&leaf_name))?;
+                pack::publish_directory(&src, &dst_parent.join(&leaf_name))?;
             }
             Ok(())
         })();
@@ -591,6 +602,9 @@ pub(crate) fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta
 fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]) -> Result<u64> {
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in live_candidates {
+        if meta.workspace_members.is_empty() {
+            continue;
+        }
         if !matches!(
             (ctx.toolchain_key, meta.toolchain_key.as_deref()),
             (Some(want), Some(have)) if want == have
@@ -685,12 +699,14 @@ fn seed_from_pool(ctx: &mut SeedCtx<'_>) -> Result<u64> {
     let mut needed = 0u64;
     let mut used_dirs = Vec::new();
     let mut used_hashes = Vec::new();
+    let norm_members = hot::normalized_members(ctx.workspace_members);
     for (crate_dir, item) in pool.matching_crates(
         ctx.profile,
         ctx.wanted_fps,
         ctx.toolchain_key,
         ctx.existing_dirs,
         &excluded_hashes,
+        &norm_members,
     ) {
         if item.entries.values().any(|e| {
             !e.hash.is_empty() && ensure_regular(&ctx.store.objects.join(&e.hash)).is_err()
@@ -707,7 +723,6 @@ fn seed_from_pool(ctx: &mut SeedCtx<'_>) -> Result<u64> {
     let Ok(free) = available_space(ctx.slot_dir) else {
         return Ok(0);
     };
-    let norm_members = hot::normalized_members(ctx.workspace_members);
     let backend = crate::os_compress::detect_backend(&ctx.store.hot);
     let allow_promote = ctx.store.allow_hot_promote().unwrap_or(false);
     let hot_ctx = pack::HotRestoreCtx {
@@ -741,6 +756,9 @@ fn seed_from_packed_siblings(
 ) -> Result<u64> {
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in packed_candidates {
+        if meta.workspace_members.is_empty() {
+            continue;
+        }
         if !matches!(
             (ctx.toolchain_key, meta.toolchain_key.as_deref()),
             (Some(want), Some(have)) if want == have

@@ -924,14 +924,6 @@ fn is_transient_io(err: &std::io::Error) -> bool {
     }
 }
 
-fn walk_plain_files(
-    root: &Path,
-    visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
-) -> Result<()> {
-    let _ = walk_plain_files_interruptible(root, &|| false, visit)?;
-    Ok(())
-}
-
 fn walk_plain_files_interruptible(
     root: &Path,
     should_stop: &(impl Fn() -> bool + Sync),
@@ -1102,28 +1094,110 @@ fn dedup_roots(primary: &[&Path], extra: &[&Path]) -> (Vec<PathBuf>, Vec<PathBuf
 pub(crate) fn count_uncompressed_tree(
     root: &Path,
     backend: CompressionBackend,
-    skip_file: impl Fn(&Path) -> bool,
+    skip_file: impl Fn(&Path) -> bool + Sync,
 ) -> (u64, u64, usize) {
     if !backend.is_supported() || !is_plain_dir(root) {
         return (0, 0, 0);
     }
+    let results = crate::fs_util::parallel_walk_dirs(
+        root,
+        |dir, local: &mut Vec<(crate::scan::Id, u64, u64)>, new_dirs| {
+            let Ok(dmeta) = dir.symlink_metadata() else {
+                return;
+            };
+            if !is_plain_path(dir, &dmeta) || !dmeta.is_dir() {
+                return;
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|s| {
+                    s.starts_with(".dyrust-")
+                        || s == ".lock"
+                        || crate::layout::CARGO_LOCK_FILES.contains(&s)
+                }) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = path.symlink_metadata() else {
+                    continue;
+                };
+                if !is_plain_path(&path, &meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    new_dirs.push(path);
+                    continue;
+                }
+                if !meta.is_file() || meta.len() < 4096 || skip_file(&path) {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
+                        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+                        FILE_FLAG_OPEN_REPARSE_POINT,
+                    };
+                    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+                    let attrs = meta.file_attributes();
+                    if attrs
+                        & (FILE_ATTRIBUTE_REPARSE_POINT
+                            | FILE_ATTRIBUTE_READONLY
+                            | FILE_ATTRIBUTE_ENCRYPTED)
+                        != 0
+                    {
+                        continue;
+                    }
+                    let Ok(file) = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&path)
+                    else {
+                        continue;
+                    };
+                    if is_wof_backed(&file) {
+                        continue;
+                    }
+                    let Ok(id) = crate::scan::identity_from_file(&path, &file) else {
+                        continue;
+                    };
+                    let disk =
+                        if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+                            file_disk_bytes(&path, &meta)
+                        } else {
+                            meta.len()
+                        };
+                    local.push((id, meta.len(), disk));
+                }
+                #[cfg(not(windows))]
+                {
+                    if is_already_compressed(&path, &meta, backend) {
+                        continue;
+                    }
+                    if let Ok(id) = crate::scan::identity(&path, &meta) {
+                        local.push((id, meta.len(), file_disk_bytes(&path, &meta)));
+                    }
+                }
+            }
+        },
+    );
     let mut seen: HashSet<crate::scan::Id> = HashSet::new();
     let mut logical = 0u64;
     let mut disk = 0u64;
     let mut count = 0usize;
-    let _ = walk_plain_files(root, |path, meta| {
-        if meta.len() < 4096 || skip_file(path) || is_already_compressed(path, meta, backend) {
-            return Ok(());
+    for batch in results {
+        for (id, len, d) in batch {
+            if seen.insert(id) {
+                logical = logical.saturating_add(len);
+                disk = disk.saturating_add(d);
+                count = count.saturating_add(1);
+            }
         }
-        if let Ok(id) = crate::scan::identity(path, meta)
-            && seen.insert(id)
-        {
-            logical = logical.saturating_add(meta.len());
-            disk = disk.saturating_add(file_disk_bytes(path, meta));
-            count = count.saturating_add(1);
-        }
-        Ok(())
-    });
+    }
     (logical, disk, count)
 }
 
@@ -1846,6 +1920,48 @@ mod tests {
             );
             let after_disk = file_disk_bytes(&primary, &primary.symlink_metadata()?);
             assert!(after_disk < before_disk, "count={count}");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_count_and_compress_skip_readonly_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree)?;
+        let backend = detect_backend(&tree);
+        if !backend.is_supported() {
+            return Ok(());
+        }
+        let payload = vec![0x41u8; 64 * 1024];
+        let writable = tree.join("writable.rlib");
+        let readonly = tree.join("readonly.rlib");
+        fs::write(&writable, &payload)?;
+        fs::write(&readonly, &payload)?;
+        let mut perms = fs::metadata(&readonly)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly, perms)?;
+
+        let (_, _, preview_count) = count_uncompressed_tree(&tree, backend, |_| false);
+        let stats = compress_tree_in_place(&tree, backend)?;
+        assert_eq!(preview_count, 1);
+        assert_eq!(stats.files_compressed, 1);
+        assert!(!is_already_compressed(
+            &readonly,
+            &readonly.symlink_metadata()?,
+            backend
+        ));
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_NORMAL, SetFileAttributesW,
+            };
+            let wide: Vec<u16> = readonly.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: wide is a NUL-terminated UTF-16 path to the test file created above.
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+            }
         }
         Ok(())
     }
