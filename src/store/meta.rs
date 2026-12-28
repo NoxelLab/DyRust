@@ -7,18 +7,10 @@ const YIELD_MARKER: &str = ".dyrust-yield";
 const YIELD_TTL_SECS: u64 = 60;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct StagingFileRecord {
-    pub(super) id: String,
-    pub(super) sha256: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct StagingOwnerMarker {
     pub(super) owner: String,
     pub(super) name: String,
     pub(super) id: String,
-    #[serde(default)]
-    pub(super) files: BTreeMap<String, StagingFileRecord>,
 }
 
 pub(crate) fn request_slot_yield(slot: &Path) {
@@ -285,8 +277,7 @@ pub(super) fn cleanup_slot_temps(slots: &Path) -> Result<()> {
             continue;
         };
         let marker_path = p.join(SLOT_STAGING_OWNER_FILE);
-        let Ok((marker_bytes, marker_fp)) =
-            crate::fs_util::read_and_hash_stable_regular_file(&marker_path, 1 << 20)
+        let Ok(marker_bytes) = crate::fs_util::read_bounded_regular_file(&marker_path, 1 << 20)
         else {
             continue;
         };
@@ -300,103 +291,10 @@ pub(super) fn cleanup_slot_temps(slots: &Path) -> Result<()> {
         {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&p) else {
-            continue;
-        };
-        let mut owned_files_to_remove: Vec<(PathBuf, crate::fs_util::StableFileFingerprint)> =
-            Vec::new();
-        let mut all_owned = true;
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                all_owned = false;
-                break;
-            };
-            let entry_name = entry.file_name();
-            let Some(entry_str) = entry_name.to_str() else {
-                all_owned = false;
-                break;
-            };
-            if entry_str == SLOT_STAGING_OWNER_FILE {
-                continue;
-            }
-            let Some(rec) = marker.files.get(entry_str) else {
-                all_owned = false;
-                break;
-            };
-            let entry_path = entry.path();
-            let Ok(meta) = entry_path.symlink_metadata() else {
-                all_owned = false;
-                break;
-            };
-            if !is_plain_path(&entry_path, &meta) || !meta.is_file() {
-                all_owned = false;
-                break;
-            }
-            let Ok(fp) = crate::fs_util::hash_stable_regular_file(&entry_path) else {
-                all_owned = false;
-                break;
-            };
-            if crate::fs_util::format_scan_id(&fp.0) != rec.id || fp.3 != rec.sha256 {
-                all_owned = false;
-                break;
-            }
-            owned_files_to_remove.push((entry_path, fp));
-        }
-        if !all_owned {
-            continue;
-        }
-        if crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id) {
-            continue;
-        }
-        let mut files_removed = true;
-        for (entry_path, expected_fp) in owned_files_to_remove {
-            if crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id)
-                || crate::fs_util::hash_stable_regular_file(&marker_path)
-                    .ok()
-                    .as_ref()
-                    != Some(&marker_fp)
-            {
-                files_removed = false;
-                break;
-            }
-            if crate::fs_util::hash_stable_regular_file(&entry_path)
-                .ok()
-                .as_ref()
-                == Some(&expected_fp)
-            {
-                if let Err(err) = fs::remove_file(&entry_path)
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    eprintln!(
-                        "dyrust: deferred cleanup of {}: {err}",
-                        entry_path.display()
-                    );
-                    files_removed = false;
-                }
-            } else if entry_path.symlink_metadata().is_ok() {
-                files_removed = false;
-                break;
-            }
-        }
-        if !files_removed || crate::fs_util::dir_identity(&p).ok().as_ref() != Some(&actual_id) {
-            continue;
-        }
-        if crate::fs_util::hash_stable_regular_file(&marker_path)
-            .ok()
-            .as_ref()
-            == Some(&marker_fp)
-            && let Err(err) = fs::remove_file(&marker_path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "dyrust: deferred cleanup of {}: {err}",
-                marker_path.display()
-            );
-            continue;
-        }
-        if crate::fs_util::dir_identity(&p).ok().as_ref() == Some(&actual_id)
-            && let Err(err) = fs::remove_dir(&p)
-            && err.kind() != io::ErrorKind::NotFound
+        if let Err(err) = crate::fs_util::remove_dir_all_checked(&p, &actual_id)
+            && err
+                .downcast_ref::<io::Error>()
+                .is_none_or(|e| e.kind() != io::ErrorKind::NotFound)
         {
             eprintln!("dyrust: deferred cleanup of {}: {err}", p.display());
         }
@@ -444,42 +342,8 @@ pub(crate) fn remove_orphan_object(
     Ok(bytes)
 }
 
-#[cfg(test)]
-type RemoveSlotHook = Box<dyn FnOnce(&Path)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static BEFORE_REMOVE_SLOT_DELETE_HOOK: std::cell::RefCell<Option<(PathBuf, RemoveSlotHook)>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn set_before_remove_slot_delete_hook(slot_parent: PathBuf, hook: RemoveSlotHook) {
-    BEFORE_REMOVE_SLOT_DELETE_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some((slot_parent, hook));
-    });
-}
-
-#[cfg(test)]
-fn before_remove_slot_delete_hook(moved: &Path) {
-    let hook = BEFORE_REMOVE_SLOT_DELETE_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = moved
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|p| cur.as_ref().is_some_and(|(want, _)| want == p));
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(moved);
-    }
-}
-
 pub(crate) fn remove_slot(slot: &Path) -> Result<()> {
-    let slot_inv = crate::fs_util::snapshot_owned_tree(slot)?;
+    let slot_id = crate::fs_util::dir_identity(slot)?;
     let parent = slot.parent().context("missing slots parent")?;
     let trash = tempfile::Builder::new()
         .prefix(".dyrust-remove-")
@@ -489,7 +353,7 @@ pub(crate) fn remove_slot(slot: &Path) -> Result<()> {
     let trash_path = trash.keep();
     let _trash_guard = crate::fs_util::EmptyDirRemoveOnDrop::new(trash_path.clone(), trash_id);
     let moved = trash_path.join("slot");
-    match pack::publish_directory_checked_outcome(slot, &moved, &slot_inv.root_id) {
+    match pack::publish_directory_checked_outcome(slot, &moved, &slot_id) {
         Ok(()) => {}
         Err(pack::CheckedMoveError::MovedVerifyFailed(err)) => {
             return Err(err).with_context(|| {
@@ -501,8 +365,6 @@ pub(crate) fn remove_slot(slot: &Path) -> Result<()> {
         }
         Err(pack::CheckedMoveError::NotMoved(err)) => return Err(err.into()),
     }
-    #[cfg(test)]
-    before_remove_slot_delete_hook(&moved);
-    crate::fs_util::remove_owned_tree_checked(&moved, &slot_inv)?;
+    crate::fs_util::remove_dir_all_checked(&moved, &slot_id)?;
     Ok(())
 }

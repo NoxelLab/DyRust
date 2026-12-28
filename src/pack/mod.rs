@@ -406,13 +406,7 @@ struct PackCtx<'a> {
     force_verify_existing: bool,
 }
 
-type PackEntriesResult = (
-    Archive,
-    usize,
-    usize,
-    bool,
-    BTreeMap<String, crate::fs_util::StableFileFingerprint>,
-);
+type PackEntriesResult = (Archive, usize, usize, bool);
 
 fn pack_entries(
     bucket: &str,
@@ -434,8 +428,6 @@ fn pack_entries(
     let hit_flags = std::sync::atomic::AtomicUsize::new(0);
     let hash_flags = std::sync::atomic::AtomicUsize::new(0);
     let yielded = std::sync::atomic::AtomicBool::new(false);
-    let fp_map: std::sync::Mutex<BTreeMap<String, crate::fs_util::StableFileFingerprint>> =
-        std::sync::Mutex::new(BTreeMap::new());
     parallel_with_init(
         &mut primaries,
         jobs,
@@ -446,8 +438,6 @@ fn pack_entries(
                 return Ok(());
             }
             let src_path = root.join(*name);
-            let fp = crate::fs_util::hash_stable_regular_file(&src_path)?;
-            ensure!(fp.1 == e.size, "source file size changed while packing");
             if !full_verify {
                 let cached = index.matches(bucket, name, e).or_else(|| {
                     is_debuginfo_rel_path(name)
@@ -455,41 +445,29 @@ fn pack_entries(
                         .flatten()
                 });
                 if let Some(cached_hash) = cached
-                    && fp.3 == cached_hash
                     && objects.join(cached_hash).try_exists()?
                     && blob::verify_existing_blob(objects, cached_hash, e.size, false).is_ok()
                 {
-                    e.hash = cached_hash.to_owned();
-                    if let Ok(mut guard) = fp_map.lock() {
-                        guard.insert((*name).to_owned(), fp);
+                    let live_hash = blob::digest(&src_path, e.size)?;
+                    if live_hash == cached_hash {
+                        e.hash = cached_hash.to_owned();
+                        hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(());
                     }
-                    hit_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(());
                 }
             }
-            let published_hash =
+            e.hash =
                 blob::publish_file_with_scratch(objects, &src_path, e.size, scratch, full_verify)?;
-            ensure!(
-                published_hash == fp.3,
-                "source file contents changed while packing {}",
-                src_path.display()
-            );
-            e.hash = published_hash;
-            if let Ok(mut guard) = fp_map.lock() {
-                guard.insert((*name).to_owned(), fp);
-            }
             hash_flags.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         },
     )?;
-    let mut source_fps = fp_map.into_inner().unwrap_or_default();
     if yielded.into_inner() {
         return Ok((
             entries,
             hit_flags.into_inner(),
             hash_flags.into_inner(),
             true,
-            source_fps,
         ));
     }
     let hits = hit_flags.into_inner();
@@ -512,14 +490,8 @@ fn pack_entries(
         if let Some(entry) = entries.get_mut(&name) {
             entry.hash = hash;
         }
-        let link_fp = crate::fs_util::hash_stable_regular_file(&root.join(&name))?;
-        ensure!(
-            source_fps.get(&alias).is_some_and(|p| p.3 == link_fp.3),
-            "hard link source changed while packing: {name}"
-        );
-        source_fps.insert(name, link_fp);
     }
-    Ok((entries, hits, hashed, false, source_fps))
+    Ok((entries, hits, hashed, false))
 }
 
 #[cfg(test)]
@@ -528,34 +500,9 @@ pub(crate) fn freeze(slot: &Path, objects: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-type PackPathHook = Box<dyn FnOnce(&Path)>;
-
-#[cfg(test)]
 std::thread_local! {
-    static BEFORE_EMPTY_BUCKET_REMOVE_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_FREEZE_PRE_MOVE_SNAP_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_FREEZE_MOVE_HOOK: std::cell::RefCell<Option<(PathBuf, PackPathHook)>> = const { std::cell::RefCell::new(None) };
     static FAIL_AFTER_FREEZE_ARCHIVE_BEFORE_MOVE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_AFTER_FREEZE_MOVE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FAIL_FREEZE_POST_MOVE_VERIFY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn take_pack_path_hook(
-    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<(PathBuf, PackPathHook)>>>,
-    path: &Path,
-) {
-    let hook = slot.with(|cell| {
-        let mut cur = cell.borrow_mut();
-        if cur.as_ref().is_some_and(|(want, _)| want == path) {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(path);
-    }
 }
 
 fn rollback_archive(
@@ -586,21 +533,6 @@ pub(crate) fn preserve_staging(_slot: &Path, dir: OwnedRestoreStaging) -> PathBu
     let dir_id = dir.dir_id();
     let path = dir.keep();
     preserve_path_in_place_checked(&path, &dir_id)
-}
-
-pub(crate) fn cleanup_owned_staging_preserving_unknown(slot: &Path, staging: OwnedRestoreStaging) {
-    let _ = crate::fs_util::remove_owned_files_preserving_unknown(
-        staging.path(),
-        staging.owned_inventory(),
-    );
-    if matches!(
-        staging.path().symlink_metadata(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound
-    ) {
-        let _ = staging.keep();
-    } else {
-        let _ = preserve_staging(slot, staging);
-    }
 }
 
 fn bucket_publish_order(bucket: &str) -> u8 {
@@ -874,6 +806,228 @@ pub(crate) fn freeze_slot_filtered(
     freeze_slot_filtered_interruptible(slot, objects, cold_only, &|| false)
 }
 
+struct FrozenBucketCommit<'a> {
+    slot: &'a Path,
+    target: &'a Path,
+    archive_path: &'a Path,
+    bucket: &'a str,
+    root: &'a Path,
+    regular_entries: &'a Archive,
+    debug_bucket_name: Option<&'a str>,
+    debug_entries: &'a Archive,
+    prev_bucket: Option<BucketManifest>,
+    prev_debug_bucket: Option<BucketManifest>,
+    old_hashes: HashSet<String>,
+}
+
+fn rollback_frozen_archive(
+    archive_path: &Path,
+    slot_archive: &mut SlotArchive,
+    bucket: &str,
+    prev_bucket: Option<BucketManifest>,
+    debug_bucket_name: Option<&str>,
+    prev_debug_bucket: Option<BucketManifest>,
+) -> Option<anyhow::Error> {
+    let mut rb_err = None;
+    if let Some(dbg_name) = debug_bucket_name
+        && let Err(e) = rollback_archive(archive_path, slot_archive, dbg_name, prev_debug_bucket)
+    {
+        rb_err = Some(e);
+    }
+    if let Err(e) = rollback_archive(archive_path, slot_archive, bucket, prev_bucket) {
+        rb_err = Some(e);
+    }
+    rb_err
+}
+
+fn commit_frozen_directory_bucket(
+    commit: FrozenBucketCommit<'_>,
+    root_id: &crate::scan::Id,
+    slot_archive: &mut SlotArchive,
+    index: &mut HashIndex,
+    stats: &mut PackStats,
+) -> Result<()> {
+    let t = match backup_staging_dir(commit.slot) {
+        Ok(t) => t,
+        Err(err) => {
+            if let Some(rb_err) = rollback_frozen_archive(
+                commit.archive_path,
+                slot_archive,
+                commit.bucket,
+                commit.prev_bucket,
+                commit.debug_bucket_name,
+                commit.prev_debug_bucket,
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "stage packed bucket {} (archive rollback failed: {rb_err:#})",
+                        commit.bucket
+                    )
+                });
+            }
+            return Err(err).with_context(|| format!("stage packed bucket {}", commit.bucket));
+        }
+    };
+    let moved = t.path().join("bucket");
+    match publish_directory_checked_outcome(commit.root, &moved, root_id) {
+        Ok(()) => {
+            #[cfg(test)]
+            if FAIL_AFTER_FREEZE_MOVE_ONCE.with(|c| c.replace(false)) {
+                let _ = t.keep_abandoned();
+                anyhow::bail!("injected interruption after moving live bucket");
+            }
+            if !commit.regular_entries.is_empty() {
+                index.record_bucket(commit.bucket, commit.regular_entries);
+            }
+            if let Some(dbg_name) = commit.debug_bucket_name {
+                if !commit.debug_entries.is_empty() {
+                    index.record_bucket(dbg_name, commit.debug_entries);
+                } else if commit.prev_debug_bucket.is_some() {
+                    index.remove_bucket(dbg_name);
+                }
+            }
+            index.saved_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            index.save(commit.slot);
+            stats.replaced_hashes.extend(commit.old_hashes);
+            let backup_path = t.path().to_owned();
+            if let Err(err) = t.commit_and_remove_backup(&moved, root_id) {
+                eprintln!(
+                    "dyrust: deferred cleanup of {}: {err}",
+                    backup_path.display()
+                );
+            }
+            if let Some(parent) = commit.root.parent()
+                && parent != commit.target
+                && parent.try_exists()?
+                && fs::read_dir(parent)?.next().is_none()
+            {
+                let _ = fs::remove_dir(parent);
+            }
+            Ok(())
+        }
+        Err(CheckedMoveError::MovedVerifyFailed(err)) => {
+            let kept = preserve_staging(commit.slot, t);
+            Err(err).with_context(|| {
+                format!(
+                    "verify moved bucket {} (archive retained; moved bucket preserved at {})",
+                    commit.bucket,
+                    kept.join("bucket").display()
+                )
+            })
+        }
+        Err(CheckedMoveError::NotMoved(err)) => {
+            if let Some(rb_err) = rollback_frozen_archive(
+                commit.archive_path,
+                slot_archive,
+                commit.bucket,
+                commit.prev_bucket,
+                commit.debug_bucket_name,
+                commit.prev_debug_bucket,
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "move packed bucket {} (archive rollback failed: {rb_err:#})",
+                        commit.bucket
+                    )
+                });
+            }
+            Err(err).with_context(|| format!("move packed bucket {}", commit.bucket))
+        }
+    }
+}
+
+fn commit_frozen_root_bucket(
+    commit: FrozenBucketCommit<'_>,
+    live_keys: &[String],
+    slot_archive: &mut SlotArchive,
+    index: &mut HashIndex,
+    stats: &mut PackStats,
+) -> Result<()> {
+    let t = match backup_staging_dir(commit.slot) {
+        Ok(t) => t,
+        Err(err) => {
+            if let Err(rb_err) = rollback_archive(
+                commit.archive_path,
+                slot_archive,
+                commit.bucket,
+                commit.prev_bucket,
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "stage packed bucket {} (archive rollback failed: {rb_err:#})",
+                        commit.bucket
+                    )
+                });
+            }
+            return Err(err).with_context(|| format!("stage packed bucket {}", commit.bucket));
+        }
+    };
+    let mut moved: Vec<(PathBuf, PathBuf, crate::scan::Id)> = Vec::new();
+    let move_res = (|| -> Result<()> {
+        for name in live_keys {
+            let src = commit.root.join(relative(name)?);
+            if !src.try_exists()? {
+                continue;
+            }
+            let file = crate::fs_util::open_regular_read(&src)?;
+            let id = crate::scan::identity_from_file(&src, &file)?;
+            drop(file);
+            let dst = t.path().join(relative(name)?);
+            publish_directory(&src, &dst)?;
+            moved.push((src, dst, id));
+        }
+        Ok(())
+    })();
+    match move_res {
+        Ok(()) => {
+            index.record_bucket(commit.bucket, commit.regular_entries);
+            index.saved_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            index.save(commit.slot);
+            stats.replaced_hashes.extend(commit.old_hashes);
+            let path = t.path().to_owned();
+            if let Err(err) = t.commit_and_remove_backup_root() {
+                eprintln!("dyrust: deferred cleanup of {}: {err}", path.display());
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let mut rb_failed = false;
+            for (orig, tmp_dst, id) in moved.into_iter().rev() {
+                if publish_entry_noclobber_outcome(&tmp_dst, &orig, &id, false, false).is_err() {
+                    rb_failed = true;
+                }
+            }
+            if rb_failed {
+                let kept = preserve_staging(commit.slot, t);
+                return Err(err).with_context(|| {
+                    format!(
+                        "stage root bucket files (rollback incomplete; preserved at {})",
+                        kept.display()
+                    )
+                });
+            }
+            if let Err(rb_err) = rollback_archive(
+                commit.archive_path,
+                slot_archive,
+                commit.bucket,
+                commit.prev_bucket,
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "move packed bucket {} (archive rollback failed: {rb_err:#})",
+                        commit.bucket
+                    )
+                });
+            }
+            Err(err).with_context(|| format!("move packed bucket {}", commit.bucket))
+        }
+    }
+}
+
 pub(crate) fn freeze_slot_filtered_interruptible(
     slot: &Path,
     objects: &Path,
@@ -925,8 +1079,6 @@ pub(crate) fn freeze_slot_filtered_interruptible(
         };
         if entries.is_empty() {
             if !files_only && let Some(rid) = root_id {
-                #[cfg(test)]
-                take_pack_path_hook(&BEFORE_EMPTY_BUCKET_REMOVE_HOOK, &root);
                 crate::fs_util::remove_empty_dir_checked(&root, &rid)?;
                 if let Some(parent) = root.parent()
                     && parent != target
@@ -951,7 +1103,7 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             jobs,
             force_verify_existing: false,
         };
-        let (packed, hits, hashed, yielded, source_fps) =
+        let (packed, hits, hashed, yielded) =
             pack_entries(&bucket, &root, entries, &pack_ctx, should_stop)?;
         if yielded {
             stats.yielded = true;
@@ -962,58 +1114,13 @@ pub(crate) fn freeze_slot_filtered_interruptible(
             return Ok(stats);
         };
         verify_unchanged(&packed, &after)?;
-        let pre_move_inv = if !files_only {
-            #[cfg(test)]
-            take_pack_path_hook(&BEFORE_FREEZE_PRE_MOVE_SNAP_HOOK, &root);
-            let inv = crate::fs_util::snapshot_owned_tree(&root)?;
-            if let Some(rid) = root_id {
-                ensure!(
-                    inv.root_id == rid,
-                    "bucket root directory changed while packing: {}",
-                    root.display()
-                );
-            }
-            let mut expected_files = BTreeMap::new();
-            for (name, expected_fp) in &source_fps {
-                expected_files.insert(relative(name)?.to_path_buf(), expected_fp.clone());
-            }
+        if let Some(rid) = root_id {
             ensure!(
-                inv.files == expected_files,
-                "source file set changed before move in {bucket}"
+                crate::fs_util::dir_identity(&root)? == rid,
+                "bucket root directory changed while packing: {}",
+                root.display()
             );
-            let mut expected_dirs = BTreeSet::new();
-            for (name, e) in &packed {
-                let rel = relative(name)?;
-                if e.hash.is_empty() {
-                    expected_dirs.insert(rel.to_path_buf());
-                }
-                let mut cur = rel.parent();
-                while let Some(p) = cur {
-                    if p.as_os_str().is_empty() {
-                        break;
-                    }
-                    expected_dirs.insert(p.to_path_buf());
-                    cur = p.parent();
-                }
-            }
-            let observed_dirs: BTreeSet<PathBuf> = inv.dirs.keys().cloned().collect();
-            ensure!(
-                observed_dirs == expected_dirs,
-                "source directory set changed before move in {bucket}"
-            );
-            Some(inv)
-        } else {
-            for (name, expected_fp) in &source_fps {
-                ensure!(
-                    crate::fs_util::hash_stable_regular_file(&root.join(relative(name)?))
-                        .ok()
-                        .as_ref()
-                        == Some(expected_fp),
-                    "source file changed before move: {name}"
-                );
-            }
-            None
-        };
+        }
         let prev_bucket = slot_archive.buckets.get(&bucket).cloned();
         let mut old_hashes: HashSet<String> = prev_bucket
             .iter()
@@ -1096,217 +1203,35 @@ pub(crate) fn freeze_slot_filtered_interruptible(
         if FAIL_AFTER_FREEZE_ARCHIVE_BEFORE_MOVE_ONCE.with(|c| c.replace(false)) {
             anyhow::bail!("injected interruption after archive publish before move");
         }
-        if !files_only {
-            let root_inv = pre_move_inv.as_ref().context("missing root inventory")?;
-            let mut t = match backup_staging_dir(slot) {
-                Ok(t) => t,
-                Err(err) => {
-                    let mut rb_err = None;
-                    if let Some(dbg_name) = &debug_bucket_name
-                        && let Err(e) = rollback_archive(
-                            &archive_path,
-                            &mut slot_archive,
-                            dbg_name,
-                            prev_debug_bucket,
-                        )
-                    {
-                        rb_err = Some(e);
-                    }
-                    if let Err(e) =
-                        rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
-                    {
-                        rb_err = Some(e);
-                    }
-                    if let Some(rb_err) = rb_err {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "stage packed bucket {bucket} (archive rollback failed: {rb_err:#})"
-                            )
-                        });
-                    }
-                    return Err(err).with_context(|| format!("stage packed bucket {bucket}"));
-                }
-            };
-            let moved = t.path().join("bucket");
-            #[cfg(test)]
-            take_pack_path_hook(&BEFORE_FREEZE_MOVE_HOOK, &root);
-            #[cfg(test)]
-            if FAIL_FREEZE_POST_MOVE_VERIFY_ONCE.with(|c| c.replace(false)) {
-                set_fail_post_move_verify_on(moved.clone());
-            }
-            match publish_directory_checked_outcome(&root, &moved, &root_inv.root_id) {
-                Ok(()) => {
-                    #[cfg(test)]
-                    if FAIL_AFTER_FREEZE_MOVE_ONCE.with(|c| c.replace(false)) {
-                        let _ = t.keep_abandoned();
-                        anyhow::bail!("injected interruption after moving live bucket");
-                    }
-                    let mut t_inv = crate::fs_util::OwnedTreeInventory {
-                        root_id: t.dir_id(),
-                        dirs: BTreeMap::from([(PathBuf::from("bucket"), root_inv.root_id)]),
-                        files: BTreeMap::new(),
-                    };
-                    for (d, id) in &root_inv.dirs {
-                        t_inv.dirs.insert(PathBuf::from("bucket").join(d), *id);
-                    }
-                    for (f, fp) in &root_inv.files {
-                        t_inv
-                            .files
-                            .insert(PathBuf::from("bucket").join(f), fp.clone());
-                    }
-                    t.set_owned_inventory(t_inv)?;
-                    if !regular_entries.is_empty() {
-                        index.record_bucket(&bucket, &regular_entries);
-                    }
-                    if let Some(dbg_name) = &debug_bucket_name {
-                        if !debug_entries.is_empty() {
-                            index.record_bucket(dbg_name, &debug_entries);
-                        } else if prev_debug_bucket.is_some() {
-                            index.remove_bucket(dbg_name);
-                        }
-                    }
-                    index.saved_at = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default();
-                    index.save(slot);
-                    stats.replaced_hashes.extend(old_hashes);
-                    let backup_path = t.path().to_owned();
-                    if let Err(err) = t.commit_and_remove_backup(&moved, root_inv) {
-                        eprintln!(
-                            "dyrust: deferred cleanup of {}: {err}",
-                            backup_path.display()
-                        );
-                    }
-                    if let Some(parent) = root.parent()
-                        && parent != target
-                        && parent.try_exists()?
-                        && fs::read_dir(parent)?.next().is_none()
-                    {
-                        let _ = fs::remove_dir(parent);
-                    }
-                }
-                Err(CheckedMoveError::MovedVerifyFailed(err)) => {
-                    let kept = preserve_staging(slot, t);
-                    return Err(err).with_context(|| {
-                        format!(
-                            "verify moved bucket {bucket} (archive retained; moved bucket preserved at {})",
-                            kept.join("bucket").display()
-                        )
-                    });
-                }
-                Err(CheckedMoveError::NotMoved(err)) => {
-                    let mut rb_err = None;
-                    if let Some(dbg_name) = &debug_bucket_name
-                        && let Err(e) = rollback_archive(
-                            &archive_path,
-                            &mut slot_archive,
-                            dbg_name,
-                            prev_debug_bucket,
-                        )
-                    {
-                        rb_err = Some(e);
-                    }
-                    if let Err(e) =
-                        rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
-                    {
-                        rb_err = Some(e);
-                    }
-                    if let Some(rb_err) = rb_err {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "move packed bucket {bucket} (archive rollback failed: {rb_err:#})"
-                            )
-                        });
-                    }
-                    return Err(err).with_context(|| format!("move packed bucket {bucket}"));
-                }
-            }
+        let commit = FrozenBucketCommit {
+            slot,
+            target: &target,
+            archive_path: &archive_path,
+            bucket: &bucket,
+            root: &root,
+            regular_entries: &regular_entries,
+            debug_bucket_name: debug_bucket_name.as_deref(),
+            debug_entries: &debug_entries,
+            prev_bucket,
+            prev_debug_bucket,
+            old_hashes,
+        };
+        if let Some(rid) = root_id {
+            commit_frozen_directory_bucket(
+                commit,
+                &rid,
+                &mut slot_archive,
+                &mut index,
+                &mut stats,
+            )?;
         } else {
-            let mut t = match backup_staging_dir(slot) {
-                Ok(t) => t,
-                Err(err) => {
-                    if let Err(rb_err) =
-                        rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
-                    {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "stage packed bucket {bucket} (archive rollback failed: {rb_err:#})"
-                            )
-                        });
-                    }
-                    return Err(err).with_context(|| format!("stage packed bucket {bucket}"));
-                }
-            };
-            let mut moved: Vec<(PathBuf, PathBuf, crate::fs_util::StableFileFingerprint)> =
-                Vec::new();
-            let mut staged_inv = crate::fs_util::OwnedTreeInventory {
-                root_id: t.dir_id(),
-                dirs: BTreeMap::new(),
-                files: BTreeMap::new(),
-            };
-            let move_res = (|| -> Result<()> {
-                for name in &live_keys {
-                    let src = root.join(relative(name)?);
-                    if !src.try_exists()? {
-                        continue;
-                    }
-                    let fp = source_fps
-                        .get(name)
-                        .with_context(|| format!("missing source fingerprint for {name}"))?
-                        .clone();
-                    ensure_regular(&src)?;
-                    let rel = relative(name)?.to_path_buf();
-                    let dst = t.path().join(&rel);
-                    publish_directory(&src, &dst)?;
-                    staged_inv.files.insert(rel, fp.clone());
-                    moved.push((src, dst, fp));
-                }
-                Ok(())
-            })();
-            t.set_owned_inventory(staged_inv.clone())?;
-            match move_res {
-                Ok(()) => {
-                    index.record_bucket(&bucket, &regular_entries);
-                    index.saved_at = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default();
-                    index.save(slot);
-                    stats.replaced_hashes.extend(old_hashes);
-                    let path = t.path().to_owned();
-                    if let Err(err) = t.commit_and_remove_backup_root(&staged_inv) {
-                        eprintln!("dyrust: deferred cleanup of {}: {err}", path.display());
-                    }
-                }
-                Err(err) => {
-                    let mut rb_failed = false;
-                    for (orig, tmp_dst, fp) in moved.into_iter().rev() {
-                        if publish_entry_noclobber_outcome(&tmp_dst, &orig, &fp.0, false, false)
-                            .is_err()
-                        {
-                            rb_failed = true;
-                        }
-                    }
-                    if rb_failed {
-                        let kept = preserve_staging(slot, t);
-                        return Err(err).with_context(|| {
-                            format!(
-                                "stage root bucket files (rollback incomplete; preserved at {})",
-                                kept.display()
-                            )
-                        });
-                    }
-                    if let Err(rb_err) =
-                        rollback_archive(&archive_path, &mut slot_archive, &bucket, prev_bucket)
-                    {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "move packed bucket {bucket} (archive rollback failed: {rb_err:#})"
-                            )
-                        });
-                    }
-                    return Err(err).with_context(|| format!("move packed bucket {bucket}"));
-                }
-            }
+            commit_frozen_root_bucket(
+                commit,
+                &live_keys,
+                &mut slot_archive,
+                &mut index,
+                &mut stats,
+            )?;
         }
         stats.buckets_packed += 1;
         stats.logical_bytes = stats.logical_bytes.saturating_add(logical_bytes);
@@ -1330,7 +1255,7 @@ pub(crate) fn freeze_external_buckets(
     slot: &Path,
     objects: &Path,
     buckets: Vec<ExternalPackBucket>,
-) -> Result<(PackStats, crate::scan::Id, crate::scan::Id)> {
+) -> Result<PackStats> {
     let archive_path = slot.join("archive.json");
     let index_path = slot.join("index.json");
     ensure!(
@@ -1366,7 +1291,7 @@ pub(crate) fn freeze_external_buckets(
             jobs,
             force_verify_existing: true,
         };
-        let (packed, hits, hashed, _, _) =
+        let (packed, hits, hashed, _) =
             pack_entries(&item.bucket, &item.root, entries, &pack_ctx, &|| false)?;
         let (after, _) = snapshot_selected(&item.root, &item.subdirs, item.v2_units.as_ref())?;
         verify_unchanged(&packed, &after)?;
@@ -1390,10 +1315,10 @@ pub(crate) fn freeze_external_buckets(
     index.saved_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let archive_id = crate::fs_util::write_json_noclobber(&archive_path, &slot_archive, true)?;
-    let index_id = index.save_noclobber(slot)?;
+    crate::fs_util::write_json_noclobber(&archive_path, &slot_archive, true)?;
+    index.save_noclobber(slot)?;
     crate::fs_util::sync_dir_strict(slot)?;
-    Ok((stats, archive_id, index_id))
+    Ok(stats)
 }
 
 fn snapshot_selected(

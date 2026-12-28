@@ -370,12 +370,7 @@ pub(super) fn lock_and_compress_final_target(
         if bytes == 0 {
             return Ok(None);
         }
-        return Ok(Some(json!({
-            "action": "skip_unsupported_in_place",
-            "scope": "target",
-            "path": ctx.td.to_string_lossy(),
-            "bytes": bytes,
-        })));
+        return Ok(Some(action_skip_unsupported(ctx.td, bytes, Some("target"))));
     }
     let extra_refs: Vec<&Path> = extra_targets.iter().map(PathBuf::as_path).collect();
     let st = os_compress::compress_tree_in_place_filtered_interruptible(
@@ -397,15 +392,12 @@ pub(super) fn lock_and_compress_final_target(
     if st.files_scanned == 0 && st.before_logical_bytes == 0 {
         return Ok(None);
     }
-    Ok(Some(json!({
-        "action": "compress_in_place",
-        "scope": "target",
-        "path": ctx.td.to_string_lossy(),
-        "bytes": st.before_logical_bytes,
-        "disk_before_bytes": st.before_disk_bytes,
-        "disk_after_bytes": st.after_disk_bytes,
-        "files_compressed": st.files_compressed,
-    })))
+    Ok(Some(action_compress_in_place(
+        ctx.td,
+        st.before_logical_bytes,
+        &st,
+        Some("target"),
+    )))
 }
 
 pub(super) fn compress_shared_slots_in_place(
@@ -490,15 +482,66 @@ pub(super) fn compress_shared_slots_in_place(
     if st.files_compressed == 0 {
         return Ok(None);
     }
-    Ok(Some(json!({
+    Ok(Some(action_compress_in_place(
+        &root.join("slots"),
+        st.before_disk_bytes,
+        &st,
+        Some("shared"),
+    )))
+}
+
+pub(super) fn action_compress_in_place(
+    path: &Path,
+    bytes: u64,
+    st: &os_compress::InPlaceCompressStats,
+    scope: Option<&str>,
+) -> Value {
+    let mut obj = json!({
         "action": "compress_in_place",
-        "scope": "shared",
-        "path": root.join("slots").to_string_lossy(),
-        "bytes": st.before_disk_bytes,
+        "path": path.to_string_lossy(),
+        "bytes": bytes,
         "disk_before_bytes": st.before_disk_bytes,
         "disk_after_bytes": st.after_disk_bytes,
         "files_compressed": st.files_compressed,
-    })))
+    });
+    if let Some(scope) = scope {
+        obj["scope"] = json!(scope);
+    }
+    obj
+}
+
+pub(super) fn action_skip_unsupported(path: &Path, bytes: u64, scope: Option<&str>) -> Value {
+    let mut obj = json!({
+        "action": "skip_unsupported_in_place",
+        "path": path.to_string_lossy(),
+        "bytes": bytes,
+    });
+    if let Some(scope) = scope {
+        obj["scope"] = json!(scope);
+    }
+    obj
+}
+
+pub(super) fn collect_excluded_targets(
+    rows: &[meta::SlotRow],
+    min_age_days: u64,
+    protected: Option<&Path>,
+    skip_slot: Option<&str>,
+) -> HashSet<PathBuf> {
+    rows.iter()
+        .filter(|(p, m)| {
+            let slot_name = p.file_name().and_then(|s| s.to_str());
+            m.running
+                || is_slot_quarantined(p)
+                || is_lock_held(&p.join("lease.lock"))
+                || protected.is_some_and(|prot| p.as_path() == prot)
+                || (skip_slot.is_some() && slot_name == skip_slot)
+                || (min_age_days > 0
+                    && !project_missing(&m.project)
+                    && !m.expired(Some(min_age_days)))
+        })
+        .filter_map(|(_, m)| canonical_target_if_plain(&m.target_dir))
+        .collect()
 }
 
 pub(super) struct PackUnlockedOutcome {
@@ -602,11 +645,9 @@ fn process_slot_for_pack(
             };
             drop(lease_lock);
             if bytes > 0 {
-                state.plans.push(json!({
-                    "action": "skip_unsupported_in_place",
-                    "path": slot_path.to_string_lossy(),
-                    "bytes": bytes,
-                }));
+                state
+                    .plans
+                    .push(action_skip_unsupported(&slot_path, bytes, None));
             }
             return Ok(false);
         }
@@ -632,14 +673,12 @@ fn process_slot_for_pack(
         if st.skipped_external_links > 0 {
             state.shared_primary_slots.insert(slot_path.clone());
         }
-        state.plans.push(json!({
-            "action": "compress_in_place",
-            "path": slot_path.to_string_lossy(),
-            "bytes": st.before_logical_bytes,
-            "disk_before_bytes": st.before_disk_bytes,
-            "disk_after_bytes": st.after_disk_bytes,
-            "files_compressed": st.files_compressed,
-        }));
+        state.plans.push(action_compress_in_place(
+            &slot_path,
+            st.before_logical_bytes,
+            &st,
+            None,
+        ));
         return Ok(false);
     }
     let actual_bytes = if ctx.opts.cold_only {
@@ -737,14 +776,12 @@ fn process_slot_for_pack(
             return Ok(false);
         }
         if st.files_compressed > 0 {
-            state.plans.push(json!({
-                "action": "compress_in_place",
-                "path": slot_path.to_string_lossy(),
-                "bytes": remaining_bytes,
-                "disk_before_bytes": st.before_disk_bytes,
-                "disk_after_bytes": st.after_disk_bytes,
-                "files_compressed": st.files_compressed,
-            }));
+            state.plans.push(action_compress_in_place(
+                &slot_path,
+                remaining_bytes,
+                &st,
+                None,
+            ));
         }
     }
     current_meta.bytes = remaining_bytes;
@@ -834,20 +871,7 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
         .or_else(|| store.policy.host_volume.clone());
     let mut candidates = Vec::new();
     let rows = store.inventories()?;
-    let excluded_targets: HashSet<PathBuf> = rows
-        .iter()
-        .filter(|(p, m)| {
-            let slot_name = p.file_name().and_then(|s| s.to_str());
-            m.running
-                || is_slot_quarantined(p)
-                || is_lock_held(&p.join("lease.lock"))
-                || (opts.skip_slot.is_some() && slot_name == opts.skip_slot)
-                || (opts.min_age_days > 0
-                    && !project_missing(&m.project)
-                    && !m.expired(Some(opts.min_age_days)))
-        })
-        .filter_map(|(_, m)| canonical_target_if_plain(&m.target_dir))
-        .collect();
+    let excluded_targets = collect_excluded_targets(&rows, opts.min_age_days, None, opts.skip_slot);
     let final_targets = if opts.in_place && opts.include_target {
         collect_safe_final_target_dirs(
             &root,
@@ -993,15 +1017,12 @@ pub(super) fn pack_slots_unlocked(opts: PackUnlockedOpts<'_>) -> Result<PackUnlo
             )
             && st.files_compressed > 0
         {
-            state.plans.push(json!({
-                "action": "compress_in_place",
-                "scope": "hot",
-                "path": hot_dir.to_string_lossy(),
-                "bytes": st.before_disk_bytes,
-                "disk_before_bytes": st.before_disk_bytes,
-                "disk_after_bytes": st.after_disk_bytes,
-                "files_compressed": st.files_compressed,
-            }));
+            state.plans.push(action_compress_in_place(
+                &hot_dir,
+                st.before_disk_bytes,
+                &st,
+                Some("hot"),
+            ));
         }
     }
     if !(opts.yield_on_demand && any_yielded) {

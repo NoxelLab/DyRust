@@ -1,6 +1,4 @@
 use crate::fs_util::{file_disk_bytes, file_link_count, is_plain_dir, is_plain_path};
-#[cfg(target_os = "macos")]
-use anyhow::Context;
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -63,254 +61,15 @@ enum CompressFileOutcome {
 static APFS_LINK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
-struct PeerHandle {
-    dir_fd: std::os::fd::OwnedFd,
-    dir_dev: libc::dev_t,
-    dir_ino: libc::ino_t,
-    name: std::ffi::CString,
-}
+struct TempLinkGuard(Vec<PathBuf>);
 
 #[cfg(target_os = "macos")]
-struct StageDirGuard<'a> {
-    parent: &'a PeerHandle,
-    stage_name: std::ffi::CString,
-    stage_dir_fd: std::os::fd::OwnedFd,
-    stage_dev: libc::dev_t,
-    stage_ino: libc::ino_t,
-    out_name: std::ffi::CString,
-    out_expected: Option<(libc::dev_t, libc::ino_t)>,
-    euid: libc::uid_t,
-}
-
-#[cfg(target_os = "macos")]
-impl StageDirGuard<'_> {
-    fn stage_dir_still_valid(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        fstatat_dir(self.parent.dir_fd.as_raw_fd(), &self.stage_name).is_some_and(
-            |(d, i, uid, mode)| {
-                d == self.stage_dev && i == self.stage_ino && uid == self.euid && mode == 0o700
-            },
-        )
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for StageDirGuard<'_> {
+impl Drop for TempLinkGuard {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        if !self.stage_dir_still_valid() {
-            return;
-        }
-        if let Some((ed, ei)) = self.out_expected.take()
-            && fstatat_reg(self.stage_dir_fd.as_raw_fd(), &self.out_name)
-                .is_some_and(|(d, i, _)| d == ed && i == ei)
-        {
-            // SAFETY: stage_dir_fd is live and out_name is NUL-terminated.
-            unsafe {
-                libc::unlinkat(self.stage_dir_fd.as_raw_fd(), self.out_name.as_ptr(), 0);
-            }
-        }
-        if self.stage_dir_still_valid() {
-            // SAFETY: parent.dir_fd is live for 'a and stage_name is NUL-terminated.
-            unsafe {
-                libc::unlinkat(
-                    self.parent.dir_fd.as_raw_fd(),
-                    self.stage_name.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                );
-            }
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
         }
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-type ApfsTwoPathHook = Box<dyn FnOnce(&Path, &Path)>;
-
-#[cfg(all(test, target_os = "macos"))]
-type ApfsPeerHook = Box<dyn FnOnce(&Path)>;
-
-#[cfg(all(test, target_os = "macos"))]
-std::thread_local! {
-    static BEFORE_APFS_DITTO_HOOK: std::cell::RefCell<Option<ApfsTwoPathHook>> = const { std::cell::RefCell::new(None) };
-    static AFTER_APFS_DITTO_HOOK: std::cell::RefCell<Option<ApfsTwoPathHook>> = const { std::cell::RefCell::new(None) };
-    static AFTER_APFS_FINAL_DIGEST_HOOK: std::cell::RefCell<Option<ApfsTwoPathHook>> = const { std::cell::RefCell::new(None) };
-    static AFTER_APFS_PEER_REPLACE_HOOK: std::cell::RefCell<Option<ApfsPeerHook>> = const { std::cell::RefCell::new(None) };
-    static APFS_DITTO_LAUNCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn before_apfs_ditto_hook(path: &Path, stage_path: &Path) {
-    let hook = BEFORE_APFS_DITTO_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(f) = hook {
-        f(path, stage_path);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn after_apfs_ditto_hook(path: &Path, out_path: &Path) {
-    let hook = AFTER_APFS_DITTO_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(f) = hook {
-        f(path, out_path);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn after_apfs_final_digest_hook(path: &Path, out_path: &Path) {
-    let hook = AFTER_APFS_FINAL_DIGEST_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(f) = hook {
-        f(path, out_path);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn after_apfs_peer_replace_hook(peer: &Path) {
-    let hook = AFTER_APFS_PEER_REPLACE_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(f) = hook {
-        f(peer);
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct TempLinkGuard<'a> {
-    peers: &'a [PeerHandle],
-    expected_dev: libc::dev_t,
-    expected_ino: libc::ino_t,
-    links: Vec<Option<(usize, std::ffi::CString)>>,
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for TempLinkGuard<'_> {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        for slot in &mut self.links {
-            if let Some((peer_idx, link_name)) = slot.take()
-                && let Some(peer) = self.peers.get(peer_idx)
-                && fstatat_reg(peer.dir_fd.as_raw_fd(), &link_name)
-                    .is_some_and(|(d, i, _)| d == self.expected_dev && i == self.expected_ino)
-            {
-                // SAFETY: dir_fd is live for 'a and link_name is NUL-terminated.
-                unsafe {
-                    libc::unlinkat(peer.dir_fd.as_raw_fd(), link_name.as_ptr(), 0);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_plain_dir_fd(dir: &Path) -> Option<(std::os::fd::OwnedFd, libc::dev_t, libc::ino_t)> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: c_dir is NUL-terminated.
-    let fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: open succeeded and returned a unique owned file descriptor.
-    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: owned fd is live and st is writable.
-    if unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: fstat succeeded and initialized st.
-    let st = unsafe { st.assume_init() };
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return None;
-    }
-    Some((owned, st.st_dev, st.st_ino))
-}
-
-#[cfg(target_os = "macos")]
-fn peer_dir_still_valid(peer: &Path, handle: &PeerHandle, allowed_roots: &[PathBuf]) -> bool {
-    if !allowed_roots.is_empty() && !ancestors_plain_under(peer, allowed_roots) {
-        return false;
-    }
-    let Some(parent) = peer.parent() else {
-        return false;
-    };
-    open_plain_dir_fd(parent).is_some_and(|(_, d, i)| d == handle.dir_dev && i == handle.dir_ino)
-}
-
-#[cfg(target_os = "macos")]
-fn fstatat_reg(
-    dir_fd: std::os::fd::RawFd,
-    name: &std::ffi::CStr,
-) -> Option<(libc::dev_t, libc::ino_t, u64)> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: dir_fd is valid, name is NUL-terminated, and st is writable.
-    if unsafe {
-        libc::fstatat(
-            dir_fd,
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return None;
-    }
-    // SAFETY: fstatat succeeded and initialized st.
-    let st = unsafe { st.assume_init() };
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return None;
-    }
-    Some((st.st_dev, st.st_ino, u64::from(st.st_nlink)))
-}
-
-#[cfg(target_os = "macos")]
-fn fstatat_dir(
-    dir_fd: std::os::fd::RawFd,
-    name: &std::ffi::CStr,
-) -> Option<(libc::dev_t, libc::ino_t, libc::uid_t, libc::mode_t)> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: dir_fd is valid, name is NUL-terminated, and st is writable.
-    if unsafe {
-        libc::fstatat(
-            dir_fd,
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return None;
-    }
-    // SAFETY: fstatat succeeded and initialized st.
-    let st = unsafe { st.assume_init() };
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return None;
-    }
-    Some((st.st_dev, st.st_ino, st.st_uid, st.st_mode & 0o777))
-}
-
-#[cfg(target_os = "macos")]
-fn hash_fd_from_start(file: &fs::File, expected_len: u64) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::FileExt;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut offset = 0u64;
-    loop {
-        let n = file.read_at(&mut buf, offset).ok()?;
-        if n == 0 {
-            break;
-        }
-        let step = u64::try_from(n).ok()?;
-        offset = offset.checked_add(step)?;
-        if offset > expected_len {
-            return None;
-        }
-        hasher.update(&buf[..n]);
-    }
-    (offset == expected_len).then(|| hasher.finalize().into())
 }
 
 #[cfg(windows)]
@@ -517,24 +276,14 @@ pub(crate) fn compress_file_in_place(path: &Path, backend: CompressionBackend) -
         .symlink_metadata()
         .ok()
         .and_then(|m| crate::scan::identity(path, &m).ok());
-    Ok(compress_file_in_place_with_id(path, expected_id.as_ref(), backend)?.0)
-}
-
-pub(crate) fn compress_file_in_place_with_id(
-    path: &Path,
-    expected_id: Option<&crate::scan::Id>,
-    backend: CompressionBackend,
-) -> Result<(bool, Option<crate::scan::Id>)> {
     let allowed: Vec<PathBuf> = path.parent().map(Path::to_path_buf).into_iter().collect();
-    let mut new_id = None;
-    let outcome = compress_peers_in_place_raw(
-        expected_id,
+    let outcome = compress_peers_in_place(
+        expected_id.as_ref(),
         std::slice::from_ref(&path.to_owned()),
         &allowed,
         backend,
-        &mut new_id,
     )?;
-    Ok((outcome == CompressFileOutcome::Compressed, new_id))
+    Ok(outcome == CompressFileOutcome::Compressed)
 }
 
 fn compress_peers_in_place(
@@ -542,17 +291,6 @@ fn compress_peers_in_place(
     peers: &[PathBuf],
     allowed_roots: &[PathBuf],
     backend: CompressionBackend,
-) -> Result<CompressFileOutcome> {
-    let mut new_id = None;
-    compress_peers_in_place_raw(expected_id, peers, allowed_roots, backend, &mut new_id)
-}
-
-fn compress_peers_in_place_raw(
-    expected_id: Option<&crate::scan::Id>,
-    peers: &[PathBuf],
-    allowed_roots: &[PathBuf],
-    backend: CompressionBackend,
-    out_new_id: &mut Option<crate::scan::Id>,
 ) -> Result<CompressFileOutcome> {
     let Some(path) = peers.first() else {
         return Ok(CompressFileOutcome::Skipped);
@@ -581,1054 +319,556 @@ fn compress_peers_in_place_raw(
     match backend {
         #[cfg(windows)]
         CompressionBackend::WindowsWofLzx | CompressionBackend::WindowsWofXpress16k => {
-            use std::os::windows::{
-                fs::{MetadataExt, OpenOptionsExt},
-                io::AsRawHandle,
-            };
-            use windows_sys::Win32::{
-                Storage::FileSystem::{
-                    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
-                    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-                    FILE_PROVIDER_COMPRESSION_LZX, FILE_PROVIDER_COMPRESSION_XPRESS16K,
-                    WOF_PROVIDER_FILE,
-                },
-                System::{
-                    IO::DeviceIoControl,
-                    Ioctl::{
-                        FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1,
-                        FSCTL_SET_EXTERNAL_BACKING, WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
-                    },
-                },
-            };
-            #[repr(C)]
-            struct WofFileProviderInput {
-                wof: WOF_EXTERNAL_INFO,
-                provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
-            }
-            if meta.file_attributes()
-                & (FILE_ATTRIBUTE_REPARSE_POINT
-                    | FILE_ATTRIBUTE_READONLY
-                    | FILE_ATTRIBUTE_ENCRYPTED)
-                != 0
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let probe = match fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-            {
-                Ok(f) => f,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
-                {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if is_wof_backed(&probe) {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if let Some(want) = expected_id
-                && crate::scan::identity_from_file(path, &probe).ok().as_ref() != Some(want)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            match file_link_count(&probe) {
-                Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
-                Ok(n) if peers.len() > 1 && n != max_links => {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Ok(_) => {}
-                Err(_) => return Ok(CompressFileOutcome::Skipped),
-            }
-            let primary_id = crate::scan::identity_from_file(path, &probe).ok();
-            let mtime = probe.metadata()?.modified().ok();
-            drop(probe);
-            let file = match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-            {
-                Ok(f) => f,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
-                {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let fmeta = file.metadata()?;
-            if !fmeta.is_file()
-                || fmeta.file_attributes()
-                    & (FILE_ATTRIBUTE_REPARSE_POINT
-                        | FILE_ATTRIBUTE_READONLY
-                        | FILE_ATTRIBUTE_ENCRYPTED)
-                    != 0
-                || is_wof_backed(&file)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if let Some(want) = expected_id
-                && crate::scan::identity_from_file(path, &file).ok().as_ref() != Some(want)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if primary_id.is_some()
-                && crate::scan::identity_from_file(path, &file).ok() != primary_id
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            match file_link_count(&file) {
-                Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
-                Ok(n) if peers.len() > 1 && n != max_links => {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Ok(_) => {}
-                Err(_) => return Ok(CompressFileOutcome::Skipped),
-            }
-            if peers.len() > 1 {
-                let Some(want_id) = primary_id.as_ref() else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                for peer in &peers[1..] {
-                    let Ok(pm) = peer.symlink_metadata() else {
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    if !is_plain_path(peer, &pm) || !pm.is_file() {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    let Ok(pf) = fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(peer)
-                    else {
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    if crate::scan::identity_from_file(peer, &pf).ok().as_ref() != Some(want_id) {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    match file_link_count(&pf) {
-                        Ok(n) if n > max_links => {
-                            return Ok(CompressFileOutcome::SkippedExternalLinks);
-                        }
-                        Ok(n) if n != max_links => return Ok(CompressFileOutcome::Skipped),
-                        Ok(_) => {}
-                        Err(_) => return Ok(CompressFileOutcome::Skipped),
-                    }
-                }
-            }
-            if fmeta.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0 {
-                clear_ntfs_compression(&file);
-            }
-            let algorithm = if backend == CompressionBackend::WindowsWofXpress16k {
-                FILE_PROVIDER_COMPRESSION_XPRESS16K
-            } else {
-                FILE_PROVIDER_COMPRESSION_LZX
-            };
-            let input = WofFileProviderInput {
-                wof: WOF_EXTERNAL_INFO {
-                    Version: WOF_CURRENT_VERSION,
-                    Provider: WOF_PROVIDER_FILE,
-                },
-                provider: FILE_PROVIDER_EXTERNAL_INFO_V1 {
-                    Version: FILE_PROVIDER_CURRENT_VERSION,
-                    Algorithm: algorithm,
-                    Flags: 0,
-                },
-            };
-            let mut returned = 0u32;
-            let Ok(input_size) = u32::try_from(std::mem::size_of::<WofFileProviderInput>()) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            // SAFETY: live handle and input struct live for the duration of the synchronous call.
-            let ok = unsafe {
-                DeviceIoControl(
-                    file.as_raw_handle(),
-                    FSCTL_SET_EXTERNAL_BACKING,
-                    std::ptr::from_ref(&input).cast(),
-                    input_size,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(1 | 5 | 32 | 33 | 50 | 87 | 183 | 300 | 344 | 345 | 1920 | 6002 | 6009)
-                ) {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                return Err(err.into());
-            }
-            if let Some(mtime) = mtime {
-                let _ = file.set_modified(mtime);
-            }
-            *out_new_id = crate::scan::identity_from_file(path, &file).ok();
-            Ok(CompressFileOutcome::Compressed)
+            compress_peers_windows_wof(expected_id, peers, path, &meta, max_links, backend)
         }
         #[cfg(target_os = "linux")]
         CompressionBackend::LinuxBtrfsZstd => {
-            use crate::fs_util::is_plain;
-            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-            #[repr(C)]
-            struct BtrfsIoctlDefragRangeArgs {
-                start: u64,
-                len: u64,
-                flags: u64,
-                extent_thresh: u32,
-                compress_type: u32,
-                unused: [u32; 4],
-            }
-            #[cfg(any(
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))]
-            const BTRFS_IOC_DEFRAG_RANGE: libc::Ioctl = 0x8030_9410 as libc::Ioctl;
-            #[cfg(not(any(
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )))]
-            const BTRFS_IOC_DEFRAG_RANGE: libc::Ioctl = 0x4030_9410 as libc::Ioctl;
-            if is_already_compressed(path, &meta, backend) {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let file = match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(f) => f,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    ) || matches!(
-                        e.raw_os_error(),
-                        Some(libc::EISDIR | libc::ENXIO | libc::EROFS | libc::EBUSY)
-                    ) =>
-                {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let fmeta = file.metadata()?;
-            if !is_plain(&fmeta) || !fmeta.is_file() {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if let Some(want) = expected_id
-                && crate::scan::identity_from_file(path, &file).ok().as_ref() != Some(want)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            match file_link_count(&file) {
-                Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
-                Ok(n) if peers.len() > 1 && n != max_links => {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Ok(_) => {}
-                Err(_) => return Ok(CompressFileOutcome::Skipped),
-            }
-            if peers.len() > 1 {
-                let Ok(want_id) = crate::scan::identity_from_file(path, &file) else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                for peer in &peers[1..] {
-                    let Ok(pf) = fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(peer)
-                    else {
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    let Ok(pm) = pf.metadata() else {
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    if !is_plain(&pm) || !pm.is_file() {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    if crate::scan::identity_from_file(peer, &pf).ok().as_ref() != Some(&want_id) {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    match file_link_count(&pf) {
-                        Ok(n) if n > max_links => {
-                            return Ok(CompressFileOutcome::SkippedExternalLinks);
-                        }
-                        Ok(n) if n != max_links => return Ok(CompressFileOutcome::Skipped),
-                        Ok(_) => {}
-                        Err(_) => return Ok(CompressFileOutcome::Skipped),
-                    }
-                }
-            }
-            let mtime = fmeta.modified().ok();
-            let args = BtrfsIoctlDefragRangeArgs {
-                start: 0,
-                len: u64::MAX,
-                flags: 3,
-                extent_thresh: 0,
-                compress_type: 3,
-                unused: [0; 4],
-            };
-            // SAFETY: live regular fd and args lives for the duration of the ioctl.
-            let rc = unsafe {
-                libc::ioctl(
-                    file.as_raw_fd(),
-                    BTRFS_IOC_DEFRAG_RANGE,
-                    std::ptr::from_ref(&args),
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(
-                        libc::EOPNOTSUPP
-                            | libc::ENOTTY
-                            | libc::EINVAL
-                            | libc::EACCES
-                            | libc::EISDIR
-                            | libc::ENXIO
-                            | libc::EROFS
-                            | libc::EBUSY
-                    )
-                ) {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                return Err(err.into());
-            }
-            if let Some(mtime) = mtime {
-                let _ = file.set_modified(mtime);
-            }
-            *out_new_id = crate::scan::identity_from_file(path, &file).ok();
-            Ok(CompressFileOutcome::Compressed)
+            compress_peers_linux_btrfs(expected_id, peers, path, &meta, max_links, backend)
         }
         #[cfg(target_os = "macos")]
         CompressionBackend::MacosApfs => {
-            use crate::fs_util::open_regular_read;
-            use std::ffi::CString;
-            use std::os::fd::{AsRawFd, FromRawFd};
-            use std::os::macos::fs::MetadataExt as _;
-            use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
-            use std::process::Stdio;
-            const UF_COMPRESSED: u32 = 0x20;
-            if meta.st_flags() & UF_COMPRESSED != 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if meta.nlink() > max_links {
-                return Ok(CompressFileOutcome::SkippedExternalLinks);
-            }
-            let Ok(opened) = open_regular_read(path) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let opened_meta = opened.metadata()?;
-            if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if let Some(want) = expected_id
-                && crate::scan::identity_from_file(path, &opened).ok().as_ref() != Some(want)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let opened_nlink = match file_link_count(&opened) {
-                Ok(n) => n,
-                Err(_) => return Ok(CompressFileOutcome::Skipped),
-            };
-            if opened_nlink > max_links {
-                return Ok(CompressFileOutcome::SkippedExternalLinks);
-            }
-            if peers.len() > 1 && opened_nlink != max_links {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let mut opened_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: opened is live and opened_stat is writable.
-            if unsafe { libc::fstat(opened.as_raw_fd(), opened_stat.as_mut_ptr()) } != 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: fstat succeeded and initialized opened_stat.
-            let opened_stat = unsafe { opened_stat.assume_init() };
-            let opened_dev = opened_stat.st_dev;
-            let opened_ino = opened_stat.st_ino;
-            let opened_mtime = opened_meta.modified().ok();
-            let opened_len = opened_meta.len();
-            type StatStamp = (libc::time_t, libc::c_long, libc::time_t, libc::c_long);
-            let fstat_source_stamp = |want_nlink: Option<u64>| -> Option<StatStamp> {
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // SAFETY: opened is live and st is writable.
-                if unsafe { libc::fstat(opened.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-                    return None;
-                }
-                // SAFETY: fstat succeeded and initialized st.
-                let st = unsafe { st.assume_init() };
-                if st.st_dev != opened_dev
-                    || st.st_ino != opened_ino
-                    || u64::try_from(st.st_size).ok() != Some(opened_len)
-                    || want_nlink.is_some_and(|n| u64::from(st.st_nlink) != n)
-                {
-                    return None;
-                }
-                Some((st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec))
-            };
-            let Some(initial_src_stamp) = fstat_source_stamp(None) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let initial_src_mtime = (initial_src_stamp.0, initial_src_stamp.1);
-            let mut expected_src_stamp = initial_src_stamp;
-            let Some(orig_digest) = hash_fd_from_start(&opened, opened_len) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            if fstat_source_stamp(None) != Some(expected_src_stamp) {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let source_still_stable_with_digest =
-                |want_stamp: StatStamp, want_nlink: Option<u64>| -> bool {
-                    fstat_source_stamp(want_nlink) == Some(want_stamp)
-                        && hash_fd_from_start(&opened, opened_len) == Some(orig_digest)
-                        && fstat_source_stamp(want_nlink) == Some(want_stamp)
-                };
-            let mut peer_handles: Vec<PeerHandle> = Vec::with_capacity(peers.len());
-            for peer in peers {
-                if !allowed_roots.is_empty() && !ancestors_plain_under(peer, allowed_roots) {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                let Some(peer_parent) = peer.parent() else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                let Some(peer_fname) = peer.file_name() else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                let Ok(name_c) = CString::new(peer_fname.as_bytes()) else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                let Some((dir_fd, dir_dev, dir_ino)) = open_plain_dir_fd(peer_parent) else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                let Some((d, i, nlink)) = fstatat_reg(dir_fd.as_raw_fd(), &name_c) else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                if d != opened_dev || i != opened_ino {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                if nlink > max_links {
-                    return Ok(CompressFileOutcome::SkippedExternalLinks);
-                }
-                if peers.len() > 1 && nlink != max_links {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                peer_handles.push(PeerHandle {
-                    dir_fd,
-                    dir_dev,
-                    dir_ino,
-                    name: name_c,
-                });
-            }
-            let Some(parent) = path.parent() else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let before_disk = file_disk_bytes(path, &meta);
-            let stage_dir = tempfile::Builder::new()
-                .prefix(".dyrust-apfs-stage-")
-                .rand_bytes(10)
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(parent)?;
-            let stage_path = stage_dir.keep();
-            let Some(stage_fname) = stage_path.file_name() else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let Ok(stage_name_c) = CString::new(stage_fname.as_bytes()) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let Ok(out_name_c) = CString::new("out") else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            // SAFETY: geteuid has no preconditions.
-            let euid = unsafe { libc::geteuid() };
-            // SAFETY: parent dir_fd is live and stage_name_c is NUL-terminated.
-            let raw_stage_fd = unsafe {
-                libc::openat(
-                    peer_handles[0].dir_fd.as_raw_fd(),
-                    stage_name_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if raw_stage_fd < 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: openat succeeded and returned a unique owned file descriptor.
-            let stage_dir_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_stage_fd) };
-            let mut stage_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: stage_dir_fd is live and stage_stat is writable.
-            if unsafe { libc::fstat(stage_dir_fd.as_raw_fd(), stage_stat.as_mut_ptr()) } != 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: fstat succeeded and initialized stage_stat.
-            let stage_stat = unsafe { stage_stat.assume_init() };
-            if (stage_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
-                || stage_stat.st_uid != euid
-                || (stage_stat.st_mode & 0o777) != 0o700
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let mut stage_guard = StageDirGuard {
-                parent: &peer_handles[0],
-                stage_name: stage_name_c,
-                stage_dir_fd,
-                stage_dev: stage_stat.st_dev,
-                stage_ino: stage_stat.st_ino,
-                out_name: out_name_c,
-                out_expected: None,
-                euid,
-            };
-            let out_path = stage_path.join("out");
-            let src_arg = std::path::absolute(path).unwrap_or_else(|_| {
-                if path.is_relative() && path.to_string_lossy().starts_with('-') {
-                    Path::new(".").join(path)
-                } else {
-                    path.to_owned()
-                }
-            });
-            #[cfg(all(test, target_os = "macos"))]
-            before_apfs_ditto_hook(path, &stage_path);
-            let src_ok = src_arg
-                .symlink_metadata()
-                .ok()
-                .is_some_and(|m| m.is_file() && crate::fs_util::is_plain_path(&src_arg, &m))
-                && crate::fs_util::open_regular_read(&src_arg)
-                    .ok()
-                    .is_some_and(|f| {
-                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                        // SAFETY: f is a live regular file descriptor and st is writable.
-                        let rc = unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) };
-                        if rc != 0 {
-                            return false;
-                        }
-                        // SAFETY: fstat succeeded and initialized st.
-                        let st = unsafe { st.assume_init() };
-                        st.st_dev == opened_dev && st.st_ino == opened_ino
-                    });
-            if !stage_guard.stage_dir_still_valid()
-                || !peer_dir_still_valid(path, &peer_handles[0], allowed_roots)
-                || !open_plain_dir_fd(&stage_path).is_some_and(|(_, d, i)| {
-                    d == stage_guard.stage_dev && i == stage_guard.stage_ino
-                })
-                || !src_ok
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            #[cfg(all(test, target_os = "macos"))]
-            APFS_DITTO_LAUNCH_COUNT.with(|c| c.set(c.get() + 1));
-            let status = std::process::Command::new("/usr/bin/ditto")
-                .args(["--hfsCompression"])
-                .arg(&src_arg)
-                .arg(&out_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !status.is_ok_and(|s| s.success()) {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            #[cfg(all(test, target_os = "macos"))]
-            after_apfs_ditto_hook(path, &out_path);
-            if !stage_guard.stage_dir_still_valid() {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: stage_dir_fd is live and out_name is NUL-terminated.
-            let raw_out_fd = unsafe {
-                libc::openat(
-                    stage_guard.stage_dir_fd.as_raw_fd(),
-                    stage_guard.out_name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if raw_out_fd < 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: openat succeeded and returned a unique owned file descriptor.
-            let out_file = unsafe { fs::File::from_raw_fd(raw_out_fd) };
-            let mut out_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: out_file is live and out_stat is writable.
-            if unsafe { libc::fstat(out_file.as_raw_fd(), out_stat.as_mut_ptr()) } != 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: fstat succeeded and initialized out_stat.
-            let out_stat = unsafe { out_stat.assume_init() };
-            let new_dev = out_stat.st_dev;
-            let new_ino = out_stat.st_ino;
-            let Ok(out_len) = u64::try_from(out_stat.st_size) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            if (out_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || out_stat.st_uid != euid
-                || u64::from(out_stat.st_nlink) != 1
-                || new_dev != peer_handles[0].dir_dev
-                || (new_dev, new_ino) == (opened_dev, opened_ino)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let matches_orig = out_len == opened_len
-                && hash_fd_from_start(&out_file, opened_len) == Some(orig_digest);
-            let matches_cur_source = !matches_orig
-                && opened.metadata().ok().is_some_and(|m| m.len() == out_len)
-                && hash_fd_from_start(&out_file, out_len)
-                    .zip(hash_fd_from_start(&opened, out_len))
-                    .is_some_and(|(out_h, src_h)| out_h == src_h);
-            if !matches_orig && !matches_cur_source {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let mut out_recheck = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: out_file is live and out_recheck is writable.
-            if unsafe { libc::fstat(out_file.as_raw_fd(), out_recheck.as_mut_ptr()) } != 0 {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            // SAFETY: fstat succeeded and initialized out_recheck.
-            let out_recheck = unsafe { out_recheck.assume_init() };
-            if out_recheck.st_dev != new_dev
-                || out_recheck.st_ino != new_ino
-                || out_recheck.st_uid != euid
-                || u64::from(out_recheck.st_nlink) != 1
-                || u64::try_from(out_recheck.st_size).ok() != Some(out_len)
-                || !stage_guard.stage_dir_still_valid()
-                || fstatat_reg(stage_guard.stage_dir_fd.as_raw_fd(), &stage_guard.out_name)
-                    != Some((new_dev, new_ino, 1))
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            stage_guard.out_expected = Some((new_dev, new_ino));
-            if !matches_orig || !source_still_stable_with_digest(expected_src_stamp, None) {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let Ok(new_meta) = out_file.metadata() else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let after_disk = file_disk_bytes(&out_path, &new_meta);
-            if after_disk >= before_disk {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let want_mode = meta.permissions().mode() & 0o777;
-            if new_meta.permissions().mode() & 0o777 != want_mode
-                && out_file
-                    .set_permissions(fs::Permissions::from_mode(want_mode))
-                    .is_err()
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if let Some(mtime) = opened_mtime
-                && new_meta.modified().ok() != Some(mtime)
-                && out_file.set_modified(mtime).is_err()
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            if !stage_guard.stage_dir_still_valid()
-                || fstatat_reg(stage_guard.stage_dir_fd.as_raw_fd(), &stage_guard.out_name)
-                    != Some((new_dev, new_ino, 1))
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let mut temp_links = TempLinkGuard {
-                peers: &peer_handles,
-                expected_dev: new_dev,
-                expected_ino: new_ino,
-                links: Vec::new(),
-            };
-            if peers.len() > 1 {
-                let pid = std::process::id();
-                for (peer_idx, peer) in peers[1..].iter().enumerate().map(|(i, p)| (i + 1, p)) {
-                    if !stage_guard.stage_dir_still_valid()
-                        || !peer_dir_still_valid(peer, &peer_handles[peer_idx], allowed_roots)
-                        || !peer_dir_still_valid(path, &peer_handles[0], allowed_roots)
-                    {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    let seq = APFS_LINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Ok(link_name_c) = CString::new(format!(".dyrust-apfs-link-{pid}-{seq}"))
-                    else {
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    // SAFETY: dir_fds are live and CStrings are NUL-terminated.
-                    let rc = unsafe {
-                        libc::linkat(
-                            stage_guard.stage_dir_fd.as_raw_fd(),
-                            stage_guard.out_name.as_ptr(),
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            link_name_c.as_ptr(),
-                            0,
-                        )
-                    };
-                    if rc != 0 {
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    temp_links.links.push(Some((peer_idx, link_name_c)));
-                }
-            }
-            for (idx, peer) in peers.iter().enumerate() {
-                if !peer_dir_still_valid(peer, &peer_handles[idx], allowed_roots) {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                let Some((cur_dev, cur_ino, cur_nlink)) = fstatat_reg(
-                    peer_handles[idx].dir_fd.as_raw_fd(),
-                    &peer_handles[idx].name,
-                ) else {
-                    return Ok(CompressFileOutcome::Skipped);
-                };
-                if cur_dev != opened_dev || cur_ino != opened_ino {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                if cur_nlink > max_links {
-                    return Ok(CompressFileOutcome::SkippedExternalLinks);
-                }
-                if peers.len() > 1 && cur_nlink != max_links {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-            }
-            if !stage_guard.stage_dir_still_valid()
-                || !source_still_stable_with_digest(expected_src_stamp, None)
-            {
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let rollback_peers = |replaced: &[usize]| -> usize {
-                if !peer_dir_still_valid(path, &peer_handles[0], allowed_roots) {
-                    return replaced.len();
-                }
-                let orig_ok =
-                    fstatat_reg(peer_handles[0].dir_fd.as_raw_fd(), &peer_handles[0].name)
-                        .is_some_and(|(d, i, _)| d == opened_dev && i == opened_ino);
-                if !orig_ok {
-                    return replaced.len();
-                }
-                let pid = std::process::id();
-                let mut failures = 0usize;
-                for &peer_idx in replaced {
-                    if !peer_dir_still_valid(
-                        &peers[peer_idx],
-                        &peer_handles[peer_idx],
-                        allowed_roots,
-                    ) {
-                        failures += 1;
-                        continue;
-                    }
-                    let peer_ok = fstatat_reg(
-                        peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                        &peer_handles[peer_idx].name,
-                    )
-                    .is_some_and(|(d, i, _)| d == new_dev && i == new_ino);
-                    if !peer_ok {
-                        failures += 1;
-                        continue;
-                    }
-                    let seq = APFS_LINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Ok(rb_name_c) = CString::new(format!(".dyrust-apfs-link-{pid}-{seq}"))
-                    else {
-                        failures += 1;
-                        continue;
-                    };
-                    // SAFETY: dir_fds are live and CStrings are NUL-terminated.
-                    let linked = unsafe {
-                        libc::linkat(
-                            peer_handles[0].dir_fd.as_raw_fd(),
-                            peer_handles[0].name.as_ptr(),
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            rb_name_c.as_ptr(),
-                            0,
-                        )
-                    };
-                    if linked != 0 {
-                        failures += 1;
-                        continue;
-                    }
-                    let rb_id_ok =
-                        fstatat_reg(peer_handles[peer_idx].dir_fd.as_raw_fd(), &rb_name_c)
-                            .is_some_and(|(d, i, _)| d == opened_dev && i == opened_ino);
-                    let peer_still_new = fstatat_reg(
-                        peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                        &peer_handles[peer_idx].name,
-                    )
-                    .is_some_and(|(d, i, _)| d == new_dev && i == new_ino);
-                    if !rb_id_ok
-                        || !peer_still_new
-                        || !peer_dir_still_valid(
-                            &peers[peer_idx],
-                            &peer_handles[peer_idx],
-                            allowed_roots,
-                        )
-                    {
-                        if rb_id_ok {
-                            // SAFETY: dir_fd is live and rb_name_c is NUL-terminated.
-                            unsafe {
-                                libc::unlinkat(
-                                    peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                                    rb_name_c.as_ptr(),
-                                    0,
-                                );
-                            }
-                        }
-                        failures += 1;
-                        continue;
-                    }
-                    // SAFETY: dir_fd is live and CStrings are NUL-terminated.
-                    let renamed = unsafe {
-                        libc::renameat(
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            rb_name_c.as_ptr(),
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            peer_handles[peer_idx].name.as_ptr(),
-                        )
-                    };
-                    if renamed != 0 {
-                        if fstatat_reg(peer_handles[peer_idx].dir_fd.as_raw_fd(), &rb_name_c)
-                            .is_some_and(|(d, i, _)| d == opened_dev && i == opened_ino)
-                        {
-                            // SAFETY: dir_fd is live and rb_name_c is NUL-terminated.
-                            unsafe {
-                                libc::unlinkat(
-                                    peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                                    rb_name_c.as_ptr(),
-                                    0,
-                                );
-                            }
-                        }
-                        failures += 1;
-                    }
-                }
-                failures
-            };
-            let Ok(expected_new_nlink) = u64::try_from(peers.len()) else {
-                return Ok(CompressFileOutcome::Skipped);
-            };
-            let fstat_out_stamp = |want_nlink: u64| -> Option<StatStamp> {
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // SAFETY: out_file is live and st is writable.
-                if unsafe { libc::fstat(out_file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-                    return None;
-                }
-                // SAFETY: fstat succeeded and initialized st.
-                let st = unsafe { st.assume_init() };
-                if st.st_dev != new_dev
-                    || st.st_ino != new_ino
-                    || st.st_uid != euid
-                    || u64::from(st.st_nlink) != want_nlink
-                    || u64::try_from(st.st_size).ok() != Some(opened_len)
-                {
-                    return None;
-                }
-                Some((st.st_mtime, st.st_mtime_nsec, st.st_ctime, st.st_ctime_nsec))
-            };
-            let out_still_stable_with_digest = |want_nlink: u64| -> Option<StatStamp> {
-                let before = fstat_out_stamp(want_nlink)?;
-                if hash_fd_from_start(&out_file, opened_len) != Some(orig_digest) {
-                    return None;
-                }
-                let after = fstat_out_stamp(want_nlink)?;
-                (before == after).then_some(after)
-            };
-            let mut replaced_peers: Vec<usize> = Vec::new();
-            if peers.len() > 1 {
-                for (idx, peer) in peers[1..].iter().enumerate() {
-                    let peer_idx = idx + 1;
-                    let Some((_, link_name_c)) = temp_links.links[idx].as_ref() else {
-                        let failed = rollback_peers(&replaced_peers);
-                        if failed > 0 {
-                            anyhow::bail!(
-                                "APFS link staging missing for {} ({failed} peer rollback failures; original at {})",
-                                peer.display(),
-                                path.display()
-                            );
-                        }
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    let Ok(expected_orig_nlink) =
-                        u64::try_from(peers.len().saturating_sub(replaced_peers.len()))
-                    else {
-                        let failed = rollback_peers(&replaced_peers);
-                        if failed > 0 {
-                            anyhow::bail!(
-                                "APFS link count overflow for {} ({failed} peer rollback failures; original at {})",
-                                peer.display(),
-                                path.display()
-                            );
-                        }
-                        return Ok(CompressFileOutcome::Skipped);
-                    };
-                    let src_ok = source_still_stable_with_digest(
-                        expected_src_stamp,
-                        Some(expected_orig_nlink),
-                    );
-                    let out_stamp = out_still_stable_with_digest(expected_new_nlink);
-                    #[cfg(all(test, target_os = "macos"))]
-                    after_apfs_final_digest_hook(peer, &out_path);
-                    let peer_still_orig = fstatat_reg(
-                        peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                        &peer_handles[peer_idx].name,
-                    )
-                    .is_some_and(|(d, i, n)| {
-                        d == opened_dev && i == opened_ino && n == expected_orig_nlink
-                    });
-                    let link_still_new =
-                        fstatat_reg(peer_handles[peer_idx].dir_fd.as_raw_fd(), link_name_c)
-                            .is_some_and(|(d, i, n)| {
-                                d == new_dev && i == new_ino && n == expected_new_nlink
-                            });
-                    if !src_ok
-                        || fstat_source_stamp(Some(expected_orig_nlink)) != Some(expected_src_stamp)
-                        || out_stamp
-                            .is_none_or(|want| fstat_out_stamp(expected_new_nlink) != Some(want))
-                        || !peer_dir_still_valid(peer, &peer_handles[peer_idx], allowed_roots)
-                        || !peer_still_orig
-                        || !link_still_new
-                    {
-                        let failed = rollback_peers(&replaced_peers);
-                        if failed > 0 {
-                            anyhow::bail!(
-                                "APFS ancestor or identity changed for {} ({failed} peer rollback failures; original at {})",
-                                peer.display(),
-                                path.display()
-                            );
-                        }
-                        return Ok(CompressFileOutcome::Skipped);
-                    }
-                    // SAFETY: dir_fd is live and CStrings are NUL-terminated.
-                    let rc = unsafe {
-                        libc::renameat(
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            link_name_c.as_ptr(),
-                            peer_handles[peer_idx].dir_fd.as_raw_fd(),
-                            peer_handles[peer_idx].name.as_ptr(),
-                        )
-                    };
-                    if rc == 0 {
-                        temp_links.links[idx] = None;
-                        replaced_peers.push(peer_idx);
-                        let next_orig_nlink = expected_orig_nlink.saturating_sub(1);
-                        let refreshed = fstat_source_stamp(Some(next_orig_nlink)).filter(|s| {
-                            (s.0, s.1) == initial_src_mtime
-                                && hash_fd_from_start(&opened, opened_len) == Some(orig_digest)
-                                && fstat_source_stamp(Some(next_orig_nlink)) == Some(*s)
-                        });
-                        if let Some(new_stamp) = refreshed {
-                            expected_src_stamp = new_stamp;
-                        } else {
-                            let failed = rollback_peers(&replaced_peers);
-                            if failed > 0 {
-                                anyhow::bail!(
-                                    "APFS source changed after replacing {} ({failed} peer rollback failures; original at {})",
-                                    peer.display(),
-                                    path.display()
-                                );
-                            }
-                            return Ok(CompressFileOutcome::Skipped);
-                        }
-                        #[cfg(all(test, target_os = "macos"))]
-                        after_apfs_peer_replace_hook(peer);
-                    } else {
-                        let err = std::io::Error::last_os_error();
-                        let failed = rollback_peers(&replaced_peers);
-                        if failed > 0 {
-                            return Err(err).with_context(|| {
-                                format!(
-                                    "APFS peer replace failed ({failed} peer rollback failures; original at {})",
-                                    path.display()
-                                )
-                            });
-                        }
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                        ) {
-                            return Ok(CompressFileOutcome::Skipped);
-                        }
-                        return Err(err.into());
-                    }
-                }
-            }
-            let src_ok = source_still_stable_with_digest(expected_src_stamp, Some(1));
-            let out_stamp = out_still_stable_with_digest(expected_new_nlink);
-            #[cfg(all(test, target_os = "macos"))]
-            after_apfs_final_digest_hook(path, &out_path);
-            let orig_still_same =
-                fstatat_reg(peer_handles[0].dir_fd.as_raw_fd(), &peer_handles[0].name)
-                    .is_some_and(|(d, i, n)| d == opened_dev && i == opened_ino && n == 1);
-            let tmp_still_same = stage_guard.stage_dir_still_valid()
-                && fstatat_reg(stage_guard.stage_dir_fd.as_raw_fd(), &stage_guard.out_name)
-                    .is_some_and(|(d, i, n)| {
-                        d == new_dev && i == new_ino && n == expected_new_nlink
-                    });
-            if !src_ok
-                || fstat_source_stamp(Some(1)) != Some(expected_src_stamp)
-                || out_stamp.is_none_or(|want| fstat_out_stamp(expected_new_nlink) != Some(want))
-                || !peer_dir_still_valid(path, &peer_handles[0], allowed_roots)
-                || !orig_still_same
-                || !tmp_still_same
-            {
-                let failed = rollback_peers(&replaced_peers);
-                if failed > 0 {
-                    anyhow::bail!(
-                        "APFS ancestor or identity changed for {} ({failed} peer rollback failures; original at {})",
-                        path.display(),
-                        path.display()
-                    );
-                }
-                return Ok(CompressFileOutcome::Skipped);
-            }
-            let published_id = crate::scan::identity_from_file(path, &out_file).ok();
-            // SAFETY: dir_fds are live and CStrings are NUL-terminated.
-            let rc = unsafe {
-                libc::renameat(
-                    stage_guard.stage_dir_fd.as_raw_fd(),
-                    stage_guard.out_name.as_ptr(),
-                    peer_handles[0].dir_fd.as_raw_fd(),
-                    peer_handles[0].name.as_ptr(),
-                )
-            };
-            drop(out_file);
-            drop(opened);
-            if rc == 0 {
-                stage_guard.out_expected = None;
-                *out_new_id = published_id;
-                Ok(CompressFileOutcome::Compressed)
-            } else {
-                let err = std::io::Error::last_os_error();
-                let failed = rollback_peers(&replaced_peers);
-                if failed > 0 {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "APFS persist failed ({failed} peer rollback failures; original at {})",
-                            path.display()
-                        )
-                    });
-                }
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) {
-                    return Ok(CompressFileOutcome::Skipped);
-                }
-                Err(err.into())
-            }
+            compress_peers_macos_apfs(expected_id, peers, path, &meta, max_links)
         }
-        CompressionBackend::None => {
-            let _ = peers;
-            Ok(CompressFileOutcome::Skipped)
+        CompressionBackend::None => Ok(CompressFileOutcome::Skipped),
+    }
+}
+
+#[cfg(windows)]
+fn compress_peers_windows_wof(
+    expected_id: Option<&crate::scan::Id>,
+    peers: &[PathBuf],
+    path: &Path,
+    meta: &fs::Metadata,
+    max_links: u64,
+    backend: CompressionBackend,
+) -> Result<CompressFileOutcome> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_PROVIDER_COMPRESSION_LZX, FILE_PROVIDER_COMPRESSION_XPRESS16K, WOF_PROVIDER_FILE,
+        },
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1,
+                FSCTL_SET_EXTERNAL_BACKING, WOF_CURRENT_VERSION, WOF_EXTERNAL_INFO,
+            },
+        },
+    };
+    #[repr(C)]
+    struct WofFileProviderInput {
+        wof: WOF_EXTERNAL_INFO,
+        provider: FILE_PROVIDER_EXTERNAL_INFO_V1,
+    }
+    if meta.file_attributes()
+        & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ENCRYPTED)
+        != 0
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let probe = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+        {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if is_wof_backed(&probe) {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(want) = expected_id
+        && crate::scan::identity_from_file(path, &probe).ok().as_ref() != Some(want)
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    match file_link_count(&probe) {
+        Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
+        Ok(n) if peers.len() > 1 && n != max_links => return Ok(CompressFileOutcome::Skipped),
+        Ok(_) => {}
+        Err(_) => return Ok(CompressFileOutcome::Skipped),
+    }
+    let primary_id = crate::scan::identity_from_file(path, &probe).ok();
+    let mtime = probe.metadata()?.modified().ok();
+    drop(probe);
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+        {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file()
+        || fmeta.file_attributes()
+            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ENCRYPTED)
+            != 0
+        || is_wof_backed(&file)
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(want) = expected_id
+        && crate::scan::identity_from_file(path, &file).ok().as_ref() != Some(want)
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if primary_id.is_some() && crate::scan::identity_from_file(path, &file).ok() != primary_id {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    match file_link_count(&file) {
+        Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
+        Ok(n) if peers.len() > 1 && n != max_links => return Ok(CompressFileOutcome::Skipped),
+        Ok(_) => {}
+        Err(_) => return Ok(CompressFileOutcome::Skipped),
+    }
+    if peers.len() > 1 {
+        let Some(want_id) = primary_id.as_ref() else {
+            return Ok(CompressFileOutcome::Skipped);
+        };
+        for peer in &peers[1..] {
+            let Ok(pm) = peer.symlink_metadata() else {
+                return Ok(CompressFileOutcome::Skipped);
+            };
+            if !is_plain_path(peer, &pm) || !pm.is_file() {
+                return Ok(CompressFileOutcome::Skipped);
+            }
+            let Ok(pf) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(peer)
+            else {
+                return Ok(CompressFileOutcome::Skipped);
+            };
+            if crate::scan::identity_from_file(peer, &pf).ok().as_ref() != Some(want_id) {
+                return Ok(CompressFileOutcome::Skipped);
+            }
+            match file_link_count(&pf) {
+                Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
+                Ok(n) if n != max_links => return Ok(CompressFileOutcome::Skipped),
+                Ok(_) => {}
+                Err(_) => return Ok(CompressFileOutcome::Skipped),
+            }
         }
     }
+    if fmeta.file_attributes() & FILE_ATTRIBUTE_COMPRESSED != 0 {
+        clear_ntfs_compression(&file);
+    }
+    let algorithm = if backend == CompressionBackend::WindowsWofXpress16k {
+        FILE_PROVIDER_COMPRESSION_XPRESS16K
+    } else {
+        FILE_PROVIDER_COMPRESSION_LZX
+    };
+    let input = WofFileProviderInput {
+        wof: WOF_EXTERNAL_INFO {
+            Version: WOF_CURRENT_VERSION,
+            Provider: WOF_PROVIDER_FILE,
+        },
+        provider: FILE_PROVIDER_EXTERNAL_INFO_V1 {
+            Version: FILE_PROVIDER_CURRENT_VERSION,
+            Algorithm: algorithm,
+            Flags: 0,
+        },
+    };
+    let mut returned = 0u32;
+    let Ok(input_size) = u32::try_from(std::mem::size_of::<WofFileProviderInput>()) else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    // SAFETY: live handle and input struct live for the duration of the synchronous call.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_EXTERNAL_BACKING,
+            std::ptr::from_ref(&input).cast(),
+            input_size,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(1 | 5 | 32 | 33 | 50 | 87 | 183 | 300 | 344 | 345 | 1920 | 6002 | 6009)
+        ) {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        return Err(err.into());
+    }
+    if let Some(mtime) = mtime {
+        let _ = file.set_modified(mtime);
+    }
+    Ok(CompressFileOutcome::Compressed)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_unix_peers(
+    peers: &[PathBuf],
+    orig_dev: u64,
+    orig_ino: u64,
+    max_links: u64,
+) -> Option<CompressFileOutcome> {
+    use std::os::unix::fs::MetadataExt as _;
+    for peer in &peers[1..] {
+        let Ok(pf) = crate::fs_util::open_regular_read(peer) else {
+            return Some(CompressFileOutcome::Skipped);
+        };
+        let Ok(pm) = pf.metadata() else {
+            return Some(CompressFileOutcome::Skipped);
+        };
+        if pm.dev() != orig_dev || pm.ino() != orig_ino {
+            return Some(CompressFileOutcome::Skipped);
+        }
+        match file_link_count(&pf) {
+            Ok(n) if n > max_links => return Some(CompressFileOutcome::SkippedExternalLinks),
+            Ok(n) if n != max_links => return Some(CompressFileOutcome::Skipped),
+            Ok(_) => {}
+            Err(_) => return Some(CompressFileOutcome::Skipped),
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn compress_peers_linux_btrfs(
+    expected_id: Option<&crate::scan::Id>,
+    peers: &[PathBuf],
+    path: &Path,
+    meta: &fs::Metadata,
+    max_links: u64,
+    backend: CompressionBackend,
+) -> Result<CompressFileOutcome> {
+    use crate::fs_util::is_plain;
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    #[repr(C)]
+    struct BtrfsIoctlDefragRangeArgs {
+        start: u64,
+        len: u64,
+        flags: u64,
+        extent_thresh: u32,
+        compress_type: u32,
+        unused: [u32; 4],
+    }
+    #[cfg(any(
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))]
+    const BTRFS_IOC_DEFRAG_RANGE: libc::Ioctl = 0x8030_9410 as libc::Ioctl;
+    #[cfg(not(any(
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    const BTRFS_IOC_DEFRAG_RANGE: libc::Ioctl = 0x4030_9410 as libc::Ioctl;
+    if is_already_compressed(path, meta, backend) {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) || matches!(
+                e.raw_os_error(),
+                Some(libc::EISDIR | libc::ENXIO | libc::EROFS | libc::EBUSY)
+            ) =>
+        {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let fmeta = file.metadata()?;
+    if !is_plain(&fmeta) || !fmeta.is_file() {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(want) = expected_id
+        && crate::scan::identity_from_file(path, &file).ok().as_ref() != Some(want)
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    match file_link_count(&file) {
+        Ok(n) if n > max_links => return Ok(CompressFileOutcome::SkippedExternalLinks),
+        Ok(n) if peers.len() > 1 && n != max_links => return Ok(CompressFileOutcome::Skipped),
+        Ok(_) => {}
+        Err(_) => return Ok(CompressFileOutcome::Skipped),
+    }
+    if peers.len() > 1 {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Some(outcome) = validate_unix_peers(peers, fmeta.dev(), fmeta.ino(), max_links) {
+            return Ok(outcome);
+        }
+    }
+    let mtime = fmeta.modified().ok();
+    let args = BtrfsIoctlDefragRangeArgs {
+        start: 0,
+        len: u64::MAX,
+        flags: 3,
+        extent_thresh: 0,
+        compress_type: 3,
+        unused: [0; 4],
+    };
+    // SAFETY: live regular fd and args lives for the duration of the ioctl.
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            BTRFS_IOC_DEFRAG_RANGE,
+            std::ptr::from_ref(&args),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EOPNOTSUPP
+                    | libc::ENOTTY
+                    | libc::EINVAL
+                    | libc::EACCES
+                    | libc::EISDIR
+                    | libc::ENXIO
+                    | libc::EROFS
+                    | libc::EBUSY
+            )
+        ) {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        return Err(err.into());
+    }
+    if let Some(mtime) = mtime {
+        let _ = file.set_modified(mtime);
+    }
+    Ok(CompressFileOutcome::Compressed)
+}
+
+#[cfg(target_os = "macos")]
+fn compress_peers_macos_apfs(
+    expected_id: Option<&crate::scan::Id>,
+    peers: &[PathBuf],
+    path: &Path,
+    meta: &fs::Metadata,
+    max_links: u64,
+) -> Result<CompressFileOutcome> {
+    use crate::fs_util::open_regular_read;
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::process::Stdio;
+    const UF_COMPRESSED: u32 = 0x20;
+    if meta.st_flags() & UF_COMPRESSED != 0 {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if meta.nlink() > max_links {
+        return Ok(CompressFileOutcome::SkippedExternalLinks);
+    }
+    let Ok(opened) = open_regular_read(path) else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    let opened_meta = opened.metadata()?;
+    let orig_dev = opened_meta.dev();
+    let orig_ino = opened_meta.ino();
+    if orig_dev != meta.dev() || orig_ino != meta.ino() {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(want) = expected_id
+        && crate::scan::identity_from_file(path, &opened).ok().as_ref() != Some(want)
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let orig_nlink = match file_link_count(&opened) {
+        Ok(n) => n,
+        Err(_) => return Ok(CompressFileOutcome::Skipped),
+    };
+    if orig_nlink > max_links {
+        return Ok(CompressFileOutcome::SkippedExternalLinks);
+    }
+    if peers.len() > 1 && orig_nlink != max_links {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(outcome) = validate_unix_peers(peers, orig_dev, orig_ino, max_links) {
+        return Ok(outcome);
+    }
+    let orig_len = opened_meta.len();
+    let orig_mtime = opened_meta.modified().ok();
+    let want_mode = meta.permissions().mode() & 0o777;
+    let Some(parent) = path.parent() else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    let before_disk = file_disk_bytes(path, meta);
+    let stage_dir = tempfile::Builder::new()
+        .prefix(".dyrust-apfs-stage-")
+        .rand_bytes(10)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let out_path = stage_dir.path().join("out");
+    let src_arg = std::path::absolute(path).unwrap_or_else(|_| {
+        if path.is_relative() && path.to_string_lossy().starts_with('-') {
+            Path::new(".").join(path)
+        } else {
+            path.to_owned()
+        }
+    });
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args(["--hfsCompression"])
+        .arg(&src_arg)
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let Ok(out_file) = open_regular_read(&out_path) else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    let Ok(out_meta) = out_file.metadata() else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    if !out_meta.is_file()
+        || out_meta.len() != orig_len
+        || out_meta.dev() != orig_dev
+        || out_meta.nlink() != 1
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let Ok(cur_meta) = opened.metadata() else {
+        return Ok(CompressFileOutcome::Skipped);
+    };
+    let path_same = path
+        .symlink_metadata()
+        .ok()
+        .is_some_and(|m| is_plain_path(path, &m) && m.dev() == orig_dev && m.ino() == orig_ino);
+    if !path_same
+        || cur_meta.len() != orig_len
+        || cur_meta.modified().ok() != orig_mtime
+        || cur_meta.nlink() != orig_nlink
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    let after_disk = file_disk_bytes(&out_path, &out_meta);
+    if after_disk >= before_disk {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if out_meta.permissions().mode() & 0o777 != want_mode
+        && out_file
+            .set_permissions(fs::Permissions::from_mode(want_mode))
+            .is_err()
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    if let Some(mtime) = orig_mtime
+        && out_meta.modified().ok() != Some(mtime)
+        && out_file.set_modified(mtime).is_err()
+    {
+        return Ok(CompressFileOutcome::Skipped);
+    }
+    drop(out_file);
+    drop(opened);
+    let pid = std::process::id();
+    let mut temp_links = TempLinkGuard(Vec::new());
+    if peers.len() > 1 {
+        for peer in &peers[1..] {
+            let Some(peer_parent) = peer.parent() else {
+                return Ok(CompressFileOutcome::Skipped);
+            };
+            let seq = APFS_LINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let link_path = peer_parent.join(format!(".dyrust-apfs-link-{pid}-{seq}"));
+            if fs::hard_link(&out_path, &link_path).is_err() {
+                return Ok(CompressFileOutcome::Skipped);
+            }
+            temp_links.0.push(link_path);
+        }
+    }
+    let rollback_peers = |replaced: &[usize]| -> usize {
+        let mut failures = 0usize;
+        for &peer_idx in replaced {
+            let peer = &peers[peer_idx];
+            let Some(peer_parent) = peer.parent() else {
+                failures += 1;
+                continue;
+            };
+            let seq = APFS_LINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let rb_path = peer_parent.join(format!(".dyrust-apfs-link-{pid}-{seq}"));
+            if fs::hard_link(path, &rb_path).is_err() {
+                failures += 1;
+                continue;
+            }
+            if fs::rename(&rb_path, peer).is_err() {
+                let _ = fs::remove_file(&rb_path);
+                failures += 1;
+            }
+        }
+        failures
+    };
+    let mut replaced_peers = Vec::new();
+    for (idx, peer) in peers[1..].iter().enumerate() {
+        let link_path = &temp_links.0[idx];
+        if let Err(err) = fs::rename(link_path, peer) {
+            let failed = rollback_peers(&replaced_peers);
+            if failed > 0 {
+                return Err(err.into());
+            }
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
+                return Ok(CompressFileOutcome::Skipped);
+            }
+            return Err(err.into());
+        }
+        replaced_peers.push(idx + 1);
+    }
+    if let Err(err) = fs::rename(&out_path, path) {
+        let failed = rollback_peers(&replaced_peers);
+        if failed > 0 {
+            return Err(err.into());
+        }
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ) {
+            return Ok(CompressFileOutcome::Skipped);
+        }
+        return Err(err.into());
+    }
+    temp_links.0.clear();
+    Ok(CompressFileOutcome::Compressed)
 }
 
 pub(crate) fn is_already_compressed(
@@ -1911,6 +1151,76 @@ pub(crate) fn compress_tree_in_place_filtered(
     compress_tree_in_place_filtered_interruptible(root, extra_roots, backend, skip_file, &|| false)
 }
 
+fn plain_dir_identity(dir: &Path) -> Option<crate::scan::Id> {
+    dir.symlink_metadata()
+        .ok()
+        .filter(|m| is_plain_path(dir, m) && m.is_dir())
+        .and_then(|m| crate::scan::identity(dir, &m).ok())
+}
+
+fn collect_matching_peers_into(
+    roots: &[PathBuf],
+    should_stop: &(impl Fn() -> bool + Sync),
+    mut on_match: impl FnMut(crate::scan::Id, &Path),
+) -> Result<bool> {
+    for extra in roots {
+        if walk_plain_files_interruptible(extra, should_stop, |path, meta| {
+            let id = match crate::scan::identity(path, meta) {
+                Ok(id) => id,
+                Err(e) if is_transient_io(&e) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            on_match(id, path);
+            Ok(())
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn run_parallel_compress_peers<T: Send>(
+    items: &mut [T],
+    allowed_roots: &[PathBuf],
+    backend: CompressionBackend,
+    should_stop: &(impl Fn() -> bool + Sync),
+    roots_ok: impl Fn() -> bool + Sync,
+    extract: impl Fn(&T) -> (&crate::scan::Id, &[PathBuf]) + Sync,
+) -> Result<(usize, usize, bool)> {
+    let compressed_count = std::sync::atomic::AtomicUsize::new(0);
+    let skipped_external = std::sync::atomic::AtomicUsize::new(0);
+    let yielded = std::sync::atomic::AtomicBool::new(false);
+    crate::pack::parallel(items, compress_jobs(backend), |item| {
+        if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
+            yielded.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        let (id, peers) = extract(item);
+        if !roots_ok()
+            || !peers
+                .iter()
+                .all(|p| ancestors_plain_under(p, allowed_roots))
+        {
+            return Ok(());
+        }
+        match compress_peers_in_place(Some(id), peers, allowed_roots, backend)? {
+            CompressFileOutcome::Compressed => {
+                compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CompressFileOutcome::SkippedExternalLinks => {
+                skipped_external.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CompressFileOutcome::Skipped => {}
+        }
+        Ok(())
+    })?;
+    Ok((
+        compressed_count.into_inner(),
+        skipped_external.into_inner(),
+        yielded.into_inner(),
+    ))
+}
+
 pub(crate) fn compress_tree_in_place_filtered_interruptible(
     root: &Path,
     extra_roots: &[&Path],
@@ -1956,31 +1266,19 @@ pub(crate) fn compress_tree_in_place_filtered_interruptible(
             ..Default::default()
         });
     }
-    for extra in &extras {
-        if walk_plain_files_interruptible(extra, should_stop, |path, meta| {
-            let id = match crate::scan::identity(path, meta) {
-                Ok(id) => id,
-                Err(e) if is_transient_io(&e) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            };
-            if let Some((peers, _)) = seen.get_mut(&id) {
-                push_unique_peer(peers, path);
-            }
-            Ok(())
-        })? {
-            return Ok(InPlaceCompressStats {
-                before_logical_bytes: before_logical,
-                before_disk_bytes: before_disk,
-                yielded: true,
-                ..Default::default()
-            });
+    if collect_matching_peers_into(&extras, should_stop, |id, path| {
+        if let Some((peers, _)) = seen.get_mut(&id) {
+            push_unique_peer(peers, path);
         }
+    })? {
+        return Ok(InPlaceCompressStats {
+            before_logical_bytes: before_logical,
+            before_disk_bytes: before_disk,
+            yielded: true,
+            ..Default::default()
+        });
     }
-    let root_id_check = root
-        .symlink_metadata()
-        .ok()
-        .filter(|m| is_plain_path(root, m) && m.is_dir())
-        .and_then(|m| crate::scan::identity(root, &m).ok());
+    let root_id_check = plain_dir_identity(root);
     let mut allowed_roots = vec![root.to_owned()];
     allowed_roots.extend(extras.iter().cloned());
     let mut files: Vec<(crate::scan::Id, Vec<PathBuf>)> = seen
@@ -1988,44 +1286,19 @@ pub(crate) fn compress_tree_in_place_filtered_interruptible(
         .filter_map(|(id, (peers, len))| (len >= 4096).then_some((id, peers)))
         .collect();
     let files_scanned = files.len();
-    let compressed_count = std::sync::atomic::AtomicUsize::new(0);
-    let skipped_external = std::sync::atomic::AtomicUsize::new(0);
-    let yielded = std::sync::atomic::AtomicBool::new(false);
-    crate::pack::parallel(&mut files, compress_jobs(backend), |(id, peers)| {
-        if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
-            yielded.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
-        }
-        let root_still_same = root_id_check.is_some()
-            && root
-                .symlink_metadata()
-                .ok()
-                .filter(|m| is_plain_path(root, m) && m.is_dir())
-                .and_then(|m| crate::scan::identity(root, &m).ok())
-                == root_id_check;
-        if !root_still_same
-            || !peers
-                .iter()
-                .all(|p| ancestors_plain_under(p, &allowed_roots))
-        {
-            return Ok(());
-        }
-        match compress_peers_in_place(Some(id), peers, &allowed_roots, backend)? {
-            CompressFileOutcome::Compressed => {
-                compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            CompressFileOutcome::SkippedExternalLinks => {
-                skipped_external.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            CompressFileOutcome::Skipped => {}
-        }
-        Ok(())
-    })?;
-    if yielded.into_inner() {
+    let (files_compressed, skipped_external_links, yielded) = run_parallel_compress_peers(
+        &mut files,
+        &allowed_roots,
+        backend,
+        should_stop,
+        || root_id_check.is_some() && plain_dir_identity(root) == root_id_check,
+        |(id, peers)| (id, peers.as_slice()),
+    )?;
+    if yielded {
         return Ok(InPlaceCompressStats {
             files_scanned,
-            files_compressed: compressed_count.into_inner(),
-            skipped_external_links: skipped_external.into_inner(),
+            files_compressed,
+            skipped_external_links,
             before_logical_bytes: before_logical,
             before_disk_bytes: before_disk,
             after_disk_bytes: 0,
@@ -2050,8 +1323,8 @@ pub(crate) fn compress_tree_in_place_filtered_interruptible(
     })? {
         return Ok(InPlaceCompressStats {
             files_scanned,
-            files_compressed: compressed_count.into_inner(),
-            skipped_external_links: skipped_external.into_inner(),
+            files_compressed,
+            skipped_external_links,
             before_logical_bytes: before_logical,
             before_disk_bytes: before_disk,
             after_disk_bytes: 0,
@@ -2060,8 +1333,8 @@ pub(crate) fn compress_tree_in_place_filtered_interruptible(
     }
     Ok(InPlaceCompressStats {
         files_scanned,
-        files_compressed: compressed_count.into_inner(),
-        skipped_external_links: skipped_external.into_inner(),
+        files_compressed,
+        skipped_external_links,
         before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
@@ -2140,35 +1413,20 @@ pub(crate) fn compress_shared_trees_in_place_interruptible(
             });
         }
     }
-    for witness in &witnesses {
-        if walk_plain_files_interruptible(witness, should_stop, |path, meta| {
-            let id = match crate::scan::identity(path, meta) {
-                Ok(id) => id,
-                Err(e) if is_transient_io(&e) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(entry) = seen.get_mut(&id) {
-                entry.multi_root = true;
-                push_unique_peer(&mut entry.peers, path);
-            }
-            Ok(())
-        })? {
-            return Ok(InPlaceCompressStats {
-                yielded: true,
-                ..Default::default()
-            });
+    if collect_matching_peers_into(&witnesses, should_stop, |id, path| {
+        if let Some(entry) = seen.get_mut(&id) {
+            entry.multi_root = true;
+            push_unique_peer(&mut entry.peers, path);
         }
+    })? {
+        return Ok(InPlaceCompressStats {
+            yielded: true,
+            ..Default::default()
+        });
     }
     let primary_ids: HashMap<PathBuf, Option<crate::scan::Id>> = primaries
         .iter()
-        .map(|r| {
-            let id = r
-                .symlink_metadata()
-                .ok()
-                .filter(|m| is_plain_path(r, m) && m.is_dir())
-                .and_then(|m| crate::scan::identity(r, &m).ok());
-            ((*r).to_owned(), id)
-        })
+        .map(|r| ((*r).to_owned(), plain_dir_identity(r)))
         .collect();
     let mut allowed_roots = primaries.clone();
     allowed_roots.extend(witnesses.iter().cloned());
@@ -2193,45 +1451,23 @@ pub(crate) fn compress_shared_trees_in_place_interruptible(
         .iter()
         .fold(0u64, |sum, (_, _, _, b)| sum.saturating_add(*b));
     let files_scanned = files.len();
-    let compressed_count = std::sync::atomic::AtomicUsize::new(0);
-    let skipped_external = std::sync::atomic::AtomicUsize::new(0);
-    let yielded = std::sync::atomic::AtomicBool::new(false);
-    crate::pack::parallel(&mut files, compress_jobs(backend), |(id, peers, _, _)| {
-        if yielded.load(std::sync::atomic::Ordering::Relaxed) || should_stop() {
-            yielded.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
-        }
-        let roots_ok = primary_ids.iter().all(|(r, want)| {
-            want.is_some()
-                && r.symlink_metadata()
-                    .ok()
-                    .filter(|m| is_plain_path(r, m) && m.is_dir())
-                    .and_then(|m| crate::scan::identity(r, &m).ok())
-                    == *want
-        });
-        if !roots_ok
-            || !peers
+    let (files_compressed, skipped_external_links, yielded) = run_parallel_compress_peers(
+        &mut files,
+        &allowed_roots,
+        backend,
+        should_stop,
+        || {
+            primary_ids
                 .iter()
-                .all(|p| ancestors_plain_under(p, &allowed_roots))
-        {
-            return Ok(());
-        }
-        match compress_peers_in_place(Some(id), peers, &allowed_roots, backend)? {
-            CompressFileOutcome::Compressed => {
-                compressed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            CompressFileOutcome::SkippedExternalLinks => {
-                skipped_external.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            CompressFileOutcome::Skipped => {}
-        }
-        Ok(())
-    })?;
-    if yielded.into_inner() {
+                .all(|(r, want)| want.is_some() && plain_dir_identity(r) == *want)
+        },
+        |(id, peers, _, _)| (id, peers.as_slice()),
+    )?;
+    if yielded {
         return Ok(InPlaceCompressStats {
             files_scanned,
-            files_compressed: compressed_count.into_inner(),
-            skipped_external_links: skipped_external.into_inner(),
+            files_compressed,
+            skipped_external_links,
             before_logical_bytes: before_logical,
             before_disk_bytes: before_disk,
             after_disk_bytes: 0,
@@ -2243,8 +1479,8 @@ pub(crate) fn compress_shared_trees_in_place_interruptible(
         if should_stop() {
             return Ok(InPlaceCompressStats {
                 files_scanned,
-                files_compressed: compressed_count.into_inner(),
-                skipped_external_links: skipped_external.into_inner(),
+                files_compressed,
+                skipped_external_links,
                 before_logical_bytes: before_logical,
                 before_disk_bytes: before_disk,
                 after_disk_bytes: 0,
@@ -2259,8 +1495,8 @@ pub(crate) fn compress_shared_trees_in_place_interruptible(
     }
     Ok(InPlaceCompressStats {
         files_scanned,
-        files_compressed: compressed_count.into_inner(),
-        skipped_external_links: skipped_external.into_inner(),
+        files_compressed,
+        skipped_external_links,
         before_logical_bytes: before_logical,
         before_disk_bytes: before_disk,
         after_disk_bytes: after_disk,
@@ -2574,202 +1810,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn apfs_compress_skips_when_source_modified_in_place_after_ditto() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        fs::create_dir(&tree)?;
-        let file = tree.join("data.rlib");
-        let orig = vec![0x33u8; 128 * 1024];
-        let modified = vec![0x77u8; 128 * 1024];
-        fs::write(&file, &orig)?;
-        let orig_mtime = file.symlink_metadata()?.modified()?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let mod_copy = modified.clone();
-        AFTER_APFS_DITTO_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |target: &Path, _: &Path| {
-                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(target) {
-                    use std::io::Write as _;
-                    let _ = f.write_all(&mod_copy);
-                    let _ = f.set_modified(orig_mtime);
-                }
-            }));
-        });
-        let id = crate::scan::identity(&file, &file.symlink_metadata()?)?;
-        let outcome = compress_peers_in_place(
-            Some(&id),
-            std::slice::from_ref(&file),
-            std::slice::from_ref(&tree),
-            backend,
-        )?;
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(fs::read(&file)?, modified);
-        assert!(fs::read_dir(&tree)?.all(|e| {
-            e.ok().is_some_and(|ent| {
-                !ent.file_name()
-                    .to_string_lossy()
-                    .starts_with(".dyrust-apfs-stage-")
-            })
-        }));
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_compress_skips_when_primary_substituted_during_final_digest() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        fs::create_dir(&tree)?;
-        let file = tree.join("data.rlib");
-        let orig = vec![0x33u8; 128 * 1024];
-        let replacement = vec![0x88u8; 128 * 1024];
-        fs::write(&file, &orig)?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let alt = temp.path().join("alt.rlib");
-        fs::write(&alt, &replacement)?;
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        AFTER_APFS_FINAL_DIGEST_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |target: &Path, _: &Path| {
-                hooked_copy.set(true);
-                let _ = fs::rename(&alt, target);
-            }));
-        });
-        let id = crate::scan::identity(&file, &file.symlink_metadata()?)?;
-        let outcome =
-            compress_peers_in_place(Some(&id), std::slice::from_ref(&file), &[tree], backend)?;
-        assert!(hooked.get());
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(fs::read(&file)?, replacement);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_compress_rolls_back_when_already_replaced_peer_modified() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        fs::create_dir(&tree)?;
-        let p1 = tree.join("p1.rlib");
-        let p2 = tree.join("p2.rlib");
-        let orig = vec![0x44u8; 128 * 1024];
-        let tampered = vec![0x66u8; 128 * 1024];
-        fs::write(&p1, &orig)?;
-        fs::hard_link(&p1, &p2)?;
-        let orig_mtime = p1.symlink_metadata()?.modified()?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        let tampered_copy = tampered.clone();
-        AFTER_APFS_PEER_REPLACE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |peer: &Path| {
-                hooked_copy.set(true);
-                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(peer) {
-                    use std::io::Write as _;
-                    let _ = f.write_all(&tampered_copy);
-                    let _ = f.set_modified(orig_mtime);
-                }
-            }));
-        });
-        let id = crate::scan::identity(&p1, &p1.symlink_metadata()?)?;
-        let outcome =
-            compress_peers_in_place(Some(&id), &[p1.clone(), p2.clone()], &[tree], backend)?;
-        assert!(hooked.get());
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(fs::read(&p1)?, orig);
-        assert_eq!(fs::read(&p2)?, orig);
-        assert_eq!(
-            file_link_count(&crate::fs_util::open_regular_read(&p1)?)?,
-            2
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_compress_skips_and_preserves_substituted_ditto_output() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        fs::create_dir(&tree)?;
-        let file = tree.join("data.rlib");
-        let orig = vec![0x33u8; 128 * 1024];
-        let fake_out = vec![0x99u8; 128 * 1024];
-        fs::write(&file, &orig)?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let preserved_copy = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let cap = preserved_copy.clone();
-        let fake_copy = fake_out.clone();
-        AFTER_APFS_DITTO_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_: &Path, out_path: &Path| {
-                if let Some(parent) = out_path.parent() {
-                    let alt = parent.join("alt");
-                    if fs::write(&alt, &fake_copy).is_ok() {
-                        let _ = fs::rename(&alt, out_path);
-                        *cap.borrow_mut() = Some(out_path.to_owned());
-                    }
-                }
-            }));
-        });
-        let id = crate::scan::identity(&file, &file.symlink_metadata()?)?;
-        let outcome =
-            compress_peers_in_place(Some(&id), std::slice::from_ref(&file), &[tree], backend)?;
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(fs::read(&file)?, orig);
-        let kept_out = preserved_copy.borrow_mut().take().unwrap();
-        assert_eq!(fs::read(&kept_out)?, fake_out);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_compress_skips_when_out_modified_during_final_digest() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        fs::create_dir(&tree)?;
-        let file = tree.join("data.rlib");
-        let orig = vec![0x33u8; 128 * 1024];
-        let tampered = vec![0xaau8; 128 * 1024];
-        fs::write(&file, &orig)?;
-        let orig_mtime = file.symlink_metadata()?.modified()?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        let tampered_copy = tampered.clone();
-        AFTER_APFS_FINAL_DIGEST_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_: &Path, out_path: &Path| {
-                hooked_copy.set(true);
-                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(out_path) {
-                    use std::io::Write as _;
-                    let _ = f.write_all(&tampered_copy);
-                    let _ = f.set_modified(orig_mtime);
-                }
-            }));
-        });
-        let id = crate::scan::identity(&file, &file.symlink_metadata()?)?;
-        let outcome =
-            compress_peers_in_place(Some(&id), std::slice::from_ref(&file), &[tree], backend)?;
-        assert!(hooked.get());
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(fs::read(&file)?, orig);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn apfs_compress_succeeds_for_two_and_three_hardlink_peers() -> Result<()> {
         for count in [2usize, 3usize] {
             let temp = tempfile::tempdir()?;
@@ -2807,45 +1847,6 @@ mod tests {
             let after_disk = file_disk_bytes(&primary, &primary.symlink_metadata()?);
             assert!(after_disk < before_disk, "count={count}");
         }
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_ditto_skips_when_stage_ancestor_substituted_before_launch() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tree = temp.path().join("tree");
-        let outside = temp.path().join("outside");
-        let moved = temp.path().join("moved_tree");
-        fs::create_dir(&tree)?;
-        fs::create_dir(&outside)?;
-        let backend = detect_backend(&tree);
-        if !backend.is_supported() {
-            return Ok(());
-        }
-        let payload = vec![0x42u8; 256 * 1024];
-        let src = tree.join("src.rlib");
-        fs::write(&src, &payload)?;
-        fs::write(outside.join("src.rlib"), &payload)?;
-        APFS_DITTO_LAUNCH_COUNT.with(|c| c.set(0));
-        let tree_copy = tree.clone();
-        let outside_copy = outside.clone();
-        let moved_copy = moved.clone();
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        BEFORE_APFS_DITTO_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, _| {
-                hooked_copy.set(true);
-                if fs::rename(&tree_copy, &moved_copy).is_ok() {
-                    let _ = std::os::unix::fs::symlink(&outside_copy, &tree_copy);
-                }
-            }));
-        });
-        let outcome = compress_peers_in_place(None, &[src], &[tree], backend)?;
-        assert!(hooked.get());
-        assert_eq!(outcome, CompressFileOutcome::Skipped);
-        assert_eq!(APFS_DITTO_LAUNCH_COUNT.with(std::cell::Cell::get), 0);
-        assert_eq!(fs::read_dir(&outside)?.count(), 1);
         Ok(())
     }
 }

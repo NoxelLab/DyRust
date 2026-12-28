@@ -95,79 +95,77 @@ fn normalize_target_key(raw: &str) -> String {
     }
 }
 
-fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let policy = &input.managed["policy"];
-    let policy_enabled = policy["enabled"] == true;
-    let managed_exists = input.managed["exists"] == true;
-
-    if let Some(target) = &input.target {
-        let unique = target["unique_bytes"].as_u64().unwrap_or(0);
-        let debuginfo = target["debuginfo_bytes"].as_u64().unwrap_or(0);
-        if input.mode == Mode::Auto
-            && (debuginfo >= 100 * MIB || (unique >= 32 * MIB && debuginfo * 4 >= unique))
-        {
-            let top_crate = target["top_crates"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|c| c["name"].as_str());
-            let extra = top_crate
-                .map(|c| format!(" (largest crate: {c})"))
-                .unwrap_or_default();
-            findings.push(Finding {
-                id: "debuginfo_bloat",
-                severity: "info",
-                category: "debuginfo_bloat",
-                message: format!(
-                    "Debuginfo occupies {} of {} unique build output{extra}.",
-                    format_bytes(debuginfo),
-                    format_bytes(unique),
-                ),
-                estimated_reclaim_bytes: debuginfo / 2,
-                auto_fixable: false,
-                suggested_command: Some("DYRUST_STORAGE_MODE=lean".to_owned()),
-            });
-        }
-        let inc_bytes = target["categories"]["cargo.incremental"]["bytes"]
-            .as_u64()
-            .unwrap_or(0);
-        let doc_bytes = target["categories"]["cargo.doc"]["bytes"]
-            .as_u64()
-            .unwrap_or(0);
-        if inc_bytes >= 128 * MIB || doc_bytes >= 64 * MIB {
-            let managed_targets: std::collections::HashSet<String> = input.managed["slots"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s["target_dir"].as_str())
-                .map(normalize_target_key)
-                .collect();
-            let is_managed = target["roots"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r["path"].as_str())
-                .any(|p| managed_targets.contains(&normalize_target_key(p)));
-            findings.push(Finding {
-                id: "incremental_or_doc_bloat",
-                severity: "info",
-                category: "debuginfo_bloat",
-                message: format!(
-                    "Target holds {} of incremental caches and {} of doc outputs.",
-                    format_bytes(inc_bytes),
-                    format_bytes(doc_bytes),
-                ),
-                estimated_reclaim_bytes: (inc_bytes.saturating_add(doc_bytes)) * 60 / 100,
-                auto_fixable: is_managed,
-                suggested_command: Some(if is_managed {
-                    "dyrust pack --apply".to_owned()
-                } else {
-                    "dyrust scan --pack --apply".to_owned()
-                }),
-            });
-        }
+fn check_bloat_findings(input: &DoctorInput, findings: &mut Vec<Finding>) {
+    let Some(target) = &input.target else {
+        return;
+    };
+    let unique = target["unique_bytes"].as_u64().unwrap_or(0);
+    let debuginfo = target["debuginfo_bytes"].as_u64().unwrap_or(0);
+    if input.mode == Mode::Auto
+        && (debuginfo >= 100 * MIB || (unique >= 32 * MIB && debuginfo * 4 >= unique))
+    {
+        let top_crate = target["top_crates"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|c| c["name"].as_str());
+        let extra = top_crate
+            .map(|c| format!(" (largest crate: {c})"))
+            .unwrap_or_default();
+        findings.push(Finding {
+            id: "debuginfo_bloat",
+            severity: "info",
+            category: "debuginfo_bloat",
+            message: format!(
+                "Debuginfo occupies {} of {} unique build output{extra}.",
+                format_bytes(debuginfo),
+                format_bytes(unique),
+            ),
+            estimated_reclaim_bytes: debuginfo / 2,
+            auto_fixable: false,
+            suggested_command: Some("DYRUST_STORAGE_MODE=lean".to_owned()),
+        });
     }
+    let inc_bytes = target["categories"]["cargo.incremental"]["bytes"]
+        .as_u64()
+        .unwrap_or(0);
+    let doc_bytes = target["categories"]["cargo.doc"]["bytes"]
+        .as_u64()
+        .unwrap_or(0);
+    if inc_bytes >= 128 * MIB || doc_bytes >= 64 * MIB {
+        let managed_targets: std::collections::HashSet<String> = input.managed["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["target_dir"].as_str())
+            .map(normalize_target_key)
+            .collect();
+        let is_managed = target["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["path"].as_str())
+            .any(|p| managed_targets.contains(&normalize_target_key(p)));
+        findings.push(Finding {
+            id: "incremental_or_doc_bloat",
+            severity: "info",
+            category: "debuginfo_bloat",
+            message: format!(
+                "Target holds {} of incremental caches and {} of doc outputs.",
+                format_bytes(inc_bytes),
+                format_bytes(doc_bytes),
+            ),
+            estimated_reclaim_bytes: (inc_bytes.saturating_add(doc_bytes)) * 60 / 100,
+            auto_fixable: is_managed,
+            suggested_command: Some(if is_managed {
+                "dyrust pack --apply".to_owned()
+            } else {
+                "dyrust scan --pack --apply".to_owned()
+            }),
+        });
+    }
+}
 
+fn check_volume_findings(input: &DoctorInput, policy: &Value, findings: &mut Vec<Finding>) {
     let mut cross_target: Option<PathBuf> = input.cargo_target_dir.clone();
     if cross_target.is_none() {
         cross_target = input
@@ -231,11 +229,15 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             suggested_command: Some("dyrust prune --apply".to_owned()),
         });
     }
+}
 
-    let slots = input.managed["slots"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+fn check_compression_and_automation_findings(
+    input: &DoctorInput,
+    policy: &Value,
+    policy_enabled: bool,
+    slots: &[Value],
+    findings: &mut Vec<Finding>,
+) {
     if input.in_place_supported {
         let uncompressed_idle_bytes: u64 = slots
             .iter()
@@ -409,7 +411,15 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             }
         }
     }
+}
 
+fn check_stale_state_findings(
+    input: &DoctorInput,
+    policy: &Value,
+    slots: &[Value],
+    before_bytes: u64,
+    findings: &mut Vec<Finding>,
+) {
     let orphan_bytes: u64 = slots
         .iter()
         .filter(|s| s["active"] != true && s["orphaned"] == true)
@@ -468,7 +478,6 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             });
         }
     }
-    let before_bytes = input.managed["before_bytes"].as_u64().unwrap_or(0);
     let max_size = policy["max_size"].as_u64();
     let quarantine_bytes = input.managed["quarantine_bytes"].as_u64().unwrap_or(0);
     if max_size.is_some_and(|m| before_bytes > m) || quarantine_bytes > 0 {
@@ -504,7 +513,15 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             suggested_command: Some("DYRUST_STORAGE_DIR=<fresh-dir>".to_owned()),
         });
     }
+}
 
+fn check_environment_findings(
+    input: &DoctorInput,
+    policy: &Value,
+    managed_exists: bool,
+    before_bytes: u64,
+    findings: &mut Vec<Finding>,
+) {
     if let Some(ref ver_text) = input.cargo_version
         && let Some((major, minor)) = parse_cargo_version(ver_text)
         && (major, minor) < (1, 91)
@@ -597,7 +614,24 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
             suggested_command: None,
         });
     }
+}
 
+fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let policy = &input.managed["policy"];
+    let policy_enabled = policy["enabled"] == true;
+    let managed_exists = input.managed["exists"] == true;
+    let slots = input.managed["slots"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let before_bytes = input.managed["before_bytes"].as_u64().unwrap_or(0);
+
+    check_bloat_findings(input, &mut findings);
+    check_volume_findings(input, policy, &mut findings);
+    check_compression_and_automation_findings(input, policy, policy_enabled, &slots, &mut findings);
+    check_stale_state_findings(input, policy, &slots, before_bytes, &mut findings);
+    check_environment_findings(input, policy, managed_exists, before_bytes, &mut findings);
     findings
 }
 

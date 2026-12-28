@@ -324,124 +324,94 @@ impl CleanAction {
     }
 }
 
-pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
-    let mut args = cmd.get_args().peekable();
-    let mut seen_locked = false;
-    let mut seen_frozen = false;
-    let mut seen_offline = false;
-    let mut seen_quiet = false;
-    let mut verbose_count = 0u8;
-    let mut seen_color = false;
-    let mut seen_manifest_path = false;
-    let mut saw_toolchain = false;
+#[derive(Default)]
+struct QuarantineCleanFlags {
+    locked: bool,
+    frozen: bool,
+    offline: bool,
+    quiet: bool,
+    verbose: u8,
+    color: bool,
+    manifest_path: bool,
+}
 
-    let is_valid_color = |val: &str| matches!(val, "auto" | "always" | "never");
-    let parse_common = |s: &str,
-                        iter: &mut std::iter::Peekable<std::process::CommandArgs<'_>>,
-                        allow_manifest: bool,
-                        seen_locked: &mut bool,
-                        seen_frozen: &mut bool,
-                        seen_offline: &mut bool,
-                        seen_quiet: &mut bool,
-                        verbose_count: &mut u8,
-                        seen_color: &mut bool,
-                        seen_manifest_path: &mut bool|
-     -> Option<bool> {
+impl QuarantineCleanFlags {
+    fn parse(
+        &mut self,
+        s: &str,
+        iter: &mut std::iter::Peekable<std::process::CommandArgs<'_>>,
+        allow_manifest: bool,
+    ) -> Option<bool> {
+        let valid_color = |v: &str| matches!(v, "auto" | "always" | "never");
+        let valid_manifest = |v: &str| !v.is_empty() && !v.starts_with('-');
+        let set_once = |flag: &mut bool| -> Option<bool> {
+            if *flag {
+                return Some(false);
+            }
+            *flag = true;
+            Some(true)
+        };
+        let mut take_val =
+            |flag: &mut bool, inline: Option<&str>, ok: &dyn Fn(&str) -> bool| -> Option<bool> {
+                if *flag {
+                    return Some(false);
+                }
+                let val = match inline {
+                    Some(v) => v,
+                    None => iter.next().and_then(|v| v.to_str())?,
+                };
+                if !ok(val) {
+                    return Some(false);
+                }
+                *flag = true;
+                Some(true)
+            };
         match s {
-            "--locked" => {
-                if *seen_locked {
-                    return Some(false);
-                }
-                *seen_locked = true;
-                Some(true)
-            }
-            "--frozen" => {
-                if *seen_frozen {
-                    return Some(false);
-                }
-                *seen_frozen = true;
-                Some(true)
-            }
-            "--offline" => {
-                if *seen_offline {
-                    return Some(false);
-                }
-                *seen_offline = true;
-                Some(true)
-            }
+            "--locked" => set_once(&mut self.locked),
+            "--frozen" => set_once(&mut self.frozen),
+            "--offline" => set_once(&mut self.offline),
             "-q" | "--quiet" => {
-                if *seen_quiet || *verbose_count > 0 {
+                if self.quiet || self.verbose > 0 {
                     return Some(false);
                 }
-                *seen_quiet = true;
+                self.quiet = true;
                 Some(true)
             }
             "-v" | "--verbose" => {
-                if *seen_quiet || *verbose_count >= 2 {
+                if self.quiet || self.verbose >= 2 {
                     return Some(false);
                 }
-                *verbose_count += 1;
+                self.verbose += 1;
                 Some(true)
             }
             "-vv" => {
-                if *seen_quiet || *verbose_count > 0 {
+                if self.quiet || self.verbose > 0 {
                     return Some(false);
                 }
-                *verbose_count = 2;
+                self.verbose = 2;
                 Some(true)
             }
-            "--color" => {
-                if *seen_color {
-                    return Some(false);
-                }
-                let Some(val) = iter.next().and_then(|v| v.to_str()) else {
-                    return Some(false);
-                };
-                if !is_valid_color(val) {
-                    return Some(false);
-                }
-                *seen_color = true;
-                Some(true)
-            }
+            "--color" => take_val(&mut self.color, None, &valid_color),
             _ if s.starts_with("--color=") => {
-                if *seen_color {
-                    return Some(false);
-                }
-                let val = s.strip_prefix("--color=")?;
-                if !is_valid_color(val) {
-                    return Some(false);
-                }
-                *seen_color = true;
-                Some(true)
+                take_val(&mut self.color, s.strip_prefix("--color="), &valid_color)
             }
             "--manifest-path" if allow_manifest => {
-                if *seen_manifest_path {
-                    return Some(false);
-                }
-                let Some(val) = iter.next().and_then(|v| v.to_str()) else {
-                    return Some(false);
-                };
-                if val.is_empty() || val.starts_with('-') {
-                    return Some(false);
-                }
-                *seen_manifest_path = true;
-                Some(true)
+                take_val(&mut self.manifest_path, None, &valid_manifest)
             }
-            _ if allow_manifest && s.starts_with("--manifest-path=") => {
-                if *seen_manifest_path {
-                    return Some(false);
-                }
-                let val = s.strip_prefix("--manifest-path=")?;
-                if val.is_empty() || val.starts_with('-') {
-                    return Some(false);
-                }
-                *seen_manifest_path = true;
-                Some(true)
-            }
+            _ if allow_manifest && s.starts_with("--manifest-path=") => take_val(
+                &mut self.manifest_path,
+                s.strip_prefix("--manifest-path="),
+                &valid_manifest,
+            ),
             _ => None,
         }
-    };
+    }
+}
 
+pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
+    let mut args = cmd.get_args().peekable();
+    let mut flags = QuarantineCleanFlags::default();
+    let mut saw_toolchain = false;
     let mut seen_clean = false;
     while let Some(arg) = args.next() {
         let Some(s) = arg.to_str() else {
@@ -452,18 +422,7 @@ pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
                 saw_toolchain = true;
                 continue;
             }
-            if let Some(ok) = parse_common(
-                s,
-                &mut args,
-                false,
-                &mut seen_locked,
-                &mut seen_frozen,
-                &mut seen_offline,
-                &mut seen_quiet,
-                &mut verbose_count,
-                &mut seen_color,
-                &mut seen_manifest_path,
-            ) {
+            if let Some(ok) = flags.parse(s, &mut args, false) {
                 if !ok {
                     return false;
                 }
@@ -475,18 +434,7 @@ pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
             }
             return false;
         }
-        if let Some(ok) = parse_common(
-            s,
-            &mut args,
-            true,
-            &mut seen_locked,
-            &mut seen_frozen,
-            &mut seen_offline,
-            &mut seen_quiet,
-            &mut verbose_count,
-            &mut seen_color,
-            &mut seen_manifest_path,
-        ) {
+        if let Some(ok) = flags.parse(s, &mut args, true) {
             if !ok {
                 return false;
             }
@@ -890,6 +838,189 @@ fn should_bypass_invocation(op: &str, raw_args: &[OsString]) -> bool {
         )
 }
 
+fn extract_manifest_args(rest: &[OsString]) -> Option<(Option<std::path::PathBuf>, Vec<OsString>)> {
+    let mut manifest_arg: Option<std::path::PathBuf> = None;
+    let mut probe_manifest_args: Vec<OsString> = Vec::new();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let bytes = arg.as_encoded_bytes();
+        if arg == "--manifest-path" {
+            let v = iter.next()?;
+            probe_manifest_args.push(arg.clone());
+            probe_manifest_args.push(v.clone());
+            manifest_arg = Some(std::path::PathBuf::from(v));
+        } else if let Some(val_bytes) = bytes.strip_prefix(b"--manifest-path=") {
+            // SAFETY: val_bytes is a suffix sliced immediately after an ASCII prefix from valid OS-encoded bytes.
+            let v = unsafe { OsString::from_encoded_bytes_unchecked(val_bytes.to_vec()) };
+            probe_manifest_args.push(arg.clone());
+            manifest_arg = Some(std::path::PathBuf::from(v));
+        }
+    }
+    Some((manifest_arg, probe_manifest_args))
+}
+
+fn parse_workspace_members(
+    workspace_root: &Path,
+    packages: &[&Value],
+) -> (
+    HashSet<String>,
+    Vec<std::path::PathBuf>,
+    Vec<crate::metadata::WorkspaceMemberInfo>,
+) {
+    let mut package_names = HashSet::new();
+    let mut workspace_members = HashSet::new();
+    let mut member_manifests = Vec::new();
+    for p in packages {
+        if let Some(name) = p["name"].as_str() {
+            package_names.insert(name.to_owned());
+            workspace_members.insert(name.to_owned());
+        }
+        for target in p["targets"].as_array().into_iter().flatten() {
+            let is_lib_like = target["kind"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(target["crate_types"].as_array().into_iter().flatten())
+                .any(|item| {
+                    matches!(
+                        item.as_str(),
+                        Some("lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")
+                    )
+                });
+            if is_lib_like && let Some(target_name) = target["name"].as_str() {
+                workspace_members.insert(target_name.to_owned());
+            }
+        }
+        if let Some(manifest) = p["manifest_path"].as_str() {
+            let p = std::path::PathBuf::from(manifest);
+            member_manifests.push(p.canonicalize().unwrap_or(p));
+        }
+    }
+    let member_norm_names: HashSet<String> =
+        package_names.iter().map(|m| m.replace('-', "_")).collect();
+    let mut member_info = Vec::new();
+    for p in packages {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        let Some(manifest_raw) = p["manifest_path"].as_str() else {
+            continue;
+        };
+        let manifest_path = Path::new(manifest_raw)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(manifest_raw));
+        let Some(member_dir) = manifest_path.parent() else {
+            continue;
+        };
+        let Ok(rel) = member_dir.strip_prefix(workspace_root) else {
+            continue;
+        };
+        let rel_dir = {
+            let joined = rel
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if joined.is_empty() {
+                ".".to_owned()
+            } else {
+                joined
+            }
+        };
+        let mut has_proc_macro = false;
+        let mut has_build_script = false;
+        for target in p["targets"].as_array().into_iter().flatten() {
+            let kinds = target["kind"].as_array().into_iter().flatten();
+            let crate_types = target["crate_types"].as_array().into_iter().flatten();
+            for item in kinds.chain(crate_types) {
+                match item.as_str() {
+                    Some("proc-macro") => has_proc_macro = true,
+                    Some("custom-build") => has_build_script = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut workspace_deps = Vec::new();
+        let mut has_external_path_dep = false;
+        for dep in p["dependencies"].as_array().into_iter().flatten() {
+            let dep_name = dep["name"].as_str().unwrap_or_default();
+            let dep_norm = dep_name.replace('-', "_");
+            let is_ws_dep =
+                package_names.contains(dep_name) || member_norm_names.contains(&dep_norm);
+            if let Some(dep_path_raw) = dep["path"].as_str() {
+                let dep_path = Path::new(dep_path_raw)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(dep_path_raw));
+                if !is_ws_dep || !dep_path.starts_with(workspace_root) {
+                    has_external_path_dep = true;
+                }
+            }
+            if is_ws_dep && !dep_name.is_empty() {
+                workspace_deps.push(dep_name.to_owned());
+            }
+        }
+        workspace_deps.sort();
+        workspace_deps.dedup();
+        member_info.push(crate::metadata::WorkspaceMemberInfo {
+            name: name.to_owned(),
+            rel_dir,
+            has_proc_macro,
+            has_build_script,
+            has_external_path_dep,
+            workspace_deps,
+        });
+    }
+    member_info.sort_by(|a, b| a.name.cmp(&b.name));
+    (workspace_members, member_manifests, member_info)
+}
+
+fn probe_cargo_metadata(
+    toolchain: Option<&OsString>,
+    probe_manifest_args: &[OsString],
+) -> Result<Option<crate::metadata::ResolvedMetadata>> {
+    let mut probe = Command::new("cargo");
+    if let Some(tool) = toolchain {
+        probe.arg(tool);
+    }
+    probe.args(["metadata", "--no-deps", "--frozen", "--format-version=1"]);
+    probe.args(probe_manifest_args);
+    let metadata = probe.output()?;
+    if !metadata.status.success() {
+        return Ok(None);
+    }
+    let data: Value = serde_json::from_slice(&metadata.stdout)?;
+    let Some(target_raw) = data["target_directory"].as_str() else {
+        return Ok(None);
+    };
+    if data["build_directory"].is_null() {
+        eprintln!("dyrust: Cargo 1.91+ is required for managed build-dir; running cargo directly");
+        return Ok(None);
+    }
+    if data["build_directory"].as_str() != Some(target_raw) {
+        return Ok(None);
+    }
+    let target_directory = canonical_path_string(Path::new(target_raw))?;
+    let workspace_root = Path::new(
+        data["workspace_root"]
+            .as_str()
+            .context("missing workspace")?,
+    )
+    .canonicalize()?;
+    let packages: Vec<&Value> = data["packages"].as_array().into_iter().flatten().collect();
+    let (workspace_members, member_manifests, member_info) =
+        parse_workspace_members(&workspace_root, &packages);
+    Ok(Some(crate::metadata::ResolvedMetadata {
+        workspace_root,
+        target_directory,
+        workspace_members,
+        member_manifests,
+        member_info,
+    }))
+}
+
 fn prepare(
     cmd: &mut Command,
     lean_enabled: bool,
@@ -925,28 +1056,9 @@ fn prepare(
     if crate::store::is_policy_disabled_readonly()? {
         return Ok(None);
     }
-    let mut manifest_arg: Option<std::path::PathBuf> = None;
-    let mut probe_manifest_args: Vec<OsString> = Vec::new();
-    let mut iter = parsed.rest.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        let bytes = arg.as_encoded_bytes();
-        if arg == "--manifest-path" {
-            let Some(v) = iter.next() else {
-                return Ok(None);
-            };
-            probe_manifest_args.push(arg.clone());
-            probe_manifest_args.push(v.clone());
-            manifest_arg = Some(std::path::PathBuf::from(v));
-        } else if let Some(val_bytes) = bytes.strip_prefix(b"--manifest-path=") {
-            // SAFETY: val_bytes is a suffix sliced immediately after an ASCII prefix from valid OS-encoded bytes.
-            let v = unsafe { OsString::from_encoded_bytes_unchecked(val_bytes.to_vec()) };
-            probe_manifest_args.push(arg.clone());
-            manifest_arg = Some(std::path::PathBuf::from(v));
-        }
-    }
+    let Some((manifest_arg, probe_manifest_args)) = extract_manifest_args(&parsed.rest) else {
+        return Ok(None);
+    };
     let cwd = std::env::current_dir()?;
     let cache_dir = crate::store::storage_base()?.join("managed-v1/meta-cache");
     let cache_key =
@@ -958,158 +1070,11 @@ fn prepare(
         }
         None => {
             crate::fs_util::debug_log("auto", "meta-cache miss; running cargo metadata");
-            let mut probe = Command::new("cargo");
-            if let Some(tool) = &parsed.toolchain {
-                probe.arg(tool);
-            }
-            probe.args(["metadata", "--no-deps", "--frozen", "--format-version=1"]);
-            probe.args(&probe_manifest_args);
-            let metadata = probe.output()?;
-            if !metadata.status.success() {
-                return Ok(None);
-            }
-            let data: Value = serde_json::from_slice(&metadata.stdout)?;
-            let Some(target_raw) = data["target_directory"].as_str() else {
+            let Some(meta) = probe_cargo_metadata(parsed.toolchain.as_ref(), &probe_manifest_args)?
+            else {
                 return Ok(None);
             };
-            if data["build_directory"].is_null() {
-                eprintln!(
-                    "dyrust: Cargo 1.91+ is required for managed build-dir; running cargo directly"
-                );
-                return Ok(None);
-            }
-            if data["build_directory"].as_str() != Some(target_raw) {
-                return Ok(None);
-            }
-            let target_directory = canonical_path_string(Path::new(target_raw))?;
-            let workspace_root = Path::new(
-                data["workspace_root"]
-                    .as_str()
-                    .context("missing workspace")?,
-            )
-            .canonicalize()?;
-            let packages: Vec<&Value> = data["packages"].as_array().into_iter().flatten().collect();
-            let mut package_names = HashSet::new();
-            let mut workspace_members = HashSet::new();
-            let mut member_manifests = Vec::new();
-            for p in &packages {
-                if let Some(name) = p["name"].as_str() {
-                    package_names.insert(name.to_owned());
-                    workspace_members.insert(name.to_owned());
-                }
-                for target in p["targets"].as_array().into_iter().flatten() {
-                    let is_lib_like = target["kind"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .chain(target["crate_types"].as_array().into_iter().flatten())
-                        .any(|item| {
-                            matches!(
-                                item.as_str(),
-                                Some(
-                                    "lib"
-                                        | "rlib"
-                                        | "dylib"
-                                        | "cdylib"
-                                        | "staticlib"
-                                        | "proc-macro"
-                                )
-                            )
-                        });
-                    if is_lib_like && let Some(target_name) = target["name"].as_str() {
-                        workspace_members.insert(target_name.to_owned());
-                    }
-                }
-                if let Some(manifest) = p["manifest_path"].as_str() {
-                    let p = std::path::PathBuf::from(manifest);
-                    member_manifests.push(p.canonicalize().unwrap_or(p));
-                }
-            }
-            let member_norm_names: HashSet<String> =
-                package_names.iter().map(|m| m.replace('-', "_")).collect();
-            let mut member_info = Vec::new();
-            for p in &packages {
-                let Some(name) = p["name"].as_str() else {
-                    continue;
-                };
-                let Some(manifest_raw) = p["manifest_path"].as_str() else {
-                    continue;
-                };
-                let manifest_path = Path::new(manifest_raw)
-                    .canonicalize()
-                    .unwrap_or_else(|_| std::path::PathBuf::from(manifest_raw));
-                let Some(member_dir) = manifest_path.parent() else {
-                    continue;
-                };
-                let Ok(rel) = member_dir.strip_prefix(&workspace_root) else {
-                    continue;
-                };
-                let rel_dir = {
-                    let joined = rel
-                        .iter()
-                        .map(|s| s.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    if joined.is_empty() {
-                        ".".to_owned()
-                    } else {
-                        joined
-                    }
-                };
-                let mut has_proc_macro = false;
-                let mut has_build_script = false;
-                for target in p["targets"].as_array().into_iter().flatten() {
-                    let kinds = target["kind"].as_array().into_iter().flatten();
-                    let crate_types = target["crate_types"].as_array().into_iter().flatten();
-                    for item in kinds.chain(crate_types) {
-                        match item.as_str() {
-                            Some("proc-macro") => has_proc_macro = true,
-                            Some("custom-build") => has_build_script = true,
-                            _ => {}
-                        }
-                    }
-                }
-                let mut workspace_deps = Vec::new();
-                let mut has_external_path_dep = false;
-                for dep in p["dependencies"].as_array().into_iter().flatten() {
-                    let dep_name = dep["name"].as_str().unwrap_or_default();
-                    let dep_norm = dep_name.replace('-', "_");
-                    let is_ws_dep =
-                        package_names.contains(dep_name) || member_norm_names.contains(&dep_norm);
-                    if let Some(dep_path_raw) = dep["path"].as_str() {
-                        let dep_path = Path::new(dep_path_raw)
-                            .canonicalize()
-                            .unwrap_or_else(|_| std::path::PathBuf::from(dep_path_raw));
-                        if !is_ws_dep || !dep_path.starts_with(&workspace_root) {
-                            has_external_path_dep = true;
-                        }
-                    }
-                    if is_ws_dep && !dep_name.is_empty() {
-                        workspace_deps.push(dep_name.to_owned());
-                    }
-                }
-                workspace_deps.sort();
-                workspace_deps.dedup();
-                member_info.push(crate::metadata::WorkspaceMemberInfo {
-                    name: name.to_owned(),
-                    rel_dir,
-                    has_proc_macro,
-                    has_build_script,
-                    has_external_path_dep,
-                    workspace_deps,
-                });
-            }
-            member_info.sort_by(|a, b| a.name.cmp(&b.name));
-            (
-                crate::metadata::ResolvedMetadata {
-                    workspace_root,
-                    target_directory,
-                    workspace_members,
-                    member_manifests,
-                    member_info,
-                },
-                false,
-            )
+            (meta, false)
         }
     };
     let slot = resolve_slot()?;

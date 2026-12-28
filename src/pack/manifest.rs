@@ -75,32 +75,18 @@ pub(crate) fn bucket_target_path(target: &Path, bucket: &str) -> Result<PathBuf>
 pub(super) const RESTORE_KIND_DISPOSABLE: &str = "disposable";
 pub(super) const RESTORE_KIND_BACKUP: &str = "backup";
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct RestoreOwnerFile {
-    pub(super) size: u64,
-    pub(super) sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) id: Option<String>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub(super) struct RestoreStagingOwnerMarker {
     pub(super) owner: String,
     pub(super) kind: String,
     pub(super) name: String,
     pub(super) id: String,
-    #[serde(default)]
-    pub(super) allowed_dirs: BTreeSet<String>,
-    #[serde(default)]
-    pub(super) allowed_files: BTreeMap<String, RestoreOwnerFile>,
 }
 
 pub(crate) struct OwnedRestoreStaging {
     path: PathBuf,
     dir_id: crate::scan::Id,
     owner_path: PathBuf,
-    receipt_id: crate::scan::Id,
-    owned_inventory: crate::fs_util::OwnedTreeInventory,
     is_backup: bool,
     armed: bool,
 }
@@ -114,133 +100,10 @@ impl OwnedRestoreStaging {
         self.dir_id
     }
 
-    pub(crate) fn set_owned_inventory(
-        &mut self,
-        inv: crate::fs_util::OwnedTreeInventory,
-    ) -> Result<()> {
-        ensure!(
-            inv.root_id == self.dir_id,
-            "staging inventory root identity mismatch for {}",
-            self.path.display()
-        );
-        self.owned_inventory = inv;
-        Ok(())
-    }
-
-    pub(crate) fn owned_inventory(&self) -> &crate::fs_util::OwnedTreeInventory {
-        &self.owned_inventory
-    }
-
-    fn write_disposable_owner_marker(
-        &mut self,
-        allowed_dirs: BTreeSet<String>,
-        allowed_files: BTreeMap<String, RestoreOwnerFile>,
-    ) -> Result<()> {
-        if self.is_backup {
-            return Ok(());
-        }
-        let prev_fp = crate::fs_util::hash_stable_regular_file(&self.owner_path)?;
-        ensure!(
-            prev_fp.0 == self.receipt_id,
-            "restore staging owner receipt changed at {}",
-            self.owner_path.display()
-        );
-        let name = self
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid restore staging dir name")?
-            .to_owned();
-        let marker = RestoreStagingOwnerMarker {
-            owner: RESTORE_OWNER_MAGIC.to_owned(),
-            kind: RESTORE_KIND_DISPOSABLE.to_owned(),
-            name,
-            id: crate::fs_util::format_scan_id(&self.dir_id),
-            allowed_dirs,
-            allowed_files,
-        };
-        let new_fp =
-            crate::fs_util::write_json_replacing_checked(&self.owner_path, &marker, &prev_fp)?;
-        self.receipt_id = new_fp.0;
-        Ok(())
-    }
-
-    pub(crate) fn persist_allowed_archive(&mut self, entries: &Archive) -> Result<()> {
-        if self.is_backup {
-            return Ok(());
-        }
-        let mut allowed_dirs = BTreeSet::new();
-        let mut allowed_files = BTreeMap::new();
-        for (name, e) in entries {
-            let rel = relative(name)?;
-            if e.hash.is_empty() {
-                allowed_dirs.insert(name.clone());
-                for anc in rel.ancestors().skip(1) {
-                    if anc.as_os_str().is_empty() {
-                        break;
-                    }
-                    if let Some(key) = archive_rel_key(anc) {
-                        allowed_dirs.insert(key);
-                    }
-                }
-            } else {
-                for anc in rel.ancestors().skip(1) {
-                    if anc.as_os_str().is_empty() {
-                        break;
-                    }
-                    if let Some(key) = archive_rel_key(anc) {
-                        allowed_dirs.insert(key);
-                    }
-                }
-                allowed_files.insert(
-                    name.clone(),
-                    RestoreOwnerFile {
-                        size: e.size,
-                        sha256: e.hash.clone(),
-                        id: None,
-                    },
-                );
-            }
-        }
-        self.write_disposable_owner_marker(allowed_dirs, allowed_files)
-    }
-
-    pub(crate) fn persist_owned_inventory(&mut self) -> Result<()> {
-        if self.is_backup {
-            return Ok(());
-        }
-        let mut allowed_dirs = BTreeSet::new();
-        let mut allowed_files = BTreeMap::new();
-        for rel in self.owned_inventory.dirs.keys() {
-            if let Some(key) = archive_rel_key(rel) {
-                allowed_dirs.insert(key);
-            }
-        }
-        for (rel, fp) in &self.owned_inventory.files {
-            if let Some(key) = archive_rel_key(rel) {
-                allowed_files.insert(
-                    key,
-                    RestoreOwnerFile {
-                        size: fp.1,
-                        sha256: fp.3.clone(),
-                        id: Some(crate::fs_util::format_scan_id(&fp.0)),
-                    },
-                );
-            }
-        }
-        self.write_disposable_owner_marker(allowed_dirs, allowed_files)
-    }
-
     pub(crate) fn promote_to_backup(&mut self) -> Result<()> {
         if self.is_backup {
             return Ok(());
         }
-        let prev_fp = crate::fs_util::hash_stable_regular_file(&self.owner_path)?;
-        ensure!(
-            prev_fp.0 == self.receipt_id,
-            "restore staging owner receipt changed at {}",
-            self.owner_path.display()
-        );
         let name = self
             .path
             .file_name()
@@ -252,26 +115,17 @@ impl OwnedRestoreStaging {
             kind: RESTORE_KIND_BACKUP.to_owned(),
             name,
             id: crate::fs_util::format_scan_id(&self.dir_id),
-            allowed_dirs: BTreeSet::new(),
-            allowed_files: BTreeMap::new(),
         };
-        let new_fp =
-            crate::fs_util::write_json_replacing_checked(&self.owner_path, &marker, &prev_fp)?;
+        write_json_atomic(&self.owner_path, &marker, true)?;
         if let Some(parent) = self.owner_path.parent() {
             crate::fs_util::sync_dir_strict(parent)?;
         }
-        self.receipt_id = new_fp.0;
         self.is_backup = true;
         Ok(())
     }
 
     fn remove_owner_receipt(&self) {
-        if crate::fs_util::open_regular_read(&self.owner_path)
-            .ok()
-            .and_then(|f| crate::scan::identity_from_file(&self.owner_path, &f).ok())
-            .as_ref()
-            == Some(&self.receipt_id)
-        {
+        if ensure_regular(&self.owner_path).is_ok() {
             let _ = fs::remove_file(&self.owner_path);
         }
     }
@@ -279,9 +133,9 @@ impl OwnedRestoreStaging {
     pub(crate) fn commit_and_remove_backup(
         mut self,
         target_sub: &Path,
-        inv: &crate::fs_util::OwnedTreeInventory,
+        expected_id: &crate::scan::Id,
     ) -> Result<()> {
-        crate::fs_util::remove_owned_tree_checked(target_sub, inv)?;
+        crate::fs_util::remove_dir_all_checked(target_sub, expected_id)?;
         self.armed = false;
         if crate::fs_util::remove_empty_dir_checked(&self.path, &self.dir_id).is_ok() {
             self.remove_owner_receipt();
@@ -289,11 +143,8 @@ impl OwnedRestoreStaging {
         Ok(())
     }
 
-    pub(crate) fn commit_and_remove_backup_root(
-        mut self,
-        inv: &crate::fs_util::OwnedTreeInventory,
-    ) -> Result<()> {
-        crate::fs_util::remove_owned_tree_checked(&self.path, inv)?;
+    pub(crate) fn commit_and_remove_backup_root(mut self) -> Result<()> {
+        crate::fs_util::remove_dir_all_checked(&self.path, &self.dir_id)?;
         self.armed = false;
         self.remove_owner_receipt();
         Ok(())
@@ -352,20 +203,24 @@ impl Drop for OwnedRestoreStaging {
             }
             return;
         }
-        if crate::fs_util::remove_owned_tree_checked(&self.path, &self.owned_inventory).is_ok() {
-            self.remove_owner_receipt();
+        if self
+            .path
+            .join(PRESERVED_SENTINEL)
+            .symlink_metadata()
+            .is_ok()
+        {
             return;
         }
-        let _ = crate::fs_util::remove_owned_files_preserving_unknown(
-            &self.path,
-            &self.owned_inventory,
-        );
-        self.remove_owner_receipt();
-        if !matches!(
-            self.path.symlink_metadata(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        ) {
-            let _ = preserve_path_in_place_checked(&self.path, &self.dir_id);
+        match self.path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.remove_owner_receipt();
+            }
+            Ok(_) => {
+                if crate::fs_util::remove_dir_all_checked(&self.path, &self.dir_id).is_ok() {
+                    self.remove_owner_receipt();
+                }
+            }
+            Err(_) => {}
         }
     }
 }
@@ -399,25 +254,15 @@ fn create_restore_staging(parent: &Path, is_backup: bool) -> Result<OwnedRestore
         .to_owned(),
         name,
         id: crate::fs_util::format_scan_id(&dir_id),
-        allowed_dirs: BTreeSet::new(),
-        allowed_files: BTreeMap::new(),
     };
     owner_file.write_all(&serde_json::to_vec(&marker)?)?;
     owner_file.sync_all()?;
-    let receipt_id = crate::scan::identity_from_file(&owner_path, &owner_file)
-        .with_context(|| format!("inspect restore owner marker {}", owner_path.display()))?;
     drop(owner_file);
     let path = dir.keep();
     Ok(OwnedRestoreStaging {
         path,
         dir_id,
         owner_path,
-        receipt_id,
-        owned_inventory: crate::fs_util::OwnedTreeInventory {
-            root_id: dir_id,
-            dirs: BTreeMap::new(),
-            files: BTreeMap::new(),
-        },
         is_backup,
         armed: true,
     })
@@ -564,7 +409,7 @@ impl HashIndex {
         }
     }
 
-    pub(super) fn save_noclobber(&self, slot: &Path) -> Result<crate::scan::Id> {
+    pub(super) fn save_noclobber(&self, slot: &Path) -> Result<()> {
         crate::fs_util::write_json_noclobber(&slot.join("index.json"), self, true)
     }
 

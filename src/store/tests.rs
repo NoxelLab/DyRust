@@ -125,7 +125,6 @@ fn cleanup_slot_temps_and_remove_slot_leave_no_residues() -> Result<()> {
     let mut owned = slot_staging_dir(&store.slots)?;
     let stale = owned.path().to_owned();
     write_json(&stale.join("meta.json"), &serde_json::json!({}))?;
-    owned.record_owned_file("meta.json")?;
     owned.disarm();
     let unmarked = store.slots.join(format!("{SLOT_STAGING}123456789abc"));
     fs::create_dir(&unmarked)?;
@@ -1592,131 +1591,6 @@ fn open_at_base_rollback_preserves_swapped_root_and_unexpected_files() -> Result
     Ok(())
 }
 
-#[test]
-fn cleanup_slot_temps_preserves_staging_dir_with_unknown_entries() -> Result<()> {
-    let (_temp, store) = temp_store()?;
-    let mut owned_file = slot_staging_dir(&store.slots)?;
-    let file_dir = owned_file.path().to_owned();
-    let marker_file = file_dir.join("meta.json");
-    write_json(&marker_file, &serde_json::json!({"ok": true}))?;
-    owned_file.record_owned_file("meta.json")?;
-    let unknown_file = file_dir.join("foreign.txt");
-    fs::write(&unknown_file, b"keep-foreign-file")?;
-    drop(owned_file);
-    assert_eq!(fs::read(&unknown_file)?, b"keep-foreign-file");
-    cleanup_slot_temps(&store.slots)?;
-    assert_eq!(fs::read(&unknown_file)?, b"keep-foreign-file");
-
-    let mut owned_sub = slot_staging_dir(&store.slots)?;
-    let sub_dir = owned_sub.path().to_owned();
-    let nested = sub_dir.join("unexpected-dir");
-    fs::create_dir(&nested)?;
-    let nested_file = nested.join("keep.bin");
-    fs::write(&nested_file, b"keep-nested")?;
-    owned_sub.disarm();
-    cleanup_slot_temps(&store.slots)?;
-    assert_eq!(fs::read(&nested_file)?, b"keep-nested");
-    Ok(())
-}
-
-#[test]
-fn slot_staging_refuses_to_overwrite_replaced_owner_marker() -> Result<()> {
-    let (_temp, store) = temp_store()?;
-    let mut staged = slot_staging_dir(&store.slots)?;
-    let dir = staged.path().to_owned();
-    let marker = dir.join(SLOT_STAGING_OWNER_FILE);
-    let swap = store.root.join("replaced-owner");
-    fs::write(&swap, b"{\"owner\":\"foreign\"}")?;
-    fs::rename(&swap, &marker)?;
-    fs::write(dir.join("meta.json"), b"{}")?;
-    assert!(staged.record_owned_file("meta.json").is_err());
-    drop(staged);
-    assert_eq!(fs::read(&marker)?, b"{\"owner\":\"foreign\"}");
-    Ok(())
-}
-
-#[test]
-fn lease_begin_rejects_unexpected_staging_entry() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().join("store-base");
-    let store = Store::open_at_base(base)?;
-    let proj = temp.path().join("proj");
-    let target = proj.join("target");
-    fs::create_dir_all(&target)?;
-    let expected_slot = store.slots.join(
-        Meta::new(
-            proj.clone(),
-            target.to_string_lossy().into_owned(),
-            "default".into(),
-        )
-        .id()?,
-    );
-    let foreign_path = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let fp = foreign_path.clone();
-    crate::lease::set_before_lease_staging_publish_hook(
-        proj.clone(),
-        Box::new(move |staged_path| {
-            let foreign = staged_path.join("unexpected.txt");
-            let _ = fs::write(&foreign, b"keep-lease-foreign");
-            *fp.borrow_mut() = Some(foreign);
-        }),
-    );
-    let res = crate::lease::Lease::begin(crate::lease::LeaseRequest {
-        store,
-        project: proj,
-        target_dir: target.to_string_lossy().into_owned(),
-        slot: "default".into(),
-        restore_filter: pack::RestoreFilter::All,
-        clean_action: crate::auto::CleanAction::None,
-        recover_quarantine: false,
-        workspace_members: HashSet::new(),
-        workspace_member_info: Vec::new(),
-        toolchain_arg: None,
-        lean_test: false,
-    });
-    assert!(res.is_err());
-    assert!(!expected_slot.exists());
-    let foreign = foreign_path.borrow_mut().take().unwrap();
-    assert_eq!(fs::read(&foreign)?, b"keep-lease-foreign");
-    Ok(())
-}
-
-#[test]
-fn remove_slot_preserves_unexpected_file_across_error_and_reopen() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().join("store-base");
-    let store = Store::open_at_base(base.clone())?;
-    let meta = Meta::new(
-        store.root.join("proj"),
-        store
-            .root
-            .join("proj/target")
-            .to_string_lossy()
-            .into_owned(),
-        "default".into(),
-    );
-    let slot = store.slots.join(meta.id()?);
-    fs::create_dir_all(slot.join("target/debug"))?;
-    fs::write(slot.join("target/debug/a.bin"), b"orig")?;
-    let foreign_path = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let fp = foreign_path.clone();
-    meta::set_before_remove_slot_delete_hook(
-        store.slots.clone(),
-        Box::new(move |moved| {
-            let foreign = moved.join("unexpected.txt");
-            let _ = fs::write(&foreign, b"keep-remove-foreign");
-            *fp.borrow_mut() = Some(foreign);
-        }),
-    );
-    assert!(remove_slot(&slot).is_err());
-    let foreign = foreign_path.borrow_mut().take().unwrap();
-    assert_eq!(fs::read(&foreign)?, b"keep-remove-foreign");
-    drop(store);
-    let _reopened = Store::open_at_base(base)?;
-    assert_eq!(fs::read(&foreign)?, b"keep-remove-foreign");
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
 fn uninitialized_managed_report_handles_non_utf8_root() {
@@ -2107,11 +1981,9 @@ fn pending_seed_slot_is_excluded_from_pack_harvest_and_recovers_via_full_clean()
 }
 
 #[test]
-fn restore_defer_gc_stops_on_quarantined_restore_even_with_corrupt_cas_and_valid_hot() -> Result<()>
-{
+fn restore_defer_gc_rejects_unsafe_dest_with_corrupt_cas() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let base = temp.path().join("store-base");
-    let store = Store::open_at_base(base)?;
+    let store = Store::open_at_base(temp.path().join("store-base"))?;
     let proj = temp.path().join("proj");
     let target = proj.join("target");
     fs::create_dir_all(&proj)?;
@@ -2125,7 +1997,7 @@ fn restore_defer_gc_stops_on_quarantined_restore_even_with_corrupt_cas_and_valid
     let deps = slot.join("target/debug/deps");
     fs::create_dir_all(&deps)?;
     let mut payload = Vec::with_capacity(64 * 1024);
-    let mut state = 0x1234_5678u32;
+    let mut state = 0x5678_1234u32;
     for _ in 0..(64 * 1024) {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         payload.push(u8::try_from(state >> 24).unwrap());
@@ -2136,84 +2008,6 @@ fn restore_defer_gc_stops_on_quarantined_restore_even_with_corrupt_cas_and_valid
     let archive = pack::SlotArchive::read(&slot)?;
     let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
     let blob_hash = archive_entry.hash.clone();
-
-    // Place a healthy hot copy and corrupt the CAS blob payload while keeping header/size intact.
-    fs::create_dir_all(&store.hot)?;
-    let hot_path = store.hot.join(&blob_hash);
-    fs::write(&hot_path, &payload)?;
-    let hot_file = fs::OpenOptions::new().write(true).open(&hot_path)?;
-    hot_file.set_modified(
-        std::time::UNIX_EPOCH
-            .checked_add(archive_entry.mtime)
-            .unwrap(),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        hot_file.set_permissions(fs::Permissions::from_mode(archive_entry.mode & 0o777))?;
-    }
-    drop(hot_file);
-    let obj_path = store.objects.join(&blob_hash);
-    let mut obj_bytes = fs::read(&obj_path)?;
-    assert!(obj_bytes.len() > 64);
-    let mid = obj_bytes.len() / 2;
-    obj_bytes[mid] ^= 0xff;
-    fs::write(&obj_path, &obj_bytes)?;
-    assert!(blob::quick_verify(&store.objects, &blob_hash).is_ok());
-    assert!(
-        blob::quick_verify_sized(&store.objects, &blob_hash, u64::try_from(payload.len())?).is_ok()
-    );
-
-    fs::create_dir_all(&deps)?;
-    fs::write(slot.join("target/debug").join(&rlib_rel), b"previous-live")?;
-    pack::set_before_restore_publish_hook(
-        "debug".to_owned(),
-        Box::new(move |staging| {
-            let _ = fs::write(staging.join(&rlib_rel), b"tampered!");
-        }),
-    );
-    let _g = pack::set_fail_restore_rejected_rollback_once(true);
-    let err = store
-        .restore_defer_gc(&slot, &pack::RestoreFilter::All, &["proj".into()])
-        .unwrap_err();
-    let _ = pack::set_fail_restore_rejected_rollback_once(false);
-    assert!(err.is::<pack::RestoreQuarantineError>(), "{err:#}");
-    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
-    assert!(slot.join("archive.json").is_file());
-    Ok(())
-}
-
-#[test]
-fn restore_defer_gc_quarantines_on_competing_dest_with_corrupt_cas_and_valid_hot() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().join("store-base");
-    let store = Store::open_at_base(base)?;
-    let proj = temp.path().join("proj");
-    let target = proj.join("target");
-    fs::create_dir_all(&proj)?;
-    let meta = Meta::new(
-        proj,
-        target.to_string_lossy().into_owned(),
-        "default".into(),
-    );
-    let slot = store.slots.join(meta.id()?);
-    let hash_id = "9999999999999999";
-    let deps = slot.join("target/debug/deps");
-    fs::create_dir_all(&deps)?;
-    let mut payload = Vec::with_capacity(64 * 1024);
-    let mut state = 0x8765_4321u32;
-    for _ in 0..(64 * 1024) {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        payload.push(u8::try_from(state >> 24).unwrap());
-    }
-    let rlib_rel = format!("deps/libext_dep-{hash_id}.rlib");
-    fs::write(slot.join("target/debug").join(&rlib_rel), &payload)?;
-    pack::freeze_slot_filtered(&slot, &store.objects, false)?;
-    assert!(!slot.join("target/debug").exists());
-    let archive = pack::SlotArchive::read(&slot)?;
-    let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
-    let blob_hash = archive_entry.hash.clone();
-
     fs::create_dir_all(&store.hot)?;
     let hot_path = store.hot.join(&blob_hash);
     fs::write(&hot_path, &payload)?;
@@ -2234,170 +2028,21 @@ fn restore_defer_gc_quarantines_on_competing_dest_with_corrupt_cas_and_valid_hot
     let mid = obj_bytes.len() / 2;
     obj_bytes[mid] ^= 0xff;
     fs::write(&obj_path, &obj_bytes)?;
-    assert!(
-        blob::quick_verify_sized(&store.objects, &blob_hash, u64::try_from(payload.len())?).is_ok()
-    );
-
-    let competing_file = slot.join("target/debug/competing.txt");
-    let cf = competing_file.clone();
-    pack::set_before_restore_publish_hook(
-        "debug".to_owned(),
-        Box::new(move |_| {
-            let _ = fs::create_dir_all(cf.parent().unwrap());
-            let _ = fs::write(&cf, b"competing-dest");
-        }),
-    );
-    let err = store
-        .restore_defer_gc(&slot, &pack::RestoreFilter::All, &["proj".into()])
-        .unwrap_err();
-    assert!(err.is::<pack::RestoreQuarantineError>(), "{err:#}");
-    assert!(slot.join(RESTORE_PENDING_FILE).is_file());
-    assert!(slot.join("archive.json").is_file());
-    assert_eq!(fs::read(&competing_file)?, b"competing-dest");
-    Ok(())
-}
-
-#[test]
-fn restore_defer_gc_quarantines_on_competing_debuginfo_and_rejects_unsafe_dest_with_corrupt_cas()
--> Result<()> {
-    let make_corrupt_cas_hot_fixture =
-        |temp: &tempfile::TempDir, with_pdb: bool| -> Result<(Store, PathBuf, PathBuf)> {
-            let store = Store::open_at_base(temp.path().join("store-base"))?;
-            let proj = temp.path().join("proj");
-            let target = proj.join("target");
-            fs::create_dir_all(&proj)?;
-            let meta = Meta::new(
-                proj,
-                target.to_string_lossy().into_owned(),
-                "default".into(),
-            );
-            let slot = store.slots.join(meta.id()?);
-            let hash_id = "8888888888888888";
-            let deps = slot.join("target/debug/deps");
-            fs::create_dir_all(&deps)?;
-            let mut payload = Vec::with_capacity(64 * 1024);
-            let mut state = 0x5678_1234u32;
-            for _ in 0..(64 * 1024) {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                payload.push(u8::try_from(state >> 24).unwrap());
-            }
-            let rlib_rel = format!("deps/libext_dep-{hash_id}.rlib");
-            fs::write(slot.join("target/debug").join(&rlib_rel), &payload)?;
-            if with_pdb {
-                fs::write(deps.join("app.pdb"), b"archived-pdb")?;
-            }
-            pack::freeze_slot_filtered(&slot, &store.objects, false)?;
-            let archive = pack::SlotArchive::read(&slot)?;
-            let archive_entry = &archive.buckets["debug"].entries[&rlib_rel];
-            let blob_hash = archive_entry.hash.clone();
-            fs::create_dir_all(&store.hot)?;
-            let hot_path = store.hot.join(&blob_hash);
-            fs::write(&hot_path, &payload)?;
-            let hot_file = fs::OpenOptions::new().write(true).open(&hot_path)?;
-            hot_file.set_modified(
-                std::time::UNIX_EPOCH
-                    .checked_add(archive_entry.mtime)
-                    .unwrap(),
-            )?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                hot_file.set_permissions(fs::Permissions::from_mode(archive_entry.mode & 0o777))?;
-            }
-            drop(hot_file);
-            let obj_path = store.objects.join(&blob_hash);
-            let mut obj_bytes = fs::read(&obj_path)?;
-            let mid = obj_bytes.len() / 2;
-            obj_bytes[mid] ^= 0xff;
-            fs::write(&obj_path, &obj_bytes)?;
-            let pdb_path = slot.join("target/debug/deps/app.pdb");
-            Ok((store, slot, pdb_path))
-        };
-
-    // Case 1: competing @debuginfo file must quarantine rather than discard debug@debuginfo.
-    let temp1 = tempfile::tempdir()?;
-    let (store1, slot1, pdb_path) = make_corrupt_cas_hot_fixture(&temp1, true)?;
-    assert!(
-        pack::SlotArchive::read(&slot1)?
-            .buckets
-            .contains_key("debug@debuginfo")
-    );
-    let pdb_copy = pdb_path.clone();
-    pack::set_before_merge_publish_file_hook(
-        pdb_path.clone(),
-        Box::new(move |_| {
-            let _ = fs::create_dir_all(pdb_copy.parent().unwrap());
-            let _ = fs::write(&pdb_copy, b"competing-pdb");
-        }),
-    );
-    let err1 = store1
-        .restore_defer_gc(&slot1, &pack::RestoreFilter::All, &["proj".into()])
-        .unwrap_err();
-    assert!(err1.is::<pack::RestoreQuarantineError>(), "{err1:#}");
-    assert!(slot1.join(RESTORE_PENDING_FILE).is_file());
-    assert!(
-        pack::SlotArchive::read(&slot1)?
-            .buckets
-            .contains_key("debug@debuginfo")
-    );
-    assert_eq!(fs::read(&pdb_path)?, b"competing-pdb");
-
-    // Case 2: pre-existing regular file at target/debug must fail as RestorePublishError.
-    let temp2 = tempfile::tempdir()?;
-    let (store2, slot2, _) = make_corrupt_cas_hot_fixture(&temp2, false)?;
-    let unsafe_dest = slot2.join("target/debug");
+    let unsafe_dest = slot.join("target/debug");
     fs::create_dir_all(unsafe_dest.parent().unwrap())?;
     fs::write(&unsafe_dest, b"unsafe-file")?;
-    let err2 = store2
-        .restore_defer_gc(&slot2, &pack::RestoreFilter::All, &["proj".into()])
+    let err = store
+        .restore_defer_gc(&slot, &pack::RestoreFilter::All, &["proj".into()])
         .unwrap_err();
-    assert!(err2.is::<pack::RestorePublishError>(), "{err2:#}");
-    assert!(!err2.is::<pack::RestoreQuarantineError>());
-    assert!(!slot2.join(RESTORE_PENDING_FILE).exists());
+    assert!(err.is::<pack::RestorePublishError>(), "{err:#}");
+    assert!(!err.is::<pack::RestoreQuarantineError>());
+    assert!(!slot.join(RESTORE_PENDING_FILE).exists());
     assert!(
-        pack::SlotArchive::read(&slot2)?
+        pack::SlotArchive::read(&slot)?
             .buckets
             .contains_key("debug")
     );
     assert_eq!(fs::read(&unsafe_dest)?, b"unsafe-file");
-
-    // Case 3: staging verification failure with corrupt CAS + healthy hot must not discard debug.
-    let temp3 = tempfile::tempdir()?;
-    let (store3, slot3, _) = make_corrupt_cas_hot_fixture(&temp3, false)?;
-    pack::set_before_staged_verify_hook(
-        "debug".to_owned(),
-        Box::new(|staging| {
-            let _ = fs::write(staging.join("unexpected.keep"), b"keep-staged");
-        }),
-    );
-    let err3 = store3
-        .restore_defer_gc(&slot3, &pack::RestoreFilter::All, &["proj".into()])
-        .unwrap_err();
-    assert!(
-        !err3.chain().any(|c| c.is::<blob::BlobDecodeError>()),
-        "{err3:#}"
-    );
-    assert!(
-        pack::SlotArchive::read(&slot3)?
-            .buckets
-            .contains_key("debug")
-    );
-    let mut found_kept = false;
-    for entry in fs::read_dir(&slot3)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".dyrust-preserved-")
-        {
-            let cand = entry.path().join("unexpected.keep");
-            if cand.is_file() {
-                assert_eq!(fs::read(&cand)?, b"keep-staged");
-                found_kept = true;
-            }
-        }
-    }
-    assert!(found_kept);
     Ok(())
 }
 

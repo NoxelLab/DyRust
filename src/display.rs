@@ -65,35 +65,230 @@ fn format_profile_list(val: Option<&Value>) -> String {
     }
 }
 
-pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
-    let mut out = String::new();
-    if kind == ReportKind::Status {
-        let saved = report["saved_bytes"].as_u64().unwrap_or(0);
-        let logical = report["total_logical_bytes"].as_u64().unwrap_or(0);
-        if saved > 0 {
-            let pct = report["saved_percent"].as_f64().unwrap_or(0.0);
-            let stored = report["before_bytes"].as_u64().unwrap_or(0);
+fn render_status_savings(out: &mut String, report: &Value) {
+    let saved = report["saved_bytes"].as_u64().unwrap_or(0);
+    let logical = report["total_logical_bytes"].as_u64().unwrap_or(0);
+    if saved > 0 {
+        let pct = report["saved_percent"].as_f64().unwrap_or(0.0);
+        let stored = report["before_bytes"].as_u64().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "Saved: {} ({pct:.1}%) — {} logical -> {} stored",
+            format_bytes(saved),
+            format_bytes(logical),
+            format_bytes(stored)
+        );
+    } else {
+        let disk_saved = report["disk_saved_bytes"].as_u64().unwrap_or(0);
+        if disk_saved > 0 && logical > 0 {
+            let disk = report["before_disk_bytes"].as_u64().unwrap_or(0);
+            let pct = ((disk_saved as f64 / logical as f64) * 1000.0).round() / 10.0;
             let _ = writeln!(
                 out,
-                "Saved: {} ({pct:.1}%) — {} logical -> {} stored",
-                format_bytes(saved),
+                "Saved on disk: {} ({pct:.1}%) — {} logical -> {} on disk",
+                format_bytes(disk_saved),
                 format_bytes(logical),
-                format_bytes(stored)
+                format_bytes(disk)
+            );
+        }
+    }
+}
+
+fn render_managed_usage(out: &mut String, report: &Value) {
+    let before = report["before_bytes"].as_u64().unwrap_or(0);
+    let objects = report["objects_bytes"].as_u64().unwrap_or(0);
+    let pool_only = report["pool_only_objects_bytes"].as_u64().unwrap_or(0);
+    let archive_obj = report["archive_objects_bytes"].as_u64().unwrap_or(0);
+    let cas_desc = if pool_only > 0 {
+        format!(
+            "{} in CAS: {} archived, {} shared pool only",
+            format_bytes(objects),
+            format_bytes(archive_obj),
+            format_bytes(pool_only)
+        )
+    } else {
+        format!("{} in CAS", format_bytes(objects))
+    };
+    let usage_desc = match report["before_disk_bytes"].as_u64() {
+        Some(disk) if disk > 0 && disk < before => {
+            format!(
+                "{} ({} on disk, {cas_desc})",
+                format_bytes(before),
+                format_bytes(disk)
+            )
+        }
+        _ => format!("{} ({cas_desc})", format_bytes(before)),
+    };
+    let _ = writeln!(
+        out,
+        "Usage: {usage_desc}, free: {}, active builds protected: {}",
+        format_bytes(report["free_before_bytes"].as_u64().unwrap_or(0)),
+        report["active_excluded"]
+    );
+    let hot_bytes = report["hot_bytes"].as_u64().unwrap_or(0);
+    if hot_bytes > 0 {
+        let hot_disk = report["hot_disk_bytes"].as_u64().unwrap_or(hot_bytes);
+        let hot_desc = if hot_disk < hot_bytes {
+            format!(
+                "{} ({} on disk)",
+                format_bytes(hot_bytes),
+                format_bytes(hot_disk)
+            )
+        } else {
+            format_bytes(hot_bytes)
+        };
+        let _ = writeln!(out, "Hot shared layer: {hot_desc}");
+    }
+    if let Some(backend) = report["in_place_backend"]
+        .as_str()
+        .filter(|b| !b.is_empty() && *b != "none")
+    {
+        let _ = writeln!(out, "In-place compression backend: {backend}");
+    }
+    let pool_crates = report["pool_crates"].as_u64().unwrap_or(0);
+    if pool_crates > 0 {
+        let pool_obj = report["pool_objects_bytes"].as_u64().unwrap_or(0);
+        let pool_logical = report["pool_logical_bytes"].as_u64().unwrap_or(0);
+        if pool_obj > 0 {
+            let _ = writeln!(
+                out,
+                "Shared crate pool: {} crate(s) ({} logical, {} in CAS)",
+                pool_crates,
+                format_bytes(pool_logical),
+                format_bytes(pool_obj)
             );
         } else {
-            let disk_saved = report["disk_saved_bytes"].as_u64().unwrap_or(0);
-            if disk_saved > 0 && logical > 0 {
-                let disk = report["before_disk_bytes"].as_u64().unwrap_or(0);
-                let pct = ((disk_saved as f64 / logical as f64) * 1000.0).round() / 10.0;
+            let _ = writeln!(
+                out,
+                "Shared crate pool: {} crate(s) ({})",
+                pool_crates,
+                format_bytes(pool_logical)
+            );
+        }
+    }
+}
+
+fn render_slot_line(out: &mut String, slot: &Value) {
+    let mut tags = Vec::new();
+    let unpacked = format_profile_list(slot.get("unpacked_profiles"));
+    let packed = format_profile_list(slot.get("packed_profiles"));
+    if !unpacked.is_empty() {
+        tags.push(format!("unpacked=[{unpacked}]"));
+    }
+    if !packed.is_empty() {
+        tags.push(format!("packed=[{packed}]"));
+    }
+    if slot["active"] == true {
+        tags.push("active".to_owned());
+    }
+    if slot["orphaned"] == true {
+        tags.push("orphaned".to_owned());
+    }
+    let extra = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", tags.join(" "))
+    };
+    let bytes = slot["bytes"].as_u64().unwrap_or(0);
+    let size_desc = format_pair(bytes, slot["disk_bytes"].as_u64().unwrap_or(bytes));
+    let _ = writeln!(
+        out,
+        "  {} [{}] {size_desc}{extra}",
+        slot["project"].as_str().unwrap_or_default(),
+        slot["slot"].as_str().unwrap_or_default(),
+    );
+}
+
+fn render_action_summary(out: &mut String, kind: ReportKind, report: &Value, actions: &[Value]) {
+    let applied = report["applied"] == true;
+    match kind {
+        ReportKind::Status | ReportKind::Policy => {}
+        ReportKind::Pack => {
+            let pack_bytes: u64 = actions
+                .iter()
+                .filter(|a| a["action"] == "pack")
+                .map(|a| a["bytes"].as_u64().unwrap_or(0))
+                .sum();
+            let in_place_actions: Vec<&Value> = actions
+                .iter()
+                .filter(|a| a["action"] == "compress_in_place")
+                .collect();
+            let in_place_selected: u64 = in_place_actions
+                .iter()
+                .map(|a| a["bytes"].as_u64().unwrap_or(0))
+                .sum();
+            let in_place_bytes: u64 = in_place_actions
+                .iter()
+                .map(|a| {
+                    a["disk_before_bytes"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(a["disk_after_bytes"].as_u64().unwrap_or(0))
+                })
+                .sum();
+            let verb = if applied {
+                "Packed"
+            } else {
+                "Preview: selected for packing"
+            };
+            if pack_bytes > 0 || in_place_actions.is_empty() {
+                let _ = writeln!(out, "{verb}: {}", format_bytes(pack_bytes));
+            }
+            if !in_place_actions.is_empty() {
+                if applied {
+                    let _ = writeln!(
+                        out,
+                        "In-place compressed: {} saved on disk",
+                        format_bytes(in_place_bytes)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Preview: selected for in-place compression: {}",
+                        format_bytes(in_place_selected)
+                    );
+                }
+            }
+            let dedup_actions: Vec<&Value> = actions
+                .iter()
+                .filter(|a| a["action"] == "dedup_live")
+                .collect();
+            let dedup_files: u64 = dedup_actions
+                .iter()
+                .map(|a| a["files_deduplicated"].as_u64().unwrap_or(0))
+                .sum();
+            if dedup_files > 0 {
+                let dedup_bytes: u64 = dedup_actions
+                    .iter()
+                    .map(|a| a["bytes"].as_u64().unwrap_or(0))
+                    .sum();
                 let _ = writeln!(
                     out,
-                    "Saved on disk: {} ({pct:.1}%) — {} logical -> {} on disk",
-                    format_bytes(disk_saved),
-                    format_bytes(logical),
-                    format_bytes(disk)
+                    "Live deduplicated: {} saved ({} file(s))",
+                    format_bytes(dedup_bytes),
+                    dedup_files
                 );
             }
         }
+        ReportKind::Prune => {
+            let verb = if applied {
+                "Applied"
+            } else {
+                "Preview: selected for removal"
+            };
+            let _ = writeln!(
+                out,
+                "{verb}: {}",
+                format_bytes(report["planned_removal_bytes"].as_u64().unwrap_or(0))
+            );
+        }
+    }
+}
+
+pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
+    let mut out = String::new();
+    if kind == ReportKind::Status {
+        render_status_savings(&mut out, report);
     }
     let suffix = if report.get("exists") == Some(&Value::Bool(false)) {
         " (not initialized)"
@@ -131,111 +326,9 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
         return out;
     }
     if let Some(slots) = report["slots"].as_array() {
-        let before = report["before_bytes"].as_u64().unwrap_or(0);
-        let objects = report["objects_bytes"].as_u64().unwrap_or(0);
-        let pool_only = report["pool_only_objects_bytes"].as_u64().unwrap_or(0);
-        let archive_obj = report["archive_objects_bytes"].as_u64().unwrap_or(0);
-        let cas_desc = if pool_only > 0 {
-            format!(
-                "{} in CAS: {} archived, {} shared pool only",
-                format_bytes(objects),
-                format_bytes(archive_obj),
-                format_bytes(pool_only)
-            )
-        } else {
-            format!("{} in CAS", format_bytes(objects))
-        };
-        let usage_desc = match report["before_disk_bytes"].as_u64() {
-            Some(disk) if disk > 0 && disk < before => {
-                format!(
-                    "{} ({} on disk, {cas_desc})",
-                    format_bytes(before),
-                    format_bytes(disk)
-                )
-            }
-            _ => format!("{} ({cas_desc})", format_bytes(before)),
-        };
-        let _ = writeln!(
-            out,
-            "Usage: {usage_desc}, free: {}, active builds protected: {}",
-            format_bytes(report["free_before_bytes"].as_u64().unwrap_or(0)),
-            report["active_excluded"]
-        );
-        let hot_bytes = report["hot_bytes"].as_u64().unwrap_or(0);
-        if hot_bytes > 0 {
-            let hot_disk = report["hot_disk_bytes"].as_u64().unwrap_or(hot_bytes);
-            let hot_desc = if hot_disk < hot_bytes {
-                format!(
-                    "{} ({} on disk)",
-                    format_bytes(hot_bytes),
-                    format_bytes(hot_disk)
-                )
-            } else {
-                format_bytes(hot_bytes)
-            };
-            let _ = writeln!(out, "Hot shared layer: {hot_desc}");
-        }
-        if let Some(backend) = report["in_place_backend"]
-            .as_str()
-            .filter(|b| !b.is_empty() && *b != "none")
-        {
-            let _ = writeln!(out, "In-place compression backend: {backend}");
-        }
-        let pool_crates = report["pool_crates"].as_u64().unwrap_or(0);
-        if pool_crates > 0 {
-            let pool_obj = report["pool_objects_bytes"].as_u64().unwrap_or(0);
-            let pool_logical = report["pool_logical_bytes"].as_u64().unwrap_or(0);
-            if pool_obj > 0 {
-                let _ = writeln!(
-                    out,
-                    "Shared crate pool: {} crate(s) ({} logical, {} in CAS)",
-                    pool_crates,
-                    format_bytes(pool_logical),
-                    format_bytes(pool_obj)
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "Shared crate pool: {} crate(s) ({})",
-                    pool_crates,
-                    format_bytes(pool_logical)
-                );
-            }
-        }
+        render_managed_usage(&mut out, report);
         for slot in slots {
-            let mut tags = Vec::new();
-            let unpacked = format_profile_list(slot.get("unpacked_profiles"));
-            let packed = format_profile_list(slot.get("packed_profiles"));
-            if !unpacked.is_empty() {
-                tags.push(format!("unpacked=[{unpacked}]"));
-            }
-            if !packed.is_empty() {
-                tags.push(format!("packed=[{packed}]"));
-            }
-            if slot["active"] == true {
-                tags.push("active".to_owned());
-            }
-            if slot["orphaned"] == true {
-                tags.push("orphaned".to_owned());
-            }
-            let extra = if tags.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", tags.join(" "))
-            };
-            let bytes = slot["bytes"].as_u64().unwrap_or(0);
-            let size_desc = match slot["disk_bytes"].as_u64() {
-                Some(disk) if disk > 0 && disk < bytes => {
-                    format!("{} ({} on disk)", format_bytes(bytes), format_bytes(disk))
-                }
-                _ => format_bytes(bytes),
-            };
-            let _ = writeln!(
-                out,
-                "  {} [{}] {size_desc}{extra}",
-                slot["project"].as_str().unwrap_or_default(),
-                slot["slot"].as_str().unwrap_or_default(),
-            );
+            render_slot_line(&mut out, slot);
         }
         if let Some(incompat) = report["incompatible_slots"]
             .as_array()
@@ -248,89 +341,7 @@ pub(crate) fn render(kind: ReportKind, root: &Path, report: &Value) -> String {
             );
         }
         let actions = report["actions"].as_array().cloned().unwrap_or_default();
-        let applied = report["applied"] == true;
-        match kind {
-            ReportKind::Status | ReportKind::Policy => {}
-            ReportKind::Pack => {
-                let pack_bytes: u64 = actions
-                    .iter()
-                    .filter(|a| a["action"] == "pack")
-                    .map(|a| a["bytes"].as_u64().unwrap_or(0))
-                    .sum();
-                let in_place_actions: Vec<&Value> = actions
-                    .iter()
-                    .filter(|a| a["action"] == "compress_in_place")
-                    .collect();
-                let in_place_selected: u64 = in_place_actions
-                    .iter()
-                    .map(|a| a["bytes"].as_u64().unwrap_or(0))
-                    .sum();
-                let in_place_bytes: u64 = in_place_actions
-                    .iter()
-                    .map(|a| {
-                        a["disk_before_bytes"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            .saturating_sub(a["disk_after_bytes"].as_u64().unwrap_or(0))
-                    })
-                    .sum();
-                let verb = if applied {
-                    "Packed"
-                } else {
-                    "Preview: selected for packing"
-                };
-                if pack_bytes > 0 || in_place_actions.is_empty() {
-                    let _ = writeln!(out, "{verb}: {}", format_bytes(pack_bytes));
-                }
-                if !in_place_actions.is_empty() {
-                    if applied {
-                        let _ = writeln!(
-                            out,
-                            "In-place compressed: {} saved on disk",
-                            format_bytes(in_place_bytes)
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "Preview: selected for in-place compression: {}",
-                            format_bytes(in_place_selected)
-                        );
-                    }
-                }
-                let dedup_actions: Vec<&Value> = actions
-                    .iter()
-                    .filter(|a| a["action"] == "dedup_live")
-                    .collect();
-                let dedup_files: u64 = dedup_actions
-                    .iter()
-                    .map(|a| a["files_deduplicated"].as_u64().unwrap_or(0))
-                    .sum();
-                if dedup_files > 0 {
-                    let dedup_bytes: u64 = dedup_actions
-                        .iter()
-                        .map(|a| a["bytes"].as_u64().unwrap_or(0))
-                        .sum();
-                    let _ = writeln!(
-                        out,
-                        "Live deduplicated: {} saved ({} file(s))",
-                        format_bytes(dedup_bytes),
-                        dedup_files
-                    );
-                }
-            }
-            ReportKind::Prune => {
-                let verb = if applied {
-                    "Applied"
-                } else {
-                    "Preview: selected for removal"
-                };
-                let _ = writeln!(
-                    out,
-                    "{verb}: {}",
-                    format_bytes(report["planned_removal_bytes"].as_u64().unwrap_or(0))
-                );
-            }
-        }
+        render_action_summary(&mut out, kind, report, &actions);
         for action in &actions {
             let _ = writeln!(
                 out,

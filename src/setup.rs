@@ -225,247 +225,271 @@ fn macos_launch_agent_plist(exe: &Path, storage_dir: Option<&str>) -> Result<Str
     ))
 }
 
-fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result<i32> {
-    let exe = std::env::current_exe()?;
-    ensure_regular(&exe)?;
-    let storage_dir = configured_storage_dir()?;
-    if !install && !uninstall {
-        #[cfg(windows)]
-        {
-            print!("{}", windows_task_xml(&exe, storage_dir.as_deref())?);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            print!(
-                "{}",
-                macos_launch_agent_plist(&exe, storage_dir.as_deref())?
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            println!(
-                "# dyrust-maintenance.service\n{}\n# dyrust-maintenance.timer\n{}",
-                systemd_service_unit(&exe, storage_dir.as_deref())?,
-                systemd_timer_unit()
-            );
-        }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        bail!("scheduled maintenance is only supported on Windows, Linux, and macOS");
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        return Ok(0);
-    }
-
+fn print_schedule_preview(exe: &Path, storage_dir: Option<&str>) -> Result<i32> {
     #[cfg(windows)]
     {
-        if let Some(dest) = path {
-            if install {
-                ensure_parent(&dest)?;
-                let xml = windows_task_xml(&exe, storage_dir.as_deref())?;
-                write_bytes_atomic(&dest, &encode_windows_task_xml_utf16le(&xml))?;
-                println!("Wrote scheduled task XML to {}", dest.display());
-            } else {
-                let Some((existing, _)) = read_existing_text(&dest)? else {
-                    println!("Not installed in {}", dest.display());
-                    return Ok(0);
-                };
-                ensure!(
-                    existing.contains(SCHEDULE_TASK_NAME),
-                    "file does not look like a dyrust schedule definition: {}",
-                    dest.display()
-                );
-                fs::remove_file(&dest)?;
-                println!("Removed scheduled task XML from {}", dest.display());
-            }
-            return Ok(0);
-        }
-        if install {
-            let xml = windows_task_xml(&exe, storage_dir.as_deref())?;
-            let mut tmp = tempfile::Builder::new()
-                .prefix("dyrust-task-")
-                .suffix(".xml")
-                .tempfile()?;
-            std::io::Write::write_all(&mut tmp, &encode_windows_task_xml_utf16le(&xml))?;
-            std::io::Write::flush(&mut tmp)?;
-            let status = std::process::Command::new("schtasks")
-                .args(["/Create", "/F", "/TN", SCHEDULE_TASK_NAME, "/XML"])
-                .arg(tmp.path())
-                .status()?;
-            ensure!(status.success(), "schtasks /Create failed");
-            println!("Installed scheduled task {SCHEDULE_TASK_NAME}");
-        } else {
-            let exists = std::process::Command::new("schtasks")
-                .args(["/Query", "/TN", SCHEDULE_TASK_NAME])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()?
-                .success();
-            if !exists {
-                println!("Not installed ({SCHEDULE_TASK_NAME})");
-                return Ok(0);
-            }
-            let status = std::process::Command::new("schtasks")
-                .args(["/Delete", "/F", "/TN", SCHEDULE_TASK_NAME])
-                .status()?;
-            ensure!(status.success(), "schtasks /Delete failed");
-            println!("Removed scheduled task {SCHEDULE_TASK_NAME}");
-        }
-        Ok(0)
+        print!("{}", windows_task_xml(exe, storage_dir)?);
     }
-
     #[cfg(target_os = "macos")]
     {
-        let custom = path.is_some();
-        let dest = match path {
-            Some(p) => p,
-            None => std::env::home_dir()
-                .context("missing home directory")?
-                .join("Library/LaunchAgents/dev.noxellab.dyrust.maintenance.plist"),
-        };
+        print!("{}", macos_launch_agent_plist(exe, storage_dir)?);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        println!(
+            "# dyrust-maintenance.service\n{}\n# dyrust-maintenance.timer\n{}",
+            systemd_service_unit(exe, storage_dir)?,
+            systemd_timer_unit()
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (exe, storage_dir);
+        bail!("scheduled maintenance is only supported on Windows, Linux, and macOS");
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn run_schedule_windows(
+    exe: &Path,
+    storage_dir: Option<&str>,
+    install: bool,
+    path: Option<PathBuf>,
+) -> Result<i32> {
+    if let Some(dest) = path {
         if install {
             ensure_parent(&dest)?;
-            write_text_atomic(
-                &dest,
-                &macos_launch_agent_plist(&exe, storage_dir.as_deref())?,
-            )?;
-            if !custom {
-                let _ = std::process::Command::new("launchctl")
-                    .args(["unload", "-w"])
-                    .arg(&dest)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                let status = std::process::Command::new("launchctl")
-                    .args(["load", "-w"])
-                    .arg(&dest)
-                    .status()?;
-                ensure!(status.success(), "launchctl load failed");
-            }
-            println!("Installed LaunchAgent in {}", dest.display());
+            let xml = windows_task_xml(exe, storage_dir)?;
+            write_bytes_atomic(&dest, &encode_windows_task_xml_utf16le(&xml))?;
+            println!("Wrote scheduled task XML to {}", dest.display());
         } else {
             let Some((existing, _)) = read_existing_text(&dest)? else {
                 println!("Not installed in {}", dest.display());
                 return Ok(0);
             };
             ensure!(
-                existing.contains("dev.noxellab.dyrust.maintenance"),
-                "file does not look like a dyrust LaunchAgent: {}",
+                existing.contains(SCHEDULE_TASK_NAME),
+                "file does not look like a dyrust schedule definition: {}",
                 dest.display()
             );
-            if !custom {
-                match std::process::Command::new("launchctl")
-                    .args(["unload", "-w"])
-                    .arg(&dest)
-                    .status()
-                {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => {
-                        eprintln!("dyrust: warning: launchctl unload exited with {status}");
-                    }
-                    Err(err) => {
-                        eprintln!("dyrust: warning: launchctl unload failed: {err}");
-                    }
+            fs::remove_file(&dest)?;
+            println!("Removed scheduled task XML from {}", dest.display());
+        }
+        return Ok(0);
+    }
+    if install {
+        let xml = windows_task_xml(exe, storage_dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("dyrust-task-")
+            .suffix(".xml")
+            .tempfile()?;
+        std::io::Write::write_all(&mut tmp, &encode_windows_task_xml_utf16le(&xml))?;
+        std::io::Write::flush(&mut tmp)?;
+        let status = std::process::Command::new("schtasks")
+            .args(["/Create", "/F", "/TN", SCHEDULE_TASK_NAME, "/XML"])
+            .arg(tmp.path())
+            .status()?;
+        ensure!(status.success(), "schtasks /Create failed");
+        println!("Installed scheduled task {SCHEDULE_TASK_NAME}");
+    } else {
+        let exists = std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", SCHEDULE_TASK_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?
+            .success();
+        if !exists {
+            println!("Not installed ({SCHEDULE_TASK_NAME})");
+            return Ok(0);
+        }
+        let status = std::process::Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", SCHEDULE_TASK_NAME])
+            .status()?;
+        ensure!(status.success(), "schtasks /Delete failed");
+        println!("Removed scheduled task {SCHEDULE_TASK_NAME}");
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+fn run_schedule_macos(
+    exe: &Path,
+    storage_dir: Option<&str>,
+    install: bool,
+    path: Option<PathBuf>,
+) -> Result<i32> {
+    let custom = path.is_some();
+    let dest = match path {
+        Some(p) => p,
+        None => std::env::home_dir()
+            .context("missing home directory")?
+            .join("Library/LaunchAgents/dev.noxellab.dyrust.maintenance.plist"),
+    };
+    if install {
+        ensure_parent(&dest)?;
+        write_text_atomic(&dest, &macos_launch_agent_plist(exe, storage_dir)?)?;
+        if !custom {
+            let _ = std::process::Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&dest)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let status = std::process::Command::new("launchctl")
+                .args(["load", "-w"])
+                .arg(&dest)
+                .status()?;
+            ensure!(status.success(), "launchctl load failed");
+        }
+        println!("Installed LaunchAgent in {}", dest.display());
+    } else {
+        let Some((existing, _)) = read_existing_text(&dest)? else {
+            println!("Not installed in {}", dest.display());
+            return Ok(0);
+        };
+        ensure!(
+            existing.contains("dev.noxellab.dyrust.maintenance"),
+            "file does not look like a dyrust LaunchAgent: {}",
+            dest.display()
+        );
+        if !custom {
+            match std::process::Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&dest)
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    eprintln!("dyrust: warning: launchctl unload exited with {status}");
+                }
+                Err(err) => {
+                    eprintln!("dyrust: warning: launchctl unload failed: {err}");
                 }
             }
-            fs::remove_file(&dest)?;
-            println!("Removed LaunchAgent from {}", dest.display());
         }
-        Ok(0)
+        fs::remove_file(&dest)?;
+        println!("Removed LaunchAgent from {}", dest.display());
     }
+    Ok(0)
+}
 
+#[cfg(target_os = "linux")]
+fn run_schedule_linux(
+    exe: &Path,
+    storage_dir: Option<&str>,
+    install: bool,
+    path: Option<PathBuf>,
+) -> Result<i32> {
+    let custom = path.is_some();
+    let dir = match path {
+        Some(p) => p,
+        None => {
+            if let Some(xdg) =
+                std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
+            {
+                PathBuf::from(xdg).join("systemd/user")
+            } else {
+                std::env::home_dir()
+                    .context("missing home directory")?
+                    .join(".config/systemd/user")
+            }
+        }
+    };
+    let service = dir.join("dyrust-maintenance.service");
+    let timer = dir.join("dyrust-maintenance.timer");
+    if install {
+        if !dir.exists() {
+            fs::create_dir_all(&dir)?;
+        }
+        ensure_dir(&dir)?;
+        write_text_atomic(&service, &systemd_service_unit(exe, storage_dir)?)?;
+        write_text_atomic(&timer, systemd_timer_unit())?;
+        if !custom {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            let status = std::process::Command::new("systemctl")
+                .args(["--user", "enable", "--now", "dyrust-maintenance.timer"])
+                .status()?;
+            ensure!(status.success(), "systemctl --user enable failed");
+        }
+        println!("Installed systemd user timer in {}", dir.display());
+    } else {
+        let mut owned = Vec::new();
+        for f in [&timer, &service] {
+            if let Some((existing, _)) = read_existing_text(f)? {
+                ensure!(
+                    existing.contains("DyRust"),
+                    "file does not look like a dyrust systemd unit: {}",
+                    f.display()
+                );
+                owned.push(f);
+            }
+        }
+        if !owned.is_empty() && !custom {
+            match std::process::Command::new("systemctl")
+                .args(["--user", "disable", "--now", "dyrust-maintenance.timer"])
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    eprintln!("dyrust: warning: systemctl --user disable exited with {status}");
+                }
+                Err(err) => {
+                    eprintln!("dyrust: warning: systemctl --user disable failed: {err}");
+                }
+            }
+        }
+        let removed = !owned.is_empty();
+        for f in owned {
+            fs::remove_file(f)?;
+        }
+        if removed && !custom {
+            match std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    eprintln!(
+                        "dyrust: warning: systemctl --user daemon-reload exited with {status}"
+                    );
+                }
+                Err(err) => {
+                    eprintln!("dyrust: warning: systemctl --user daemon-reload failed: {err}");
+                }
+            }
+        }
+        if removed {
+            println!("Removed systemd user timer from {}", dir.display());
+        } else {
+            println!("Not installed in {}", dir.display());
+        }
+    }
+    Ok(0)
+}
+
+fn run_schedule(install: bool, uninstall: bool, path: Option<PathBuf>) -> Result<i32> {
+    let exe = std::env::current_exe()?;
+    ensure_regular(&exe)?;
+    let storage_dir = configured_storage_dir()?;
+    if !install && !uninstall {
+        return print_schedule_preview(&exe, storage_dir.as_deref());
+    }
+    #[cfg(windows)]
+    {
+        run_schedule_windows(&exe, storage_dir.as_deref(), install, path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_schedule_macos(&exe, storage_dir.as_deref(), install, path)
+    }
     #[cfg(target_os = "linux")]
     {
-        let custom = path.is_some();
-        let dir = match path {
-            Some(p) => p,
-            None => {
-                if let Some(xdg) =
-                    std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute())
-                {
-                    PathBuf::from(xdg).join("systemd/user")
-                } else {
-                    std::env::home_dir()
-                        .context("missing home directory")?
-                        .join(".config/systemd/user")
-                }
-            }
-        };
-        let service = dir.join("dyrust-maintenance.service");
-        let timer = dir.join("dyrust-maintenance.timer");
-        if install {
-            if !dir.exists() {
-                fs::create_dir_all(&dir)?;
-            }
-            ensure_dir(&dir)?;
-            write_text_atomic(
-                &service,
-                &systemd_service_unit(&exe, storage_dir.as_deref())?,
-            )?;
-            write_text_atomic(&timer, systemd_timer_unit())?;
-            if !custom {
-                let _ = std::process::Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .status();
-                let status = std::process::Command::new("systemctl")
-                    .args(["--user", "enable", "--now", "dyrust-maintenance.timer"])
-                    .status()?;
-                ensure!(status.success(), "systemctl --user enable failed");
-            }
-            println!("Installed systemd user timer in {}", dir.display());
-        } else {
-            let mut owned = Vec::new();
-            for f in [&timer, &service] {
-                if let Some((existing, _)) = read_existing_text(f)? {
-                    ensure!(
-                        existing.contains("DyRust"),
-                        "file does not look like a dyrust systemd unit: {}",
-                        f.display()
-                    );
-                    owned.push(f);
-                }
-            }
-            if !owned.is_empty() && !custom {
-                match std::process::Command::new("systemctl")
-                    .args(["--user", "disable", "--now", "dyrust-maintenance.timer"])
-                    .status()
-                {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => {
-                        eprintln!("dyrust: warning: systemctl --user disable exited with {status}");
-                    }
-                    Err(err) => {
-                        eprintln!("dyrust: warning: systemctl --user disable failed: {err}");
-                    }
-                }
-            }
-            let removed = !owned.is_empty();
-            for f in owned {
-                fs::remove_file(f)?;
-            }
-            if removed && !custom {
-                match std::process::Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .status()
-                {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => {
-                        eprintln!(
-                            "dyrust: warning: systemctl --user daemon-reload exited with {status}"
-                        );
-                    }
-                    Err(err) => {
-                        eprintln!("dyrust: warning: systemctl --user daemon-reload failed: {err}");
-                    }
-                }
-            }
-            if removed {
-                println!("Removed systemd user timer from {}", dir.display());
-            } else {
-                println!("Not installed in {}", dir.display());
-            }
-        }
-        Ok(0)
+        run_schedule_linux(&exe, storage_dir.as_deref(), install, path)
     }
-
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (install, uninstall, path);

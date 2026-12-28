@@ -13,7 +13,6 @@ const RAW: &[u8] = b"DyRaw01\0";
 const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 const TEMP: &str = ".dyrust-blob-";
 const TEMP_OWNER_SUFFIX: &str = ".owner";
-const BLOB_TEMP_OWNER_MAGIC: &str = "dyrust-blob-temp-v1";
 const SMALL_IO_BUF: usize = 16 * 1024;
 const LARGE_IO_BUF: usize = 128 * 1024;
 const ZSTD_CONTENT_CHECKSUM_FLAG: u8 = 0x04;
@@ -29,58 +28,11 @@ impl std::fmt::Display for BlobDecodeError {
 
 impl std::error::Error for BlobDecodeError {}
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct BlobTempOwnerMarker {
-    owner: String,
-    name: String,
-    id: String,
-}
-
-struct BlobTempOwnerGuard(Option<(std::path::PathBuf, crate::scan::Id)>);
-
-impl Drop for BlobTempOwnerGuard {
-    fn drop(&mut self) {
-        if let Some((path, expected_id)) = self.0.take()
-            && open_regular_read(&path)
-                .ok()
-                .and_then(|f| crate::scan::identity_from_file(&path, &f).ok())
-                .as_ref()
-                == Some(&expected_id)
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn create_owned_blob_temp(dir: &Path) -> Result<(tempfile::NamedTempFile, BlobTempOwnerGuard)> {
-    let temp = tempfile::Builder::new()
+fn create_blob_temp(dir: &Path) -> Result<tempfile::NamedTempFile> {
+    Ok(tempfile::Builder::new()
         .prefix(TEMP)
         .rand_bytes(12)
-        .tempfile_in(dir)?;
-    let temp_name = temp
-        .path()
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("invalid blob temp name")?
-        .to_owned();
-    let temp_id = crate::scan::identity_from_file(temp.path(), temp.as_file())
-        .with_context(|| format!("read blob temp identity {:?}", temp.path()))?;
-    let owner_path = dir.join(format!("{temp_name}{TEMP_OWNER_SUFFIX}"));
-    let mut owner_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&owner_path)?;
-    let marker = BlobTempOwnerMarker {
-        owner: BLOB_TEMP_OWNER_MAGIC.to_owned(),
-        name: temp_name,
-        id: crate::fs_util::format_scan_id(&temp_id),
-    };
-    owner_file.write_all(&serde_json::to_vec(&marker)?)?;
-    owner_file.sync_all()?;
-    let receipt_id = crate::scan::identity_from_file(&owner_path, &owner_file)
-        .with_context(|| format!("read blob owner marker identity {owner_path:?}"))?;
-    drop(owner_file);
-    Ok((temp, BlobTempOwnerGuard(Some((owner_path, receipt_id)))))
+        .tempfile_in(dir)?)
 }
 
 pub(crate) struct RestoreScratch {
@@ -121,6 +73,11 @@ impl PackScratch {
     }
 }
 
+fn is_blob_temp_name(name: &str) -> bool {
+    name.strip_prefix(TEMP)
+        .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 pub(crate) fn cleanup_temps(dir: &Path) -> Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
@@ -128,71 +85,32 @@ pub(crate) fn cleanup_temps(dir: &Path) -> Result<()> {
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        let Some(stem) = name_str.strip_suffix(TEMP_OWNER_SUFFIX) else {
+        let is_temp = is_blob_temp_name(name_str);
+        let is_owner = name_str
+            .strip_suffix(TEMP_OWNER_SUFFIX)
+            .is_some_and(is_blob_temp_name);
+        if !is_temp && !is_owner {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = path.symlink_metadata() else {
             continue;
         };
-        if !stem
-            .strip_prefix(TEMP)
-            .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
+            continue;
+        }
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
         {
-            continue;
-        }
-        let owner_path = item.path();
-        let Ok(owner_file) = open_regular_read(&owner_path) else {
-            continue;
-        };
-        let Ok(receipt_id) = crate::scan::identity_from_file(&owner_path, &owner_file) else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        if owner_file.take(4096).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let Ok(marker) = serde_json::from_slice::<BlobTempOwnerMarker>(&bytes) else {
-            continue;
-        };
-        if marker.owner != BLOB_TEMP_OWNER_MAGIC || marker.name != stem {
-            continue;
-        }
-        let target_path = dir.join(&marker.name);
-        let remove_owner = match target_path.symlink_metadata() {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Ok(meta) => {
-                if !is_plain_path(&target_path, &meta) || !meta.is_file() {
-                    true
-                } else {
-                    let target_id = open_regular_read(&target_path)
-                        .ok()
-                        .and_then(|f| crate::scan::identity_from_file(&target_path, &f).ok());
-                    match target_id {
-                        Some(id) if crate::fs_util::format_scan_id(&id) == marker.id => {
-                            match fs::remove_file(&target_path) {
-                                Ok(()) => true,
-                                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                                Err(_) => false,
-                            }
-                        }
-                        Some(_) => true,
-                        None => false,
-                    }
-                }
-            }
-            Err(_) => false,
-        };
-        if remove_owner
-            && open_regular_read(&owner_path)
-                .ok()
-                .and_then(|f| crate::scan::identity_from_file(&owner_path, &f).ok())
-                .as_ref()
-                == Some(&receipt_id)
-        {
-            let _ = fs::remove_file(&owner_path);
+            crate::fs_util::debug_log(
+                "blob",
+                format!("failed to clean temp file {}: {err}", path.display()),
+            );
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
 pub(crate) fn digest(source: &Path, size: u64) -> Result<String> {
     copy_hashed(&mut open_regular_read(source)?, &mut io::sink(), size)
 }
@@ -295,7 +213,7 @@ pub(crate) fn publish_file_with_scratch(
         } else {
             false
         };
-        let (mut temp, _owner_guard) = create_owned_blob_temp(dir)?;
+        let mut temp = create_blob_temp(dir)?;
         let out = temp.as_file_mut();
         if use_zstd {
             out.write_all(&scratch.zstd_buf)?;
@@ -312,7 +230,7 @@ pub(crate) fn publish_file_with_scratch(
         return Ok(key);
     }
 
-    let (mut temp, _owner_guard) = create_owned_blob_temp(dir)?;
+    let mut temp = create_blob_temp(dir)?;
     let out = temp.as_file_mut();
     scratch.encoder.reinit()?;
     scratch.encoder.set_pledged_src_size(Some(size))?;
@@ -573,38 +491,12 @@ pub(crate) fn quick_verify(dir: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-type BlobLinkCountHook = Box<dyn FnOnce(&Path)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static AFTER_BLOB_LINK_COUNT_HOOK: std::cell::RefCell<Option<(std::path::PathBuf, BlobLinkCountHook)>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn after_blob_link_count_hook(path: &Path) {
-    let hook = AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = cur.as_ref().is_some_and(|(want, _)| want == path);
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(path);
-    }
-}
-
 fn open_published_blob(dir: &Path, key: &str) -> Result<File> {
     let path = dir.join(key);
     let delays = [1u64, 2, 5, 10, 20, 40];
     let mut file = open_regular_read(&path)?;
     for attempt in 0..=delays.len() {
         let nlink = crate::fs_util::file_link_count(&file)?;
-        #[cfg(test)]
-        after_blob_link_count_hook(&path);
         match nlink {
             1 => return Ok(file),
             2 if attempt < delays.len() => {
@@ -922,41 +814,18 @@ mod tests {
     }
 
     #[test]
-    fn clean_only_owned_staging_files() -> Result<()> {
+    fn clean_only_staging_files() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path();
-        let (owned_tmp, mut owned_guard) = create_owned_blob_temp(dir)?;
-        let owned_path = owned_tmp.path().to_owned();
-        let (f, mut tp) = owned_tmp.into_parts();
-        tp.disable_cleanup(true);
-        drop(f);
-        drop(tp);
-        owned_guard.0 = None;
-        let owner_path = dir.join(format!(
-            "{}{TEMP_OWNER_SUFFIX}",
-            owned_path.file_name().unwrap().to_string_lossy()
-        ));
-
-        let (swapped_tmp, mut swapped_guard) = create_owned_blob_temp(dir)?;
-        let swapped_path = swapped_tmp.path().to_owned();
-        let (sf, mut stp) = swapped_tmp.into_parts();
-        stp.disable_cleanup(true);
-        drop(sf);
-        drop(stp);
-        swapped_guard.0 = None;
-        let alt = dir.join("alt-keep");
-        fs::write(&alt, b"swapped")?;
-        fs::rename(&alt, &swapped_path)?;
-
-        let unmarked = dir.join(format!("{TEMP}123456789abc"));
+        let temp_file = dir.join(format!("{TEMP}123456789abc"));
+        let owner_file = dir.join(format!("{TEMP}123456789abc{TEMP_OWNER_SUFFIX}"));
         let other = dir.join(format!("{TEMP}other"));
-        fs::write(&unmarked, "unmarked")?;
+        fs::write(&temp_file, "temp")?;
+        fs::write(&owner_file, "owner")?;
         fs::write(&other, "keep")?;
         cleanup_temps(dir)?;
-        assert!(!owned_path.exists());
-        assert!(!owner_path.exists());
-        assert_eq!(fs::read(&swapped_path)?, b"swapped");
-        assert_eq!(fs::read(&unmarked)?, b"unmarked");
+        assert!(!temp_file.exists());
+        assert!(!owner_file.exists());
         assert_eq!(fs::read(&other)?, b"keep");
         Ok(())
     }
@@ -1359,107 +1228,6 @@ mod tests {
             verify(dir, &expected_key, size)?;
             assert!(single_link(&open_regular_read(&dir.join(&expected_key))?)?);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn open_published_blob_accepts_transient_link_completing_between_observations() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
-        let payload = b"transient-link-blob".to_vec();
-        let src = dir.join("src");
-        fs::write(&src, &payload)?;
-        let key = store(dir, &src)?;
-        let blob_path = dir.join(&key);
-        let temp_link = dir.join("temp-link");
-        fs::hard_link(&blob_path, &temp_link)?;
-
-        let link_copy = temp_link.clone();
-        AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                blob_path.clone(),
-                Box::new(move |_| {
-                    let _ = fs::remove_file(&link_copy);
-                }),
-            ));
-        });
-        verify(dir, &key, payload.len() as u64)?;
-        assert!(!temp_link.exists());
-
-        fs::hard_link(&blob_path, &temp_link)?;
-        let link_copy2 = temp_link.clone();
-        AFTER_BLOB_LINK_COUNT_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                blob_path.clone(),
-                Box::new(move |_| {
-                    let _ = fs::remove_file(&link_copy2);
-                }),
-            ));
-        });
-        quick_verify_sized(dir, &key, payload.len() as u64)?;
-        assert!(!temp_link.exists());
-
-        fs::hard_link(&blob_path, &temp_link)?;
-        assert!(verify(dir, &key, payload.len() as u64).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_temps_retains_owner_receipt_on_delete_failure_and_retries() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path();
-        let temp_name = format!("{TEMP}111111222222");
-        let temp_path = dir.join(&temp_name);
-        let owner_path = dir.join(format!("{temp_name}{TEMP_OWNER_SUFFIX}"));
-        fs::write(&temp_path, b"temp-blob")?;
-        let temp_id = {
-            let f = open_regular_read(&temp_path)?;
-            crate::scan::identity_from_file(&temp_path, &f)?
-        };
-        let marker = BlobTempOwnerMarker {
-            owner: BLOB_TEMP_OWNER_MAGIC.to_owned(),
-            name: temp_name,
-            id: crate::fs_util::format_scan_id(&temp_id),
-        };
-        fs::write(&owner_path, serde_json::to_vec(&marker)?)?;
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            let locked = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&temp_path)?;
-            cleanup_temps(dir)?;
-            assert!(temp_path.is_file());
-            assert!(owner_path.is_file());
-            drop(locked);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let orig_mode = fs::metadata(dir)?.permissions().mode();
-            let mut ro_perms = fs::metadata(dir)?.permissions();
-            ro_perms.set_mode(0o555);
-            fs::set_permissions(dir, ro_perms)?;
-            let can_unlink = fs::remove_file(&temp_path).is_ok();
-            if can_unlink {
-                let mut restore = fs::metadata(dir)?.permissions();
-                restore.set_mode(orig_mode);
-                fs::set_permissions(dir, restore)?;
-                return Ok(());
-            }
-            cleanup_temps(dir)?;
-            assert!(temp_path.is_file());
-            assert!(owner_path.is_file());
-            let mut restore = fs::metadata(dir)?.permissions();
-            restore.set_mode(orig_mode);
-            fs::set_permissions(dir, restore)?;
-        }
-
-        cleanup_temps(dir)?;
-        assert!(!temp_path.exists());
-        assert!(!owner_path.exists());
         Ok(())
     }
 }

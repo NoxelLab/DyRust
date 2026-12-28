@@ -2,8 +2,7 @@ use crate::{
     blob,
     fs_util::{
         ensure_dir_create, file_disk_bytes, file_link_count, is_plain_path, open_regular_read,
-        open_regular_read_and_meta, set_file_metadata_no_write, try_open_lock_exclusive,
-        try_reflink_with_id, valid_key,
+        set_file_metadata_no_write, try_open_lock_exclusive, try_reflink, valid_key,
     },
     layout, os_compress, pack, scan,
 };
@@ -23,63 +22,8 @@ pub(crate) const HOT_MIN_FILE_BYTES: u64 = 64 * 1024;
 const HOT_TEMP: &str = ".dyrust-hot-";
 const HOT_CMP_TEMP: &str = ".dyrust-hot-cmp-";
 const APFS_TEMP: &str = ".dyrust-apfs-";
-const HOT_TEMP_OWNER_SUFFIX: &str = ".owner";
-const HOT_TEMP_OWNER_MAGIC: &str = "dyrust-hot-temp-v1";
 const DEDUP_TEMP: &str = ".dyrust-dedup-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct HotTempOwnerMarker {
-    owner: String,
-    name: String,
-    id: String,
-}
-
-struct HotTempOwnerGuard(Option<(PathBuf, scan::Id, PathBuf, scan::Id)>);
-
-impl Drop for HotTempOwnerGuard {
-    fn drop(&mut self) {
-        if let Some((owner_path, expected_receipt_id, tmp_path, expected_tmp_id)) = self.0.take() {
-            let tmp_clear = match tmp_path.symlink_metadata() {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                Ok(_) => open_regular_read(&tmp_path)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(&tmp_path, &f).ok())
-                    .is_some_and(|id| id != expected_tmp_id),
-                Err(_) => false,
-            };
-            if tmp_clear
-                && open_regular_read(&owner_path)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(&owner_path, &f).ok())
-                    .as_ref()
-                    == Some(&expected_receipt_id)
-            {
-                let _ = fs::remove_file(owner_path);
-            }
-        }
-    }
-}
-
-fn write_hot_temp_owner(hot_dir: &Path, name: &str, id: &scan::Id) -> Result<(PathBuf, scan::Id)> {
-    use std::io::Write as _;
-    let owner_path = hot_dir.join(format!("{name}{HOT_TEMP_OWNER_SUFFIX}"));
-    let mut owner_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&owner_path)?;
-    let receipt_id = scan::identity_from_file(&owner_path, &owner_file)?;
-    let mut partial_guard = TempFileGuard(Some((owner_path.clone(), Some(receipt_id))));
-    let marker = HotTempOwnerMarker {
-        owner: HOT_TEMP_OWNER_MAGIC.to_owned(),
-        name: name.to_owned(),
-        id: crate::fs_util::format_scan_id(id),
-    };
-    owner_file.write_all(&serde_json::to_vec(&marker)?)?;
-    owner_file.sync_all()?;
-    partial_guard.0 = None;
-    Ok((owner_path, receipt_id))
-}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LiveDedupStats {
@@ -90,17 +34,14 @@ pub(crate) struct LiveDedupStats {
     pub hardlinked: usize,
 }
 
-struct TempFileGuard(Option<(PathBuf, Option<scan::Id>)>);
+struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
     fn cleanup(&mut self) {
-        if let Some((path, expected_id)) = self.0.take()
-            && let Some(want) = expected_id
-            && open_regular_read(&path)
-                .ok()
-                .and_then(|f| scan::identity_from_file(&path, &f).ok())
-                .as_ref()
-                == Some(&want)
+        if let Some(path) = self.0.take()
+            && let Ok(meta) = path.symlink_metadata()
+            && is_plain_path(&path, &meta)
+            && meta.is_file()
         {
             let _ = fs::remove_file(path);
         }
@@ -135,42 +76,6 @@ fn copy_id(id: &scan::Id) -> scan::Id {
     #[cfg(any(unix, windows))]
     {
         *id
-    }
-}
-
-#[cfg(test)]
-type DedupReplaceHook = Box<dyn FnOnce(&Path, &Path)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static BEFORE_DEDUP_REPLACE_HOOK: std::cell::RefCell<Option<(PathBuf, DedupReplaceHook)>> = const { std::cell::RefCell::new(None) };
-    static FAIL_HOT_TEMP_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FAIL_HOT_TEMP_COMPRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn take_fail_hot_temp_owner(_path: &Path) -> bool {
-    FAIL_HOT_TEMP_OWNER.with(|f| f.replace(false))
-}
-
-#[cfg(test)]
-fn take_fail_hot_temp_compress(_path: &Path) -> bool {
-    FAIL_HOT_TEMP_COMPRESS.with(|f| f.replace(false))
-}
-
-#[cfg(test)]
-fn before_dedup_replace_hook(canonical: &Path, other: &Path) {
-    let hook = BEFORE_DEDUP_REPLACE_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = cur.as_ref().is_some_and(|(want, _)| want == other);
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(canonical, other);
     }
 }
 
@@ -303,28 +208,20 @@ pub(crate) fn dedup_live_slots(
     Ok((stats, touched))
 }
 
-pub(crate) fn dedup_live_slots_interruptible(
+type LockedDedupSlot = (PathBuf, PathBuf, HashSet<String>);
+
+fn lock_dedup_slots(
     slot_paths: &[PathBuf],
-    hot_lock_path: &Path,
     should_stop: &(impl Fn(&Path) -> bool + Sync),
-) -> Result<(LiveDedupStats, HashSet<PathBuf>, bool)> {
-    if slot_paths.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new(), false));
-    }
-    let Some(_hot_guard) = try_open_lock_exclusive(hot_lock_path)? else {
-        return Ok((LiveDedupStats::default(), HashSet::new(), false));
-    };
+) -> (Vec<LockedDedupSlot>, Vec<fs::File>, bool) {
     let mut sorted = slot_paths.to_vec();
     sorted.sort();
     sorted.dedup();
-    if sorted.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new(), false));
-    }
     let mut locked_slots = Vec::new();
-    let mut _lease_guards = Vec::new();
+    let mut lease_guards = Vec::new();
     for slot_path in sorted {
         if should_stop(&slot_path) {
-            return Ok((LiveDedupStats::default(), HashSet::new(), true));
+            return (Vec::new(), Vec::new(), true);
         }
         let Ok(Some(guard)) = try_open_lock_exclusive(&slot_path.join("lease.lock")) else {
             continue;
@@ -346,16 +243,19 @@ pub(crate) fn dedup_live_slots_interruptible(
         }
         let norm = normalized_members(&meta.workspace_members.into_iter().collect());
         locked_slots.push((slot_path, target, norm));
-        _lease_guards.push(guard);
+        lease_guards.push(guard);
     }
-    if locked_slots.len() < 2 {
-        return Ok((LiveDedupStats::default(), HashSet::new(), false));
-    }
-    let any_stop = || locked_slots.iter().any(|(p, _, _)| should_stop(p));
+    (locked_slots, lease_guards, false)
+}
+
+fn collect_dedup_candidates(
+    locked_slots: &[LockedDedupSlot],
+    any_stop: &impl Fn() -> bool,
+) -> (Vec<DedupCandidate>, bool) {
     let mut candidates = Vec::new();
     for (slot_idx, (slot_path, target, norm_members)) in locked_slots.iter().enumerate() {
         if any_stop() {
-            return Ok((LiveDedupStats::default(), HashSet::new(), true));
+            return (Vec::new(), true);
         }
         let backend = os_compress::detect_backend(target);
         let Ok(buckets) = pack::discover_live_buckets(target) else {
@@ -363,7 +263,7 @@ pub(crate) fn dedup_live_slots_interruptible(
         };
         for (bucket, root, files_only) in buckets {
             if any_stop() {
-                return Ok((LiveDedupStats::default(), HashSet::new(), true));
+                return (Vec::new(), true);
             }
             if files_only
                 || bucket == pack::ROOT_BUCKET
@@ -379,11 +279,117 @@ pub(crate) fn dedup_live_slots_interruptible(
                 backend,
             };
             for sub in ["deps", "build"] {
-                if walk_dedup_candidates(&root, sub, &ctx, &any_stop, &mut candidates) {
-                    return Ok((LiveDedupStats::default(), HashSet::new(), true));
+                if walk_dedup_candidates(&root, sub, &ctx, any_stop, &mut candidates) {
+                    return (Vec::new(), true);
                 }
             }
         }
+    }
+    (candidates, false)
+}
+
+fn candidate_matches_meta(cand: &DedupCandidate) -> Option<Option<u64>> {
+    let meta = cand.path.symlink_metadata().ok()?;
+    if !is_plain_path(&cand.path, &meta) || !meta.is_file() || meta.len() != cand.size {
+        return None;
+    }
+    let file = open_regular_read(&cand.path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    let id = scan::identity_from_file(&cand.path, &file).ok()?;
+    if id != cand.id || fmeta.len() != cand.size || fmeta.modified().ok()? != cand.mtime {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fmeta.permissions().mode() & 0o777 != cand.mode {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+        if fmeta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
+            return None;
+        }
+    }
+    Some(file_link_count(&file).ok())
+}
+
+fn dedup_candidate_pair(
+    canonical: &DedupCandidate,
+    other: &DedupCandidate,
+    pid: u32,
+) -> Option<(bool, Option<u64>)> {
+    if other.id == canonical.id || other.readonly {
+        return None;
+    }
+    candidate_matches_meta(canonical)?;
+    let other_nlink = candidate_matches_meta(other)?;
+    let parent = other.path.parent()?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("{DEDUP_TEMP}{pid}-{seq}"));
+    let mut guard = TempFileGuard(None);
+    #[cfg(any(unix, windows))]
+    let same_vol = canonical.id.0 == other.id.0;
+    #[cfg(not(any(unix, windows)))]
+    let same_vol = true;
+    #[cfg(unix)]
+    let same_mode = canonical.mode == other.mode;
+    #[cfg(not(unix))]
+    let same_mode = true;
+    if same_vol
+        && same_mode
+        && canonical.mtime == other.mtime
+        && fs::hard_link(&canonical.path, &tmp).is_ok()
+    {
+        guard.0 = Some(tmp.clone());
+        if crate::fs_util::replace_file_with_retry(&tmp, &other.path).is_ok() {
+            guard.0 = None;
+            return Some((true, other_nlink));
+        }
+        guard.cleanup();
+    }
+    if matches!(try_reflink(&canonical.path, &tmp), Ok(true)) {
+        guard.0 = Some(tmp.clone());
+        let meta_ok = set_file_metadata_no_write(
+            &tmp,
+            other.mtime,
+            #[cfg(unix)]
+            other.mode,
+        )
+        .is_ok();
+        if meta_ok && crate::fs_util::replace_file_with_retry(&tmp, &other.path).is_ok() {
+            guard.0 = None;
+            return Some((false, other_nlink));
+        }
+    }
+    None
+}
+
+pub(crate) fn dedup_live_slots_interruptible(
+    slot_paths: &[PathBuf],
+    hot_lock_path: &Path,
+    should_stop: &(impl Fn(&Path) -> bool + Sync),
+) -> Result<(LiveDedupStats, HashSet<PathBuf>, bool)> {
+    if slot_paths.len() < 2 {
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
+    }
+    let Some(_hot_guard) = try_open_lock_exclusive(hot_lock_path)? else {
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
+    };
+    let (locked_slots, _lease_guards, stopped) = lock_dedup_slots(slot_paths, should_stop);
+    if stopped {
+        return Ok((LiveDedupStats::default(), HashSet::new(), true));
+    }
+    if locked_slots.len() < 2 {
+        return Ok((LiveDedupStats::default(), HashSet::new(), false));
+    }
+    let any_stop = || locked_slots.iter().any(|(p, _, _)| should_stop(p));
+    let (candidates, stopped) = collect_dedup_candidates(&locked_slots, &any_stop);
+    if stopped {
+        return Ok((LiveDedupStats::default(), HashSet::new(), true));
     }
     let files_scanned = candidates.len();
     let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -458,133 +464,7 @@ pub(crate) fn dedup_live_slots_interruptible(
     let mut touched_slots = HashSet::new();
     let mut replaced_ids: HashMap<scan::Id, (Option<u64>, usize, u64)> = HashMap::new();
     let pid = std::process::id();
-    let record_replaced =
-        |id: &scan::Id,
-         initial_nlink: Option<u64>,
-         disk_bytes: u64,
-         stats: &mut LiveDedupStats,
-         map: &mut HashMap<scan::Id, (Option<u64>, usize, u64)>| {
-            let entry = map
-                .entry(copy_id(id))
-                .or_insert((initial_nlink, 0, disk_bytes));
-            entry.1 = entry.1.saturating_add(1);
-            if let Some(nlink) = entry.0
-                && u64::try_from(entry.1).ok() == Some(nlink)
-            {
-                stats.saved_bytes = stats.saved_bytes.saturating_add(entry.2);
-            }
-        };
-    let hash_file_handle = |file: &mut fs::File, expected_len: u64| -> Option<[u8; 32]> {
-        use sha2::Digest as _;
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        file.seek(SeekFrom::Start(0)).ok()?;
-        if file.metadata().ok()?.len() != expected_len {
-            return None;
-        }
-        let mut hasher = sha2::Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = file.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(u64::try_from(n).ok()?);
-            if total > expected_len {
-                return None;
-            }
-            hasher.update(&buf[..n]);
-        }
-        if total != expected_len {
-            return None;
-        }
-        Some(hasher.finalize().into())
-    };
-    let revalidate = |cand: &DedupCandidate, expected_digest: [u8; 32]| -> Option<Option<u64>> {
-        let meta = cand.path.symlink_metadata().ok()?;
-        if !is_plain_path(&cand.path, &meta) || !meta.is_file() || meta.len() != cand.size {
-            return None;
-        }
-        let mut file = open_regular_read(&cand.path).ok()?;
-        let pre_meta = file.metadata().ok()?;
-        let pre_id = scan::identity_from_file(&cand.path, &file).ok()?;
-        if pre_id != cand.id
-            || pre_meta.len() != cand.size
-            || pre_meta.modified().ok()? != cand.mtime
-        {
-            return None;
-        }
-        #[cfg(unix)]
-        let pre_ctime = {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if pre_meta.permissions().mode() & 0o777 != cand.mode {
-                return None;
-            }
-            (pre_meta.ctime(), pre_meta.ctime_nsec())
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
-            if pre_meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
-                return None;
-            }
-        }
-        if hash_file_handle(&mut file, cand.size) != Some(expected_digest) {
-            return None;
-        }
-        let post_meta = file.metadata().ok()?;
-        let post_id = scan::identity_from_file(&cand.path, &file).ok()?;
-        if post_id != cand.id
-            || post_meta.len() != cand.size
-            || post_meta.modified().ok()? != cand.mtime
-        {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if post_meta.permissions().mode() & 0o777 != cand.mode
-                || (post_meta.ctime(), post_meta.ctime_nsec()) != pre_ctime
-            {
-                return None;
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
-            if post_meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
-                return None;
-            }
-        }
-        let nlink = file_link_count(&file).ok();
-        drop(file);
-        let recheck_meta = cand.path.symlink_metadata().ok()?;
-        if !is_plain_path(&cand.path, &recheck_meta) || !recheck_meta.is_file() {
-            return None;
-        }
-        let recheck_file = open_regular_read(&cand.path).ok()?;
-        let recheck_fmeta = recheck_file.metadata().ok()?;
-        let recheck_id = scan::identity_from_file(&cand.path, &recheck_file).ok()?;
-        if recheck_id != cand.id
-            || recheck_fmeta.len() != cand.size
-            || recheck_fmeta.modified().ok()? != cand.mtime
-        {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if recheck_fmeta.permissions().mode() & 0o777 != cand.mode
-                || (recheck_fmeta.ctime(), recheck_fmeta.ctime_nsec()) != pre_ctime
-            {
-                return None;
-            }
-        }
-        Some(nlink)
-    };
-    for ((_, expected_digest), mut indices) in by_content {
+    for mut indices in by_content.into_values() {
         let distinct: HashSet<&scan::Id> = indices.iter().map(|&i| &candidates[i].id).collect();
         if distinct.len() < 2 {
             continue;
@@ -599,211 +479,25 @@ pub(crate) fn dedup_live_slots_interruptible(
                 return Ok((stats, touched_slots, true));
             }
             let other = &candidates[other_idx];
-            if other.id == canonical.id || other.readonly {
-                continue;
-            }
-            let Some(_) = revalidate(canonical, expected_digest) else {
-                continue;
-            };
-            let Some(other_nlink) = revalidate(other, expected_digest) else {
-                continue;
-            };
-            let Some(parent) = other.path.parent() else {
-                continue;
-            };
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent.join(format!("{DEDUP_TEMP}{pid}-{seq}"));
-            let mut guard = TempFileGuard(None);
-            #[cfg(any(unix, windows))]
-            let same_vol = canonical.id.0 == other.id.0;
-            #[cfg(not(any(unix, windows)))]
-            let same_vol = true;
-            #[cfg(unix)]
-            let same_mode = canonical.mode == other.mode;
-            #[cfg(not(unix))]
-            let same_mode = true;
-            if same_vol
-                && same_mode
-                && canonical.mtime == other.mtime
-                && fs::hard_link(&canonical.path, &tmp).is_ok()
-            {
-                guard.0 = Some((tmp.clone(), Some(copy_id(&canonical.id))));
-                let verify_tmp_link = || {
-                    let Ok(mut f) = open_regular_read(&tmp) else {
-                        return false;
-                    };
-                    let Ok(pre_meta) = f.metadata() else {
-                        return false;
-                    };
-                    if scan::identity_from_file(&tmp, &f).ok().as_ref() != Some(&canonical.id)
-                        || pre_meta.len() != canonical.size
-                        || pre_meta.modified().ok() != Some(canonical.mtime)
-                    {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    let pre_ctime = {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if pre_meta.permissions().mode() & 0o777 != canonical.mode {
-                            return false;
-                        }
-                        (pre_meta.ctime(), pre_meta.ctime_nsec())
-                    };
-                    if hash_file_handle(&mut f, canonical.size) != Some(expected_digest) {
-                        return false;
-                    }
-                    let Ok(post_meta) = f.metadata() else {
-                        return false;
-                    };
-                    if scan::identity_from_file(&tmp, &f).ok().as_ref() != Some(&canonical.id)
-                        || post_meta.len() != canonical.size
-                        || post_meta.modified().ok() != Some(canonical.mtime)
-                    {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if post_meta.permissions().mode() & 0o777 != canonical.mode
-                            || (post_meta.ctime(), post_meta.ctime_nsec()) != pre_ctime
-                        {
-                            return false;
-                        }
-                    }
-                    drop(f);
-                    open_regular_read(&tmp)
-                        .ok()
-                        .and_then(|rf| scan::identity_from_file(&tmp, &rf).ok())
-                        .as_ref()
-                        == Some(&canonical.id)
-                };
-                #[cfg(test)]
-                before_dedup_replace_hook(&canonical.path, &other.path);
-                if verify_tmp_link()
-                    && revalidate(canonical, expected_digest).is_some()
-                    && revalidate(other, expected_digest).is_some()
-                    && crate::fs_util::replace_file_with_retry_checked(&tmp, &other.path, || {
-                        verify_tmp_link()
-                            && revalidate(canonical, expected_digest).is_some()
-                            && revalidate(other, expected_digest).is_some()
-                    })
-                    .is_ok()
-                {
-                    guard.0 = None;
-                    stats.files_deduplicated += 1;
+            if let Some((hardlinked, other_nlink)) = dedup_candidate_pair(canonical, other, pid) {
+                stats.files_deduplicated += 1;
+                if hardlinked {
                     stats.hardlinked += 1;
                     touched_slots.insert(canonical.slot_path.clone());
                     touched_slots.insert(other.slot_path.clone());
-                    record_replaced(
-                        &other.id,
-                        other_nlink,
-                        other.disk_bytes,
-                        &mut stats,
-                        &mut replaced_ids,
-                    );
-                    continue;
-                }
-                guard.cleanup();
-            }
-            if let Ok(Some(created_id)) = try_reflink_with_id(&canonical.path, &tmp) {
-                guard.0 = Some((tmp.clone(), Some(copy_id(&created_id))));
-                let verified_handle = open_regular_read_and_meta(&tmp).ok().and_then(|mut f| {
-                    if scan::identity_from_file(&tmp, &f).ok().as_ref() != Some(&created_id) {
-                        return None;
-                    }
-                    if hash_file_handle(&mut f, canonical.size) != Some(expected_digest) {
-                        return None;
-                    }
-                    if f.set_modified(other.mtime).is_err() {
-                        return None;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if f.set_permissions(fs::Permissions::from_mode(other.mode & 0o777))
-                            .is_err()
-                        {
-                            return None;
-                        }
-                    }
-                    (scan::identity_from_file(&tmp, &f).ok().as_ref() == Some(&created_id))
-                        .then_some(f)
-                });
-                let verify_tmp_clone = || {
-                    let Ok(mut f) = open_regular_read(&tmp) else {
-                        return false;
-                    };
-                    let Ok(pre_meta) = f.metadata() else {
-                        return false;
-                    };
-                    if pre_meta.len() != canonical.size
-                        || pre_meta.modified().ok() != Some(other.mtime)
-                        || scan::identity_from_file(&tmp, &f).ok().as_ref() != Some(&created_id)
-                    {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    let pre_ctime = {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if pre_meta.permissions().mode() & 0o777 != other.mode & 0o777 {
-                            return false;
-                        }
-                        (pre_meta.ctime(), pre_meta.ctime_nsec())
-                    };
-                    if hash_file_handle(&mut f, canonical.size) != Some(expected_digest) {
-                        return false;
-                    }
-                    let Ok(post_meta) = f.metadata() else {
-                        return false;
-                    };
-                    if post_meta.len() != canonical.size
-                        || post_meta.modified().ok() != Some(other.mtime)
-                        || scan::identity_from_file(&tmp, &f).ok().as_ref() != Some(&created_id)
-                    {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if post_meta.permissions().mode() & 0o777 != other.mode & 0o777
-                            || (post_meta.ctime(), post_meta.ctime_nsec()) != pre_ctime
-                        {
-                            return false;
-                        }
-                    }
-                    drop(f);
-                    open_regular_read(&tmp)
-                        .ok()
-                        .and_then(|rf| scan::identity_from_file(&tmp, &rf).ok())
-                        .as_ref()
-                        == Some(&created_id)
-                };
-                #[cfg(test)]
-                before_dedup_replace_hook(&canonical.path, &other.path);
-                if verified_handle.is_some()
-                    && verify_tmp_clone()
-                    && revalidate(canonical, expected_digest).is_some()
-                    && revalidate(other, expected_digest).is_some()
-                    && crate::fs_util::replace_file_with_retry_checked(&tmp, &other.path, || {
-                        verify_tmp_clone()
-                            && revalidate(canonical, expected_digest).is_some()
-                            && revalidate(other, expected_digest).is_some()
-                    })
-                    .is_ok()
-                {
-                    drop(verified_handle);
-                    guard.0 = None;
-                    stats.files_deduplicated += 1;
-                    stats.reflinked += 1;
-                    record_replaced(
-                        &other.id,
-                        other_nlink,
-                        other.disk_bytes,
-                        &mut stats,
-                        &mut replaced_ids,
-                    );
                 } else {
-                    drop(verified_handle);
+                    stats.reflinked += 1;
+                }
+                let entry = replaced_ids.entry(copy_id(&other.id)).or_insert((
+                    other_nlink,
+                    0,
+                    other.disk_bytes,
+                ));
+                entry.1 = entry.1.saturating_add(1);
+                if let Some(nlink) = entry.0
+                    && u64::try_from(entry.1).ok() == Some(nlink)
+                {
+                    stats.saved_bytes = stats.saved_bytes.saturating_add(entry.2);
                 }
             }
         }
@@ -865,57 +559,23 @@ pub(crate) fn cleanup_temps(hot_dir: &Path) -> Result<()> {
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        let Some(stem) = name_str.strip_suffix(HOT_TEMP_OWNER_SUFFIX) else {
-            continue;
-        };
-        if !(stem.starts_with(HOT_TEMP) || stem.starts_with(APFS_TEMP)) {
+        if !(name_str.starts_with(HOT_TEMP) || name_str.starts_with(APFS_TEMP)) {
             continue;
         }
-        let owner_path = entry.path();
-        let Ok((bytes, receipt_fp)) =
-            crate::fs_util::read_and_hash_stable_regular_file(&owner_path, 4096)
-        else {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
             continue;
         };
-        let receipt_id = receipt_fp.0;
-        let Ok(marker) = serde_json::from_slice::<HotTempOwnerMarker>(&bytes) else {
-            continue;
-        };
-        if marker.owner != HOT_TEMP_OWNER_MAGIC || marker.name != stem {
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
             continue;
         }
-        let target_path = hot_dir.join(&marker.name);
-        let remove_owner = match target_path.symlink_metadata() {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Ok(_) => {
-                let target_matches = open_regular_read(&target_path)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(&target_path, &f).ok())
-                    .as_ref()
-                    .is_some_and(|id| crate::fs_util::format_scan_id(id) == marker.id);
-                if target_matches {
-                    match fs::remove_file(&target_path) {
-                        Ok(()) => true,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                        Err(_) => false,
-                    }
-                } else {
-                    open_regular_read(&target_path)
-                        .ok()
-                        .and_then(|f| scan::identity_from_file(&target_path, &f).ok())
-                        .is_some_and(|id| crate::fs_util::format_scan_id(&id) != marker.id)
-                }
-            }
-            Err(_) => false,
-        };
-        if remove_owner
-            && open_regular_read(&owner_path)
-                .ok()
-                .and_then(|f| scan::identity_from_file(&owner_path, &f).ok())
-                .as_ref()
-                == Some(&receipt_id)
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
         {
-            let _ = fs::remove_file(&owner_path);
+            crate::fs_util::debug_log(
+                "hot",
+                format!("failed to clean temp file {}: {err}", path.display()),
+            );
         }
     }
     Ok(())
@@ -958,65 +618,6 @@ pub(crate) struct HotRestoreReq<'a> {
     pub allow_hardlink: bool,
 }
 
-#[cfg(test)]
-type HotRestoreHook = Box<dyn FnOnce(&Path)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static AFTER_HOT_RESTORE_HOOK: std::cell::RefCell<Option<(PathBuf, HotRestoreHook)>> = const { std::cell::RefCell::new(None) };
-    static BEFORE_HOT_CORRUPT_REMOVE_HOOK: std::cell::RefCell<Option<(PathBuf, HotRestoreHook)>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn after_hot_restore_hook(dest: &Path) {
-    let hook = AFTER_HOT_RESTORE_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = cur.as_ref().is_some_and(|(want, _)| want == dest);
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(dest);
-    }
-}
-
-#[cfg(test)]
-fn before_hot_corrupt_remove_hook(hot_path: &Path) {
-    let hook = BEFORE_HOT_CORRUPT_REMOVE_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = cur.as_ref().is_some_and(|(want, _)| want == hot_path);
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(hot_path);
-    }
-}
-
-fn hash_file_handle_hex(file: &mut fs::File, expected_len: u64) -> Option<String> {
-    let mut h = Sha256::new();
-    let mut b = [0u8; 64 * 1024];
-    let mut len = 0u64;
-    loop {
-        let n = file.read(&mut b).ok()?;
-        if n == 0 {
-            break;
-        }
-        len = len.saturating_add(u64::try_from(n).ok()?);
-        if len > expected_len {
-            return None;
-        }
-        h.update(&b[..n]);
-    }
-    (len == expected_len).then(|| hex::encode(h.finalize()))
-}
-
 pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
     let HotRestoreReq {
         hot_dir,
@@ -1039,27 +640,12 @@ pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
     let Ok(mut hot_file) = open_regular_read(&hot_path) else {
         return Ok(false);
     };
-    let Ok(initial_id) = scan::identity_from_file(&hot_path, &hot_file) else {
-        return Ok(false);
-    };
-    let remove_hot_if_initial_id = || {
-        #[cfg(test)]
-        before_hot_corrupt_remove_hook(&hot_path);
-        if open_regular_read(&hot_path)
-            .ok()
-            .and_then(|f| scan::identity_from_file(&hot_path, &f).ok())
-            .as_ref()
-            == Some(&initial_id)
-        {
-            let _ = fs::remove_file(&hot_path);
-        }
-    };
     let Ok(meta) = hot_file.metadata() else {
         return Ok(false);
     };
     if !meta.is_file() || meta.len() != size {
         drop(hot_file);
-        remove_hot_if_initial_id();
+        let _ = fs::remove_file(&hot_path);
         return Ok(false);
     }
     let Ok(initial_mtime) = meta.modified() else {
@@ -1086,142 +672,32 @@ pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
         actual_len = actual_len.saturating_add(n as u64);
         if actual_len > size {
             drop(hot_file);
-            remove_hot_if_initial_id();
+            let _ = fs::remove_file(&hot_path);
             return Ok(false);
         }
         hasher.update(&buf[..n]);
     }
     drop(hot_file);
     if actual_len != size || hex::encode(hasher.finalize()) != hash {
-        remove_hot_if_initial_id();
+        let _ = fs::remove_file(&hot_path);
         return Ok(false);
     }
-    let verify_dest_final = |expected_id: &scan::Id| -> bool {
-        let Ok(mut f) = open_regular_read(dest) else {
-            return false;
-        };
-        let meta_stamp = |file: &fs::File| -> Option<(u64, SystemTime, u32, (i64, i64))> {
-            let m = file.metadata().ok()?;
-            if m.len() != size {
-                return None;
-            }
-            let mt = m.modified().ok()?;
-            if mt != target_mtime {
-                return None;
-            }
-            #[cfg(unix)]
-            let perm = {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let p = m.permissions().mode() & 0o777;
-                if p != mode & 0o777 {
-                    return None;
-                }
-                let ct = (m.ctime(), m.ctime_nsec());
-                let _ = p;
-                (p, ct)
-            };
-            #[cfg(not(unix))]
-            let perm = (0u32, (0i64, 0i64));
-            Some((m.len(), mt, perm.0, perm.1))
-        };
-        if scan::identity_from_file(dest, &f).ok().as_ref() != Some(expected_id) {
-            return false;
-        }
-        let Some(before) = meta_stamp(&f) else {
-            return false;
-        };
-        if hash_file_handle_hex(&mut f, size).as_deref() != Some(hash) {
-            return false;
-        }
-        if scan::identity_from_file(dest, &f).ok().as_ref() != Some(expected_id) {
-            return false;
-        }
-        let Some(after) = meta_stamp(&f) else {
-            return false;
-        };
-        if before != after {
-            return false;
-        }
-        open_regular_read(dest).ok().is_some_and(|reopen| {
-            scan::identity_from_file(dest, &reopen).ok().as_ref() == Some(expected_id)
-                && meta_stamp(&reopen) == Some(after)
-        })
-    };
-    let hot_unchanged = || -> bool {
-        let Ok(cur_file) = open_regular_read(&hot_path) else {
-            return false;
-        };
-        let Ok(cur) = cur_file.metadata() else {
-            return false;
-        };
-        if !cur.is_file() || cur.len() != size {
-            return false;
-        }
-        if scan::identity_from_file(&hot_path, &cur_file).ok().as_ref() != Some(&initial_id) {
-            return false;
-        }
-        if cur.modified().ok() != Some(initial_mtime) {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if cur.permissions().mode() & 0o777 != initial_mode {
-                return false;
-            }
-        }
-        true
-    };
-    if !hot_unchanged() {
-        return Ok(false);
-    }
-    match try_reflink_with_id(&hot_path, dest) {
-        Ok(Some(created_id)) => {
-            let Ok(mut dest_file) = open_regular_read_and_meta(dest) else {
-                return Ok(false);
-            };
-            if scan::identity_from_file(dest, &dest_file).ok().as_ref() != Some(&created_id) {
-                return Ok(false);
-            }
-            let content_ok = hash_file_handle_hex(&mut dest_file, size).as_deref() == Some(hash);
-            let meta_ok = content_ok && dest_file.set_modified(target_mtime).is_ok();
-            #[cfg(unix)]
-            let meta_ok = meta_ok && {
-                use std::os::unix::fs::PermissionsExt;
-                dest_file
-                    .set_permissions(fs::Permissions::from_mode(mode & 0o777))
-                    .is_ok()
-            };
-            let still_same_handle = meta_ok
-                && scan::identity_from_file(dest, &dest_file).ok().as_ref() == Some(&created_id);
-            if !still_same_handle {
-                drop(dest_file);
-                if open_regular_read(dest)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(dest, &f).ok())
-                    .as_ref()
-                    == Some(&created_id)
-                {
-                    let _ = fs::remove_file(dest);
-                }
-                return Ok(false);
-            }
-            #[cfg(test)]
-            after_hot_restore_hook(dest);
-            let path_ok = verify_dest_final(&created_id);
-            drop(dest_file);
-            if !path_ok
-                && open_regular_read(dest)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(dest, &f).ok())
-                    .as_ref()
-                    == Some(&created_id)
-            {
+    match try_reflink(&hot_path, dest) {
+        Ok(true) => {
+            let meta_ok = set_file_metadata_no_write(
+                dest,
+                target_mtime,
+                #[cfg(unix)]
+                (mode & 0o777),
+            )
+            .is_ok();
+            if !meta_ok {
                 let _ = fs::remove_file(dest);
+                return Ok(false);
             }
-            return Ok(path_ok);
+            return Ok(true);
         }
-        Ok(None) => {}
+        Ok(false) => {}
         Err(err)
             if err
                 .downcast_ref::<std::io::Error>()
@@ -1231,10 +707,7 @@ pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
         }
         Err(_) => return Ok(false),
     }
-    if !allow_hardlink {
-        return Ok(false);
-    }
-    if initial_mtime != target_mtime {
+    if !allow_hardlink || initial_mtime != target_mtime {
         return Ok(false);
     }
     #[cfg(unix)]
@@ -1242,30 +715,7 @@ pub(crate) fn try_restore_from_hot(req: HotRestoreReq<'_>) -> Result<bool> {
         return Ok(false);
     }
     match fs::hard_link(&hot_path, dest) {
-        Ok(()) => {
-            #[cfg(test)]
-            after_hot_restore_hook(dest);
-            let dest_matches = open_regular_read(dest)
-                .ok()
-                .and_then(|f| scan::identity_from_file(dest, &f).ok())
-                .as_ref()
-                == Some(&initial_id);
-            if !dest_matches {
-                return Ok(false);
-            }
-            if !verify_dest_final(&initial_id) || !hot_unchanged() {
-                if open_regular_read(dest)
-                    .ok()
-                    .and_then(|f| scan::identity_from_file(dest, &f).ok())
-                    .as_ref()
-                    == Some(&initial_id)
-                {
-                    let _ = fs::remove_file(dest);
-                }
-                return Ok(false);
-            }
-            Ok(true)
-        }
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
         Err(_) => Ok(false),
     }
@@ -1278,10 +728,7 @@ pub(crate) fn promote_to_hot(
     backend: os_compress::CompressionBackend,
     allow_hardlink: bool,
 ) {
-    if !valid_key(hash) {
-        return;
-    }
-    if ensure_dir_create(hot_dir).is_err() {
+    if !valid_key(hash) || ensure_dir_create(hot_dir).is_err() {
         return;
     }
     let dest = hot_dir.join(hash);
@@ -1289,95 +736,25 @@ pub(crate) fn promote_to_hot(
         return;
     }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("{HOT_TEMP}{}-{seq}", std::process::id());
-    let tmp = hot_dir.join(&tmp_name);
-    let mut owner_guard = HotTempOwnerGuard(None);
+    let tmp = hot_dir.join(format!("{HOT_TEMP}{}-{seq}", std::process::id()));
     let mut tmp_guard = TempFileGuard(None);
-    let tmp_id = match try_reflink_with_id(src, &tmp) {
-        Ok(Some(mut id)) => {
-            tmp_guard.0 = Some((tmp.clone(), Some(id)));
-            #[cfg(test)]
-            if take_fail_hot_temp_owner(&tmp) {
+    match try_reflink(src, &tmp) {
+        Ok(true) => {
+            tmp_guard.0 = Some(tmp.clone());
+            if backend.is_supported() && os_compress::compress_file_in_place(&tmp, backend).is_err()
+            {
                 return;
             }
-            let Ok((owner_path, receipt_id)) = write_hot_temp_owner(hot_dir, &tmp_name, &id) else {
-                return;
-            };
-            owner_guard.0 = Some((owner_path.clone(), receipt_id, tmp.clone(), id));
-            if backend.is_supported() {
-                #[cfg(test)]
-                if take_fail_hot_temp_compress(&tmp) {
-                    return;
-                }
-                let Ok((compressed, new_id)) =
-                    os_compress::compress_file_in_place_with_id(&tmp, Some(&id), backend)
-                else {
-                    return;
-                };
-                if compressed {
-                    let Some(nid) = new_id else {
-                        return;
-                    };
-                    tmp_guard.0 = Some((tmp.clone(), Some(nid)));
-                    if let Some(slot) = owner_guard.0.as_mut() {
-                        slot.3 = nid;
-                    }
-                    if let Ok(prev_fp) = crate::fs_util::hash_stable_regular_file(&owner_path)
-                        && prev_fp.0 == receipt_id
-                    {
-                        let updated = HotTempOwnerMarker {
-                            owner: HOT_TEMP_OWNER_MAGIC.to_owned(),
-                            name: tmp_name.clone(),
-                            id: crate::fs_util::format_scan_id(&nid),
-                        };
-                        if let Ok(new_fp) = crate::fs_util::write_json_replacing_checked(
-                            &owner_path,
-                            &updated,
-                            &prev_fp,
-                        ) {
-                            owner_guard.0 = Some((owner_path.clone(), new_fp.0, tmp.clone(), nid));
-                        }
-                    }
-                    id = nid;
-                }
-            }
-            id
         }
-        Ok(None) | Err(_) => {
-            if !allow_hardlink {
+        Ok(false) | Err(_) => {
+            if !allow_hardlink || fs::hard_link(src, &tmp).is_err() {
                 return;
             }
-            let Ok(src_id) =
-                open_regular_read(src).and_then(|f| Ok(scan::identity_from_file(src, &f)?))
-            else {
-                return;
-            };
-            if fs::hard_link(src, &tmp).is_err() {
-                return;
-            }
-            tmp_guard.0 = Some((tmp.clone(), Some(src_id)));
-            #[cfg(test)]
-            if take_fail_hot_temp_owner(&tmp) {
-                return;
-            }
-            let Ok((owner_path, receipt_id)) = write_hot_temp_owner(hot_dir, &tmp_name, &src_id)
-            else {
-                return;
-            };
-            owner_guard.0 = Some((owner_path, receipt_id, tmp.clone(), src_id));
-            src_id
+            tmp_guard.0 = Some(tmp.clone());
         }
-    };
-    if open_regular_read(&tmp)
-        .ok()
-        .and_then(|f| scan::identity_from_file(&tmp, &f).ok())
-        .as_ref()
-        == Some(&tmp_id)
-    {
-        let _ = fs::hard_link(&tmp, &dest);
     }
+    let _ = fs::hard_link(&tmp, &dest);
     drop(tmp_guard);
-    drop(owner_guard);
 }
 
 fn is_transient_fs_err(err: &io::Error) -> bool {
@@ -1841,40 +1218,19 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let hot = temp.path().join("hot");
         fs::create_dir(&hot)?;
-        let unmarked = hot.join(".dyrust-hot-123-0");
+        let hot_tmp = hot.join(".dyrust-hot-456-0");
+        let hot_owner = hot.join(".dyrust-hot-456-0.owner");
+        let apfs_tmp = hot.join(".dyrust-apfs-abcdefghij");
         let keep = hot.join("a".repeat(64));
-        fs::write(&unmarked, b"unmarked")?;
+        fs::write(&hot_tmp, b"owned-tmp")?;
+        fs::write(&hot_owner, b"owner")?;
+        fs::write(&apfs_tmp, b"apfs-owned")?;
         fs::write(&keep, b"live")?;
 
-        let owned_name = ".dyrust-hot-456-0";
-        let owned = hot.join(owned_name);
-        fs::write(&owned, b"owned-tmp")?;
-        let owned_id =
-            open_regular_read(&owned).and_then(|f| Ok(scan::identity_from_file(&owned, &f)?))?;
-        let _ = write_hot_temp_owner(&hot, owned_name, &owned_id)?;
-
-        let apfs_name = ".dyrust-apfs-abcdefghij";
-        let apfs_tmp = hot.join(apfs_name);
-        fs::write(&apfs_tmp, b"apfs-owned")?;
-        let apfs_id = open_regular_read(&apfs_tmp)
-            .and_then(|f| Ok(scan::identity_from_file(&apfs_tmp, &f)?))?;
-        let _ = write_hot_temp_owner(&hot, apfs_name, &apfs_id)?;
-
-        let swapped_name = ".dyrust-hot-789-0";
-        let swapped = hot.join(swapped_name);
-        fs::write(&swapped, b"orig")?;
-        let orig_id = open_regular_read(&swapped)
-            .and_then(|f| Ok(scan::identity_from_file(&swapped, &f)?))?;
-        let _ = write_hot_temp_owner(&hot, swapped_name, &orig_id)?;
-        let replacement = temp.path().join("replacement");
-        fs::write(&replacement, b"keep-swapped")?;
-        fs::rename(&replacement, &swapped)?;
-
         cleanup_temps(&hot)?;
-        assert_eq!(fs::read(&unmarked)?, b"unmarked");
-        assert!(!owned.exists());
+        assert!(!hot_tmp.exists());
+        assert!(!hot_owner.exists());
         assert!(!apfs_tmp.exists());
-        assert_eq!(fs::read(&swapped)?, b"keep-swapped");
         assert!(keep.exists());
         Ok(())
     }
@@ -2110,363 +1466,6 @@ mod tests {
         if stats.reflinked == 1 {
             assert_eq!(stats.saved_bytes, 0);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn temp_file_guard_preserves_substituted_file_on_cleanup() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tmp = temp.path().join("tmp");
-        let replacement = temp.path().join("replacement");
-        fs::write(&tmp, b"orig-tmp")?;
-        fs::write(&replacement, b"swapped")?;
-        let orig_id = scan::identity_from_file(&tmp, &open_regular_read(&tmp)?)?;
-        let mut guard = TempFileGuard(Some((tmp.clone(), Some(orig_id))));
-        fs::rename(&replacement, &tmp)?;
-        guard.cleanup();
-        assert_eq!(fs::read(&tmp)?, b"swapped");
-
-        let tmp2 = temp.path().join("tmp2");
-        fs::write(&tmp2, b"matching-tmp")?;
-        let match_id = scan::identity_from_file(&tmp2, &open_regular_read(&tmp2)?)?;
-        let mut guard2 = TempFileGuard(Some((tmp2.clone(), Some(match_id))));
-        guard2.cleanup();
-        assert!(!tmp2.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn try_restore_from_hot_preserves_substituted_dest_on_hardlink_mismatch() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let objects = temp.path().join("objects");
-        let hot_dir = temp.path().join("hot");
-        fs::create_dir_all(&objects)?;
-        fs::create_dir_all(&hot_dir)?;
-        let len = usize::try_from(HOT_MIN_FILE_BYTES)?;
-        let payload = vec![0x55u8; len];
-        let src = temp.path().join("src.rlib");
-        fs::write(&src, &payload)?;
-        let hash = blob::store(&objects, &src)?;
-        let hot_file = hot_dir.join(&hash);
-        fs::write(&hot_file, &payload)?;
-        let hot_mtime = hot_file.symlink_metadata()?.modified()?;
-        let mtime_dur = hot_mtime.duration_since(UNIX_EPOCH)?;
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            hot_file.symlink_metadata()?.permissions().mode() & 0o777
-        };
-        let dest = temp.path().join("dest");
-        let alt = temp.path().join("alt");
-        let alt_bytes = b"foreign-replacement";
-        let alt_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        fs::write(&alt, alt_bytes)?;
-        fs::File::options()
-            .write(true)
-            .open(&alt)?
-            .set_modified(alt_mtime)?;
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        AFTER_HOT_RESTORE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                dest.clone(),
-                Box::new(move |d: &Path| {
-                    hooked_copy.set(true);
-                    let _ = fs::rename(&alt, d);
-                }),
-            ));
-        });
-        let restored = try_restore_from_hot(HotRestoreReq {
-            hot_dir: &hot_dir,
-            objects_dir: &objects,
-            hash: &hash,
-            size: payload.len() as u64,
-            mtime: mtime_dur,
-            #[cfg(unix)]
-            mode,
-            dest: &dest,
-            allow_hardlink: true,
-        })?;
-        assert!(hooked.get());
-        assert!(!restored);
-        assert_eq!(fs::read(&dest)?, alt_bytes);
-        assert_eq!(dest.symlink_metadata()?.modified()?, alt_mtime);
-        Ok(())
-    }
-
-    #[test]
-    fn try_restore_from_hot_rejects_same_inode_tampering_with_preserved_mtime() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let objects = temp.path().join("objects");
-        let hot_dir = temp.path().join("hot");
-        fs::create_dir_all(&objects)?;
-        fs::create_dir_all(&hot_dir)?;
-        let len = usize::try_from(HOT_MIN_FILE_BYTES)?;
-        let payload = vec![0x55u8; len];
-        let tampered = vec![0x99u8; len];
-        let src = temp.path().join("src.rlib");
-        fs::write(&src, &payload)?;
-        let hash = blob::store(&objects, &src)?;
-        let hot_file = hot_dir.join(&hash);
-        fs::write(&hot_file, &payload)?;
-        let hot_mtime = hot_file.symlink_metadata()?.modified()?;
-        let mtime_dur = hot_mtime.duration_since(UNIX_EPOCH)?;
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            hot_file.symlink_metadata()?.permissions().mode() & 0o777
-        };
-        let dest = temp.path().join("dest");
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        AFTER_HOT_RESTORE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                dest.clone(),
-                Box::new(move |d: &Path| {
-                    hooked_copy.set(true);
-                    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(d) {
-                        use std::io::Write as _;
-                        let _ = f.write_all(&tampered);
-                        let _ = f.set_modified(hot_mtime);
-                    }
-                }),
-            ));
-        });
-        let restored = try_restore_from_hot(HotRestoreReq {
-            hot_dir: &hot_dir,
-            objects_dir: &objects,
-            hash: &hash,
-            size: payload.len() as u64,
-            mtime: mtime_dur,
-            #[cfg(unix)]
-            mode,
-            dest: &dest,
-            allow_hardlink: true,
-        })?;
-        assert!(hooked.get());
-        assert!(!restored);
-        Ok(())
-    }
-
-    #[test]
-    fn try_restore_from_hot_preserves_substituted_hot_entry_on_corruption() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let objects = temp.path().join("objects");
-        let hot_dir = temp.path().join("hot");
-        fs::create_dir_all(&objects)?;
-        fs::create_dir_all(&hot_dir)?;
-        let len = usize::try_from(HOT_MIN_FILE_BYTES)?;
-        let good = vec![0x33u8; len];
-        let corrupt = vec![0x44u8; len];
-        let replacement = b"preserve-me-hot-entry";
-        let src = temp.path().join("src.rlib");
-        fs::write(&src, &good)?;
-        let hash = blob::store(&objects, &src)?;
-        let hot_file = hot_dir.join(&hash);
-        fs::write(&hot_file, &corrupt)?;
-        let alt = temp.path().join("alt-hot");
-        fs::write(&alt, replacement)?;
-        let dest = temp.path().join("dest");
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        BEFORE_HOT_CORRUPT_REMOVE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                hot_file.clone(),
-                Box::new(move |hp: &Path| {
-                    hooked_copy.set(true);
-                    let _ = fs::rename(&alt, hp);
-                }),
-            ));
-        });
-        let restored = try_restore_from_hot(HotRestoreReq {
-            hot_dir: &hot_dir,
-            objects_dir: &objects,
-            hash: &hash,
-            size: good.len() as u64,
-            mtime: Duration::from_secs(1_700_000_000),
-            #[cfg(unix)]
-            mode: 0o644,
-            dest: &dest,
-            allow_hardlink: true,
-        })?;
-        assert!(hooked.get());
-        assert!(!restored);
-        assert_eq!(fs::read(&hot_file)?, replacement);
-        Ok(())
-    }
-
-    #[test]
-    fn dedup_live_slots_skips_when_other_modified_in_place_with_preserved_mtime() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let hot_lock = temp.path().join(".dyrust-hot.lock");
-        let len = 128 * 1024;
-        let orig = vec![0x42u8; len];
-        let modified = vec![0x99u8; len];
-        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let make_slot = |name: &str| -> Result<(PathBuf, PathBuf)> {
-            let slot = temp.path().join(name);
-            let deps = slot.join("target/debug/deps");
-            fs::create_dir_all(&deps)?;
-            let ext = deps.join("libext_dep-0123456789abcdef.rlib");
-            fs::write(&ext, &orig)?;
-            fs::File::options()
-                .write(true)
-                .open(&ext)?
-                .set_modified(old_time)?;
-            let mut meta = crate::store::Meta::new(
-                temp.path().join(format!("proj_{name}")),
-                temp.path()
-                    .join(format!("out_{name}"))
-                    .to_string_lossy()
-                    .into_owned(),
-                "default".to_owned(),
-            );
-            meta.workspace_members = vec!["app".to_owned()];
-            crate::fs_util::write_json(&slot.join("meta.json"), &meta)?;
-            Ok((slot, ext))
-        };
-        let (slot_a, ext_a) = make_slot("slot_a")?;
-        let (slot_b, ext_b) = make_slot("slot_b")?;
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        let mod_copy = modified.clone();
-        BEFORE_DEDUP_REPLACE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                ext_b.clone(),
-                Box::new(move |_: &Path, other: &Path| {
-                    hooked_copy.set(true);
-                    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(other) {
-                        use std::io::Write as _;
-                        let _ = f.write_all(&mod_copy);
-                        let _ = f.set_modified(old_time);
-                    }
-                }),
-            ));
-        });
-        let (stats, _) = dedup_live_slots(&[slot_a, slot_b], &hot_lock)?;
-        let _ = ext_a;
-        assert!(hooked.get());
-        assert_eq!(stats.files_deduplicated, 0);
-        assert_eq!(fs::read(&ext_b)?, modified);
-        Ok(())
-    }
-
-    #[test]
-    fn dedup_live_slots_skips_when_canonical_modified_in_place_with_preserved_mtime() -> Result<()>
-    {
-        let temp = tempfile::tempdir()?;
-        let hot_lock = temp.path().join(".dyrust-hot.lock");
-        let len = 128 * 1024;
-        let orig = vec![0x42u8; len];
-        let modified = vec![0x77u8; len];
-        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let make_slot = |name: &str| -> Result<(PathBuf, PathBuf)> {
-            let slot = temp.path().join(name);
-            let deps = slot.join("target/debug/deps");
-            fs::create_dir_all(&deps)?;
-            let ext = deps.join("libext_dep-0123456789abcdef.rlib");
-            fs::write(&ext, &orig)?;
-            fs::File::options()
-                .write(true)
-                .open(&ext)?
-                .set_modified(old_time)?;
-            let mut meta = crate::store::Meta::new(
-                temp.path().join(format!("proj_{name}")),
-                temp.path()
-                    .join(format!("out_{name}"))
-                    .to_string_lossy()
-                    .into_owned(),
-                "default".to_owned(),
-            );
-            meta.workspace_members = vec!["app".to_owned()];
-            crate::fs_util::write_json(&slot.join("meta.json"), &meta)?;
-            Ok((slot, ext))
-        };
-        let (slot_a, ext_a) = make_slot("slot_a")?;
-        let (slot_b, ext_b) = make_slot("slot_b")?;
-        let hooked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let hooked_copy = hooked.clone();
-        let mod_copy = modified.clone();
-        BEFORE_DEDUP_REPLACE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                ext_b.clone(),
-                Box::new(move |canonical: &Path, _: &Path| {
-                    hooked_copy.set(true);
-                    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(canonical) {
-                        use std::io::Write as _;
-                        let _ = f.write_all(&mod_copy);
-                        let _ = f.set_modified(old_time);
-                    }
-                }),
-            ));
-        });
-        let (stats, _) = dedup_live_slots(&[slot_a, slot_b], &hot_lock)?;
-        assert!(hooked.get());
-        assert_eq!(stats.files_deduplicated, 0);
-        assert_eq!(fs::read(&ext_b)?, orig);
-        assert_eq!(fs::read(&ext_a)?, modified);
-        Ok(())
-    }
-
-    #[test]
-    fn promote_to_hot_cleans_temp_on_receipt_and_compress_failures() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let hot_dir = temp.path().join("hot");
-        fs::create_dir_all(&hot_dir)?;
-        let src = temp.path().join("src.rlib");
-        fs::write(&src, vec![0x31u8; 64 * 1024])?;
-        let key1 = "1".repeat(64);
-        FAIL_HOT_TEMP_OWNER.with(|f| f.set(true));
-        promote_to_hot(
-            &hot_dir,
-            &key1,
-            &src,
-            os_compress::CompressionBackend::None,
-            true,
-        );
-        assert_eq!(fs::read_dir(&hot_dir)?.count(), 0);
-        let key2 = "2".repeat(64);
-        let backend = os_compress::detect_backend(&hot_dir);
-        if backend.is_supported() {
-            let probe = temp.path().join("reflink-probe");
-            let reflink_supported = matches!(try_reflink_with_id(&src, &probe), Ok(Some(_)));
-            let _ = fs::remove_file(&probe);
-            FAIL_HOT_TEMP_COMPRESS.with(|f| f.set(true));
-            promote_to_hot(&hot_dir, &key2, &src, backend, true);
-            if reflink_supported {
-                assert!(!FAIL_HOT_TEMP_COMPRESS.with(|f| f.replace(false)));
-                assert_eq!(fs::read_dir(&hot_dir)?.count(), 0);
-            } else {
-                let _ = FAIL_HOT_TEMP_COMPRESS.with(|f| f.replace(false));
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn cleanup_temps_retains_receipt_when_temp_removal_fails() -> Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let temp = tempfile::tempdir()?;
-        let hot_dir = temp.path().join("hot");
-        fs::create_dir_all(&hot_dir)?;
-        let tmp_name = format!("{HOT_TEMP}99999-1");
-        let tmp_path = hot_dir.join(&tmp_name);
-        fs::write(&tmp_path, b"locked-temp")?;
-        let id = open_regular_read(&tmp_path)
-            .and_then(|f| Ok(scan::identity_from_file(&tmp_path, &f)?))?;
-        let (owner_path, _) = write_hot_temp_owner(&hot_dir, &tmp_name, &id)?;
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(&tmp_path)?;
-        cleanup_temps(&hot_dir)?;
-        assert!(tmp_path.is_file());
-        assert!(owner_path.is_file());
-        drop(held);
-        cleanup_temps(&hot_dir)?;
-        assert!(!tmp_path.exists());
-        assert!(!owner_path.exists());
         Ok(())
     }
 }

@@ -470,6 +470,112 @@ fn external_lock_fingerprints_match(
     filter(src_map) == filter(dest_map)
 }
 
+fn collect_fingerprint_unit_files(
+    fp_dir: &Path,
+    rel_prefix: &str,
+    src_variants: &[String],
+    env_lookup: &impl Fn(&str) -> Option<String>,
+    files: &mut Vec<UnitFile>,
+    complete: &mut bool,
+) -> bool {
+    let fp_items = match read_dir_entries(fp_dir) {
+        Ok(items) => items,
+        Err(_) => {
+            *complete = false;
+            return false;
+        }
+    };
+    let mut dep_bin_count = 0usize;
+    let mut json_count = 0usize;
+    let mut valid = true;
+    for item_res in fp_items {
+        let Ok(item) = item_res else {
+            *complete = false;
+            valid = false;
+            break;
+        };
+        let item_name = item.file_name();
+        let Some(item_str) = item_name.to_str() else {
+            valid = false;
+            break;
+        };
+        if layout::is_build_script_fingerprint(item_str) {
+            valid = false;
+            break;
+        }
+        let path = item.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            valid = false;
+            break;
+        };
+        if !is_plain_path(&path, &meta) || !meta.is_file() {
+            valid = false;
+            break;
+        }
+        if item_str.starts_with("dep-") {
+            let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
+                valid = false;
+                break;
+            };
+            if !verify_cargo_dep_info_bin(&raw, src_variants, env_lookup) {
+                valid = false;
+                break;
+            }
+            dep_bin_count += 1;
+        } else if item_str.ends_with(".json") {
+            let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
+                valid = false;
+                break;
+            };
+            if !verify_fingerprint_json(&raw) {
+                valid = false;
+                break;
+            }
+            json_count += 1;
+        }
+        let mtime = meta.modified().ok();
+        let align_mtime = item_str == "invoked.timestamp" || item_str.starts_with("dep-");
+        files.push(UnitFile {
+            src: path,
+            rel: format!("{rel_prefix}/{item_str}"),
+            len: meta.len(),
+            mtime,
+            align_mtime,
+            is_dep_marker: align_mtime,
+        });
+    }
+    valid && dep_bin_count > 0 && json_count > 0
+}
+
+fn parse_dep_file_checked(
+    path: &Path,
+    member_rel_dir: &str,
+    src_variants: &[String],
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<BTreeSet<String>> {
+    let raw = crate::fs_util::read_bounded_regular_file(path, 16 << 20).ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    parse_rustc_dep_file(&text, member_rel_dir, src_variants, env_lookup)
+}
+
+fn build_candidate_unit(
+    hash: &str,
+    files: Vec<UnitFile>,
+    mut tracked: BTreeSet<String>,
+    manifest_rel: &str,
+) -> CandidateUnit {
+    tracked.insert(manifest_rel.to_owned());
+    let total_bytes = files.iter().fold(0u64, |n, f| n.saturating_add(f.len));
+    let min_dep_mtime = compute_min_dep_mtime(&files);
+    CandidateUnit {
+        hash: hash.to_owned(),
+        files,
+        total_bytes,
+        tracked,
+        min_dep_mtime,
+    }
+}
+
 fn collect_v1_units_for_member(
     index: &ProfileUnitIndex,
     member: &WorkspaceMemberInfo,
@@ -485,100 +591,33 @@ fn collect_v1_units_for_member(
     };
     let manifest_rel = member_manifest_rel(&member.rel_dir);
     for (dir_str, hash, unit_fp_dir) in fp_dirs {
-        if index.build_root.join(dir_str).symlink_metadata().is_ok() {
-            continue;
-        }
-        if excluded_hashes.contains(hash) {
+        if index.build_root.join(dir_str).symlink_metadata().is_ok()
+            || excluded_hashes.contains(hash)
+        {
             continue;
         }
         let Some(dep_files) = index.v1_deps_by_hash.get(hash) else {
             continue;
         };
         let mut files = Vec::new();
-        let mut dep_bin_count = 0usize;
-        let mut json_count = 0usize;
-        let mut valid = true;
-        let fp_items = match read_dir_entries(unit_fp_dir) {
-            Ok(items) => items,
-            Err(_) => {
-                *complete = false;
-                continue;
-            }
-        };
-        for item_res in fp_items {
-            let Ok(item) = item_res else {
-                *complete = false;
-                valid = false;
-                break;
-            };
-            let item_name = item.file_name();
-            let Some(item_str) = item_name.to_str() else {
-                valid = false;
-                break;
-            };
-            if layout::is_build_script_fingerprint(item_str) {
-                valid = false;
-                break;
-            }
-            let path = item.path();
-            let Ok(meta) = path.symlink_metadata() else {
-                valid = false;
-                break;
-            };
-            if !is_plain_path(&path, &meta) || !meta.is_file() {
-                valid = false;
-                break;
-            }
-            if item_str.starts_with("dep-") {
-                let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
-                    valid = false;
-                    break;
-                };
-                if !verify_cargo_dep_info_bin(&raw, src_variants, env_lookup) {
-                    valid = false;
-                    break;
-                }
-                dep_bin_count += 1;
-            } else if item_str.ends_with(".json") {
-                let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
-                    valid = false;
-                    break;
-                };
-                if !verify_fingerprint_json(&raw) {
-                    valid = false;
-                    break;
-                }
-                json_count += 1;
-            }
-            let mtime = meta.modified().ok();
-            let align_mtime = item_str == "invoked.timestamp" || item_str.starts_with("dep-");
-            files.push(UnitFile {
-                src: path,
-                rel: format!(".fingerprint/{dir_str}/{item_str}"),
-                len: meta.len(),
-                mtime,
-                align_mtime,
-                is_dep_marker: align_mtime,
-            });
-        }
-        if !valid || dep_bin_count == 0 || json_count == 0 {
+        if !collect_fingerprint_unit_files(
+            unit_fp_dir,
+            &format!(".fingerprint/{dir_str}"),
+            src_variants,
+            env_lookup,
+            &mut files,
+            complete,
+        ) {
             continue;
         }
         let mut unit_tracked = BTreeSet::new();
         let mut d_count = 0usize;
+        let mut valid = true;
         for dep in dep_files {
             let is_d = dep.rel.ends_with(".d");
             if is_d {
-                let Ok(raw) = crate::fs_util::read_bounded_regular_file(&dep.path, 16 << 20) else {
-                    valid = false;
-                    break;
-                };
-                let Ok(text) = String::from_utf8(raw) else {
-                    valid = false;
-                    break;
-                };
                 let Some(parsed) =
-                    parse_rustc_dep_file(&text, &member.rel_dir, src_variants, env_lookup)
+                    parse_dep_file_checked(&dep.path, &member.rel_dir, src_variants, env_lookup)
                 else {
                     valid = false;
                     break;
@@ -595,19 +634,14 @@ fn collect_v1_units_for_member(
                 is_dep_marker: is_d,
             });
         }
-        if !valid || d_count == 0 || unit_tracked.is_empty() {
-            continue;
+        if valid && d_count > 0 && !unit_tracked.is_empty() {
+            units.push(build_candidate_unit(
+                hash,
+                files,
+                unit_tracked,
+                &manifest_rel,
+            ));
         }
-        unit_tracked.insert(manifest_rel.clone());
-        let total_bytes = files.iter().fold(0u64, |n, f| n.saturating_add(f.len));
-        let min_dep_mtime = compute_min_dep_mtime(&files);
-        units.push(CandidateUnit {
-            hash: hash.to_owned(),
-            files,
-            total_bytes,
-            tracked: unit_tracked,
-            min_dep_mtime,
-        });
     }
     units
 }
@@ -647,10 +681,8 @@ fn collect_v2_units_for_member(
                 continue;
             }
             let unit_dir = unit_entry.path();
-            if !is_plain_dir(&unit_dir) {
-                continue;
-            }
-            if unit_dir.join("run").symlink_metadata().is_ok()
+            if !is_plain_dir(&unit_dir)
+                || unit_dir.join("run").symlink_metadata().is_ok()
                 || unit_dir.join("artifact").symlink_metadata().is_ok()
             {
                 continue;
@@ -661,77 +693,19 @@ fn collect_v2_units_for_member(
                 continue;
             }
             let mut files = Vec::new();
-            let mut dep_bin_count = 0usize;
-            let mut json_count = 0usize;
-            let mut valid = true;
-            let fp_items = match read_dir_entries(&fp_dir) {
-                Ok(items) => items,
-                Err(_) => {
-                    *complete = false;
-                    continue;
-                }
-            };
-            for item_res in fp_items {
-                let Ok(item) = item_res else {
-                    *complete = false;
-                    valid = false;
-                    break;
-                };
-                let item_name = item.file_name();
-                let Some(item_str) = item_name.to_str() else {
-                    valid = false;
-                    break;
-                };
-                if layout::is_build_script_fingerprint(item_str) {
-                    valid = false;
-                    break;
-                }
-                let path = item.path();
-                let Ok(meta) = path.symlink_metadata() else {
-                    valid = false;
-                    break;
-                };
-                if !is_plain_path(&path, &meta) || !meta.is_file() {
-                    valid = false;
-                    break;
-                }
-                if item_str.starts_with("dep-") {
-                    let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
-                        valid = false;
-                        break;
-                    };
-                    if !verify_cargo_dep_info_bin(&raw, src_variants, env_lookup) {
-                        valid = false;
-                        break;
-                    }
-                    dep_bin_count += 1;
-                } else if item_str.ends_with(".json") {
-                    let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
-                        valid = false;
-                        break;
-                    };
-                    if !verify_fingerprint_json(&raw) {
-                        valid = false;
-                        break;
-                    }
-                    json_count += 1;
-                }
-                let mtime = meta.modified().ok();
-                let align_mtime = item_str == "invoked.timestamp" || item_str.starts_with("dep-");
-                files.push(UnitFile {
-                    src: path,
-                    rel: format!("build/{pkg_str}/{hash}/fingerprint/{item_str}"),
-                    len: meta.len(),
-                    mtime,
-                    align_mtime,
-                    is_dep_marker: align_mtime,
-                });
-            }
-            if !valid || dep_bin_count == 0 || json_count == 0 {
+            if !collect_fingerprint_unit_files(
+                &fp_dir,
+                &format!("build/{pkg_str}/{hash}/fingerprint"),
+                src_variants,
+                env_lookup,
+                &mut files,
+                complete,
+            ) {
                 continue;
             }
             let mut unit_tracked = BTreeSet::new();
             let mut d_count = 0usize;
+            let mut valid = true;
             let out_items = match read_dir_entries(&out_dir) {
                 Ok(items) => items,
                 Err(_) => {
@@ -764,16 +738,8 @@ fn collect_v2_units_for_member(
                 }
                 let is_d = item_str.ends_with(".d");
                 if is_d {
-                    let Ok(raw) = crate::fs_util::read_bounded_regular_file(&path, 16 << 20) else {
-                        valid = false;
-                        break;
-                    };
-                    let Ok(text) = String::from_utf8(raw) else {
-                        valid = false;
-                        break;
-                    };
                     let Some(parsed) =
-                        parse_rustc_dep_file(&text, &member.rel_dir, src_variants, env_lookup)
+                        parse_dep_file_checked(&path, &member.rel_dir, src_variants, env_lookup)
                     else {
                         valid = false;
                         break;
@@ -791,19 +757,14 @@ fn collect_v2_units_for_member(
                     is_dep_marker: is_d,
                 });
             }
-            if !valid || d_count == 0 || unit_tracked.is_empty() {
-                continue;
+            if valid && d_count > 0 && !unit_tracked.is_empty() {
+                units.push(build_candidate_unit(
+                    hash,
+                    files,
+                    unit_tracked,
+                    &manifest_rel,
+                ));
             }
-            unit_tracked.insert(manifest_rel.clone());
-            let total_bytes = files.iter().fold(0u64, |n, f| n.saturating_add(f.len));
-            let min_dep_mtime = compute_min_dep_mtime(&files);
-            units.push(CandidateUnit {
-                hash: hash.to_owned(),
-                files,
-                total_bytes,
-                tracked: unit_tracked,
-                min_dep_mtime,
-            });
         }
     }
     units
@@ -990,10 +951,6 @@ fn hash_stable_file(path: &Path) -> Option<StableFileHash> {
     hash_stable_file_checked(path, false)
 }
 
-fn hash_stable_isolated_file(path: &Path) -> Option<StableFileHash> {
-    hash_stable_file_checked(path, true)
-}
-
 fn tracked_digests_cover_unit(u: &CandidateUnit, pu: &UnitProvenance) -> bool {
     !u.tracked.is_empty()
         && pu.tracked_digests.len() == u.tracked.len()
@@ -1028,21 +985,9 @@ pub(crate) struct WorkspaceSeedVerification {
     baseline: BTreeMap<String, Option<StableFileHash>>,
     lockfile: StableFileHash,
     tracked: BTreeMap<String, StableFileHash>,
-    staged_files: BTreeMap<String, StableFileHash>,
 }
 
 impl WorkspaceSeedVerification {
-    pub(crate) fn expected_file_fingerprints(
-        &self,
-    ) -> anyhow::Result<BTreeMap<PathBuf, crate::fs_util::StableFileFingerprint>> {
-        let mut out = BTreeMap::new();
-        for (rel, h) in &self.staged_files {
-            let rel_path = crate::pack::relative(rel)?.to_path_buf();
-            out.insert(rel_path, (h.id, h.len, h.mtime, h.sha.clone()));
-        }
-        Ok(out)
-    }
-
     pub(crate) fn revalidate_dest_only(&self, dest_project: &Path, dest_lock_path: &Path) -> bool {
         let matches_expected = |path: &Path, expected: &StableFileHash| -> bool {
             let Some(rechecked) = hash_stable_file(path) else {
@@ -1078,63 +1023,6 @@ impl WorkspaceSeedVerification {
         }
         true
     }
-
-    pub(crate) fn revalidate_all(
-        &self,
-        dest_project: &Path,
-        dest_lock_path: &Path,
-        staging_dir: &Path,
-    ) -> bool {
-        if !self.revalidate_dest_only(dest_project, dest_lock_path) {
-            return false;
-        }
-        let mut seen_staged = 0usize;
-        let Ok(root_meta) = staging_dir.symlink_metadata() else {
-            return false;
-        };
-        if !is_plain_path(staging_dir, &root_meta) || !root_meta.is_dir() {
-            return false;
-        }
-        let mut stack = vec![staging_dir.to_owned()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = read_dir_entries(&dir) else {
-                return false;
-            };
-            for entry_res in entries {
-                let Ok(entry) = entry_res else {
-                    return false;
-                };
-                let path = entry.path();
-                let Ok(meta) = path.symlink_metadata() else {
-                    return false;
-                };
-                if !is_plain_path(&path, &meta) {
-                    return false;
-                }
-                if meta.is_dir() {
-                    stack.push(path);
-                } else if meta.is_file() {
-                    let Ok(rel_path) = path.strip_prefix(staging_dir) else {
-                        return false;
-                    };
-                    let rel = rel_path.to_string_lossy().replace('\\', "/");
-                    let Some(want) = self.staged_files.get(&rel) else {
-                        return false;
-                    };
-                    let Some(actual) = hash_stable_isolated_file(&path) else {
-                        return false;
-                    };
-                    if actual != *want {
-                        return false;
-                    }
-                    seen_staged += 1;
-                } else {
-                    return false;
-                }
-            }
-        }
-        !self.staged_files.is_empty() && seen_staged == self.staged_files.len()
-    }
 }
 
 fn collect_baseline_stable(
@@ -1167,29 +1055,8 @@ fn collect_baseline_stable(
 type DestPublishHook = Box<dyn FnOnce(&Path)>;
 
 #[cfg(test)]
-type DonorStageHook = Box<dyn FnMut(&Path, &Path, usize)>;
-
-#[cfg(test)]
 std::thread_local! {
-    static BEFORE_DEST_PUBLISH_HOOK: std::cell::RefCell<Option<(PathBuf, DestPublishHook)>> = const { std::cell::RefCell::new(None) };
     static BEFORE_FINAL_SEED_PUBLISH_HOOK: std::cell::RefCell<Option<(PathBuf, DestPublishHook)>> = const { std::cell::RefCell::new(None) };
-    static AFTER_DONOR_STAGE_HOOK: std::cell::RefCell<Option<(PathBuf, DonorStageHook)>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn before_dest_publish_hook(dest_project: &Path) {
-    let hook = BEFORE_DEST_PUBLISH_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        let matches = cur.as_ref().is_some_and(|(want, _)| want == dest_project);
-        if matches {
-            cur.take().map(|(_, f)| f)
-        } else {
-            None
-        }
-    });
-    if let Some(f) = hook {
-        f(dest_project);
-    }
 }
 
 #[cfg(test)]
@@ -1212,18 +1079,6 @@ pub(crate) fn before_final_seed_publish_hook(dest_project: &Path) {
 pub(crate) fn set_before_final_seed_publish_hook(dest_project: PathBuf, hook: DestPublishHook) {
     BEFORE_FINAL_SEED_PUBLISH_HOOK.with(|slot| {
         *slot.borrow_mut() = Some((dest_project, hook));
-    });
-}
-
-#[cfg(test)]
-fn after_donor_stage_hook(dest_project: &Path, ws_batch_staging: &Path, donor_idx: usize) {
-    AFTER_DONOR_STAGE_HOOK.with(|slot| {
-        let mut cur = slot.borrow_mut();
-        if let Some((want, f)) = cur.as_mut()
-            && want == dest_project
-        {
-            f(dest_project, ws_batch_staging, donor_idx);
-        }
     });
 }
 
@@ -1328,6 +1183,110 @@ pub(crate) fn invalidate_profile_provenance(slot_dir: &Path, profile: Option<&st
     }
 }
 
+type DigestMap = BTreeMap<String, String>;
+
+struct MemberProvenanceCtx<'a> {
+    index: &'a ProfileUnitIndex,
+    project: &'a Path,
+    lock_hash: &'a str,
+    src_variants: &'a [String],
+    pre_build_units: Option<&'a PreBuildSnapshot>,
+    post_baseline_stable: &'a BTreeMap<String, Option<StableFileHash>>,
+    post_lock_stable: Option<&'a StableFileHash>,
+}
+
+fn collect_member_provenance(
+    m: &WorkspaceMemberInfo,
+    prev_m: Option<&MemberProvenance>,
+    ctx: &MemberProvenanceCtx<'_>,
+    post_complete: &mut bool,
+    sha_cache: &mut HashMap<String, Option<StableFileHash>>,
+) -> (
+    BTreeMap<String, UnitProvenance>,
+    BTreeMap<String, (DigestMap, DigestMap)>,
+) {
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let empty_excluded = HashSet::new();
+    let mut units = collect_v1_units_for_member(
+        ctx.index,
+        m,
+        ctx.src_variants,
+        &env_lookup,
+        &empty_excluded,
+        post_complete,
+    );
+    units.extend(collect_v2_units_for_member(
+        ctx.index,
+        m,
+        ctx.src_variants,
+        &env_lookup,
+        &empty_excluded,
+        post_complete,
+    ));
+    let mut m_preserved = BTreeMap::new();
+    let mut m_fresh = BTreeMap::new();
+    for u in &units {
+        let Some(file_digests) = compute_unit_file_digests(&u.files) else {
+            continue;
+        };
+        let post_summary = digest_tracked_map(&file_digests);
+        if let Some(prev_u) = prev_m
+            .and_then(|pm| pm.units.get(&u.hash))
+            .filter(|pu| pu.file_digests == file_digests && tracked_digests_cover_unit(u, pu))
+        {
+            m_preserved.insert(u.hash.clone(), prev_u.clone());
+            continue;
+        }
+        if !*post_complete {
+            continue;
+        }
+        if let Some(pre) = ctx.pre_build_units {
+            let key = (m.name.clone(), u.hash.clone());
+            let lock_stable = pre
+                .lockfile
+                .as_ref()
+                .zip(ctx.post_lock_stable)
+                .is_some_and(|(a, b)| a == b && b.sha == ctx.lock_hash);
+            if !pre.complete
+                || !lock_stable
+                || pre.baseline.as_ref() != Some(ctx.post_baseline_stable)
+                || pre.uncertain.contains(&key)
+                || pre.units.get(&key) == Some(&post_summary)
+            {
+                continue;
+            }
+        }
+        let Some(min_dep_mtime) = u.min_dep_mtime else {
+            continue;
+        };
+        let mut tracked_digests = BTreeMap::new();
+        let mut ok = true;
+        for rel in &u.tracked {
+            let Some(sha) =
+                digest_file_checked_against_mtime(ctx.project, rel, min_dep_mtime, sha_cache)
+            else {
+                ok = false;
+                break;
+            };
+            if let Some(pre) = ctx.pre_build_units {
+                let Some(Some(post_entry)) = sha_cache.get(rel) else {
+                    ok = false;
+                    break;
+                };
+                if pre.sources.get(rel) != Some(post_entry) {
+                    ok = false;
+                    break;
+                }
+            }
+            tracked_digests.insert(rel.clone(), sha);
+        }
+        if ok && !tracked_digests.is_empty() {
+            m_fresh.insert(u.hash.clone(), (file_digests, tracked_digests));
+        }
+    }
+    (m_preserved, m_fresh)
+}
+
 pub(crate) fn record_profile_provenance(
     slot_dir: &Path,
     profile: &str,
@@ -1375,98 +1334,25 @@ pub(crate) fn record_profile_provenance(
         .collect();
     let (index, mut post_complete) = ProfileUnitIndex::scan(&profile_dir);
     let src_variants = src_root_variants(project);
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    let empty_excluded = HashSet::new();
+    let ctx = MemberProvenanceCtx {
+        index: &index,
+        project,
+        lock_hash,
+        src_variants: &src_variants,
+        pre_build_units,
+        post_baseline_stable: &post_baseline_stable,
+        post_lock_stable: post_lock_stable.as_ref(),
+    };
     let mut sha_cache: HashMap<String, Option<StableFileHash>> = HashMap::new();
-
-    type DigestMap = BTreeMap<String, String>;
     let mut preserved_units: HashMap<String, BTreeMap<String, UnitProvenance>> = HashMap::new();
     let mut fresh_units: HashMap<String, BTreeMap<String, (DigestMap, DigestMap)>> = HashMap::new();
 
     for m in &eligible_members {
-        let mut units = collect_v1_units_for_member(
-            &index,
-            m,
-            &src_variants,
-            &env_lookup,
-            &empty_excluded,
-            &mut post_complete,
-        );
-        units.extend(collect_v2_units_for_member(
-            &index,
-            m,
-            &src_variants,
-            &env_lookup,
-            &empty_excluded,
-            &mut post_complete,
-        ));
-        if units.is_empty() {
-            continue;
-        }
         let prev_m = prev_members
             .get(&m.name)
             .filter(|pm| pm.rel_dir == m.rel_dir && pm.workspace_deps == m.workspace_deps);
-        let mut m_preserved = BTreeMap::new();
-        let mut m_fresh = BTreeMap::new();
-        for u in &units {
-            let Some(file_digests) = compute_unit_file_digests(&u.files) else {
-                continue;
-            };
-            let post_summary = digest_tracked_map(&file_digests);
-            if let Some(prev_u) = prev_m
-                .and_then(|pm| pm.units.get(&u.hash))
-                .filter(|pu| pu.file_digests == file_digests && tracked_digests_cover_unit(u, pu))
-            {
-                m_preserved.insert(u.hash.clone(), prev_u.clone());
-                continue;
-            }
-            if !post_complete {
-                continue;
-            }
-            if let Some(pre) = pre_build_units {
-                let key = (m.name.clone(), u.hash.clone());
-                let lock_stable = pre
-                    .lockfile
-                    .as_ref()
-                    .zip(post_lock_stable.as_ref())
-                    .is_some_and(|(a, b)| a == b && b.sha == lock_hash);
-                if !pre.complete
-                    || !lock_stable
-                    || pre.baseline.as_ref() != Some(&post_baseline_stable)
-                    || pre.uncertain.contains(&key)
-                    || pre.units.get(&key) == Some(&post_summary)
-                {
-                    continue;
-                }
-            }
-            let Some(min_dep_mtime) = u.min_dep_mtime else {
-                continue;
-            };
-            let mut tracked_digests = BTreeMap::new();
-            let mut ok = true;
-            for rel in &u.tracked {
-                let Some(sha) =
-                    digest_file_checked_against_mtime(project, rel, min_dep_mtime, &mut sha_cache)
-                else {
-                    ok = false;
-                    break;
-                };
-                if let Some(pre) = pre_build_units {
-                    let Some(Some(post_entry)) = sha_cache.get(rel) else {
-                        ok = false;
-                        break;
-                    };
-                    if pre.sources.get(rel) != Some(post_entry) {
-                        ok = false;
-                        break;
-                    }
-                }
-                tracked_digests.insert(rel.clone(), sha);
-            }
-            if ok && !tracked_digests.is_empty() {
-                m_fresh.insert(u.hash.clone(), (file_digests, tracked_digests));
-            }
-        }
+        let (m_preserved, m_fresh) =
+            collect_member_provenance(m, prev_m, &ctx, &mut post_complete, &mut sha_cache);
         if !m_preserved.is_empty() {
             preserved_units.insert(m.name.clone(), m_preserved);
         }
@@ -1625,6 +1511,276 @@ pub(crate) fn seed_unchanged_workspace_crates(
     seed_unchanged_workspace_crates_verified(req, live_candidates).map_or(0, |v| v.seeded_bytes)
 }
 
+struct DonorSelectionContext<'a> {
+    dest_project: &'a Path,
+    dest_members_map: &'a HashMap<&'a str, &'a WorkspaceMemberInfo>,
+    profile_prov: &'a ProfileProvenance,
+    src_profile: &'a Path,
+    src_variants: &'a [String],
+    src_members_map: &'a HashMap<&'a str, &'a WorkspaceMemberInfo>,
+    dest_member_info: &'a [WorkspaceMemberInfo],
+    excluded_hashes: &'a HashSet<String>,
+    now: SystemTime,
+}
+
+fn select_verified_donor_units(
+    ctx: &DonorSelectionContext<'_>,
+    dest_sha_cache: &mut HashMap<String, Option<StableFileHash>>,
+) -> Option<(Vec<(CandidateUnit, UnitProvenance)>, SystemTime)> {
+    let mut structural_members: Vec<&WorkspaceMemberInfo> = Vec::new();
+    for dest_m in ctx.dest_member_info {
+        let Some(src_m) = ctx.src_members_map.get(dest_m.name.as_str()) else {
+            continue;
+        };
+        let Some(prov_m) = ctx.profile_prov.members.get(&dest_m.name) else {
+            continue;
+        };
+        if src_m.rel_dir != dest_m.rel_dir
+            || prov_m.rel_dir != dest_m.rel_dir
+            || src_m.has_proc_macro
+            || dest_m.has_proc_macro
+            || src_m.has_build_script
+            || dest_m.has_build_script
+            || src_m.has_external_path_dep
+            || dest_m.has_external_path_dep
+            || src_m.workspace_deps != dest_m.workspace_deps
+            || prov_m.workspace_deps != dest_m.workspace_deps
+        {
+            continue;
+        }
+        structural_members.push(dest_m);
+    }
+    if structural_members.is_empty() {
+        return None;
+    }
+
+    let (unit_index, _) = ProfileUnitIndex::scan(ctx.src_profile);
+    let mut verified_member_units: HashMap<String, Vec<(CandidateUnit, UnitProvenance)>> =
+        HashMap::new();
+    let mut verified_members: HashSet<String> = HashSet::new();
+    let mut member_max_mtime: HashMap<String, SystemTime> = HashMap::new();
+    let mut member_input_digests: HashMap<String, String> = HashMap::new();
+
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    for m in &structural_members {
+        let Some(prov_m) = ctx.profile_prov.members.get(&m.name) else {
+            continue;
+        };
+        let mut seed_complete = true;
+        let mut units = collect_v1_units_for_member(
+            &unit_index,
+            m,
+            ctx.src_variants,
+            &env_lookup,
+            ctx.excluded_hashes,
+            &mut seed_complete,
+        );
+        units.extend(collect_v2_units_for_member(
+            &unit_index,
+            m,
+            ctx.src_variants,
+            &env_lookup,
+            ctx.excluded_hashes,
+            &mut seed_complete,
+        ));
+        if !seed_complete || units.is_empty() {
+            continue;
+        }
+        let matching_units: Vec<(CandidateUnit, UnitProvenance)> = units
+            .into_iter()
+            .filter_map(|u| {
+                let pu = prov_m.units.get(&u.hash)?;
+                let covers_all = pu.file_digests.len() == u.files.len()
+                    && u.files.iter().all(|f| pu.file_digests.contains_key(&f.rel))
+                    && tracked_digests_cover_unit(&u, pu);
+                covers_all.then(|| (u, pu.clone()))
+            })
+            .collect();
+        if matching_units.is_empty() {
+            continue;
+        }
+        let mut accepted = Vec::new();
+        let mut member_tracked = BTreeSet::new();
+        for (u, pu) in matching_units {
+            let unit_ok = pu.tracked_digests.iter().all(|(rel, want_sha)| {
+                let dest_path = ctx.dest_project.join(rel);
+                let entry = dest_sha_cache
+                    .entry(rel.clone())
+                    .or_insert_with(|| hash_stable_file(&dest_path))
+                    .as_ref();
+                entry.is_some_and(|e| {
+                    e.sha == *want_sha
+                        && e.mtime <= ctx.now
+                        && stable_file_still_matches(&dest_path, e)
+                })
+            });
+            if unit_ok {
+                member_tracked.extend(pu.tracked_digests.keys().cloned());
+                accepted.push((u, pu));
+            }
+        }
+        if accepted.is_empty() || member_tracked.is_empty() {
+            continue;
+        }
+        let Some(max_mtime) = verify_cached_dest_tracked_files(
+            ctx.dest_project,
+            &member_tracked,
+            dest_sha_cache,
+            ctx.now,
+        ) else {
+            continue;
+        };
+        let Some(merged) =
+            merge_member_tracked_digests(accepted.iter().map(|(_, pu)| &pu.tracked_digests))
+        else {
+            continue;
+        };
+        verified_members.insert(m.name.clone());
+        member_max_mtime.insert(m.name.clone(), max_mtime);
+        member_input_digests.insert(m.name.clone(), digest_tracked_map(&merged));
+        verified_member_units.insert(m.name.clone(), accepted);
+    }
+
+    loop {
+        let mut changed = false;
+        let current_names: Vec<String> = verified_members.iter().cloned().collect();
+        let mut memo = HashMap::new();
+        let mut visiting = HashSet::new();
+        for name in current_names {
+            let closure_ok = member_deps_closure_verified(
+                &name,
+                ctx.dest_members_map,
+                &verified_members,
+                &mut memo,
+                &mut visiting,
+            );
+            if !closure_ok {
+                verified_members.remove(&name);
+                verified_member_units.remove(&name);
+                member_input_digests.remove(&name);
+                changed = true;
+                continue;
+            }
+            let Some(trans_deps) = transitive_workspace_deps(&name, ctx.dest_members_map) else {
+                verified_members.remove(&name);
+                verified_member_units.remove(&name);
+                member_input_digests.remove(&name);
+                changed = true;
+                continue;
+            };
+            let Some(units) = verified_member_units.get_mut(&name) else {
+                continue;
+            };
+            let before = units.len();
+            units.retain(|(_, pu)| {
+                pu.dep_member_digests.len() == trans_deps.len()
+                    && trans_deps.iter().all(|dep| {
+                        pu.dep_member_digests
+                            .get(dep)
+                            .zip(member_input_digests.get(dep))
+                            .is_some_and(|(want, have)| want == have)
+                    })
+            });
+            if units.is_empty() {
+                verified_members.remove(&name);
+                verified_member_units.remove(&name);
+                member_input_digests.remove(&name);
+                member_max_mtime.remove(&name);
+                changed = true;
+            } else if units.len() != before {
+                let updated_tracked: BTreeSet<String> = units
+                    .iter()
+                    .flat_map(|(_, pu)| pu.tracked_digests.keys().cloned())
+                    .collect();
+                let recomputed_mtime = verify_cached_dest_tracked_files(
+                    ctx.dest_project,
+                    &updated_tracked,
+                    dest_sha_cache,
+                    ctx.now,
+                );
+                let recomputed_merged =
+                    merge_member_tracked_digests(units.iter().map(|(_, pu)| &pu.tracked_digests));
+                if let (Some(mt), Some(merged)) = (recomputed_mtime, recomputed_merged) {
+                    member_max_mtime.insert(name.clone(), mt);
+                    member_input_digests.insert(name.clone(), digest_tracked_map(&merged));
+                } else {
+                    verified_members.remove(&name);
+                    verified_member_units.remove(&name);
+                    member_input_digests.remove(&name);
+                    member_max_mtime.remove(&name);
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut selected_units = Vec::new();
+    let mut seed_stamp = SystemTime::UNIX_EPOCH;
+    for m in &structural_members {
+        if !verified_members.contains(&m.name) {
+            continue;
+        }
+        if let Some(&mt) = member_max_mtime.get(&m.name)
+            && mt > seed_stamp
+        {
+            seed_stamp = mt;
+        }
+        if let Some(units) = verified_member_units.remove(&m.name) {
+            selected_units.extend(units);
+        }
+    }
+    if selected_units.is_empty() || seed_stamp == SystemTime::UNIX_EPOCH {
+        return None;
+    }
+    Some((selected_units, seed_stamp))
+}
+
+fn stage_donor_units(
+    staging_dir: &Path,
+    selected_units: &[(CandidateUnit, UnitProvenance)],
+    seed_stamp: SystemTime,
+    staged_rels: &HashSet<String>,
+) -> Option<Vec<String>> {
+    let mut donor_rels = Vec::new();
+    for (unit, prov_u) in selected_units {
+        for file in &unit.files {
+            let want_sha = prov_u.file_digests.get(&file.rel)?;
+            if staged_rels.contains(&file.rel) {
+                return None;
+            }
+            let rel = pack::relative(&file.rel).ok()?;
+            let dst = staging_dir.join(rel);
+            if let Some(parent) = dst.parent()
+                && !parent.try_exists().unwrap_or(false)
+            {
+                fs::create_dir_all(parent).ok()?;
+            }
+            clone_or_copy(&file.src, &dst).ok()?;
+            if file.align_mtime {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::symlink_metadata(&dst).ok()?.permissions().mode() & 0o777;
+                    set_file_metadata_no_write(&dst, seed_stamp, mode).ok()?;
+                }
+                #[cfg(not(unix))]
+                set_file_metadata_no_write(&dst, seed_stamp).ok()?;
+            }
+            let staged_stable = hash_stable_file_checked(&dst, true)?;
+            if staged_stable.sha != *want_sha
+                || (file.align_mtime && staged_stable.mtime != seed_stamp)
+            {
+                return None;
+            }
+            donor_rels.push(file.rel.clone());
+        }
+    }
+    Some(donor_rels)
+}
+
 pub(crate) fn seed_unchanged_workspace_crates_verified(
     req: WorkspaceSeedRequest<'_>,
     live_candidates: &[CandidateSlot],
@@ -1656,29 +1812,11 @@ pub(crate) fn seed_unchanged_workspace_crates_verified(
         .iter()
         .flat_map(|m| [m.name.clone(), m.name.replace('-', "_")])
         .collect();
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    let Ok(mut ws_batch_staging) = pack::staging_dir(req.slot_dir) else {
-        return None;
-    };
     let mut dest_sha_cache: HashMap<String, Option<StableFileHash>> = HashMap::new();
     let mut accumulated_tracked: BTreeMap<String, StableFileHash> = BTreeMap::new();
-    let mut accumulated_staged_files: BTreeMap<String, StableFileHash> = BTreeMap::new();
-    let mut accumulated_fps: BTreeMap<PathBuf, crate::fs_util::StableFileFingerprint> =
-        BTreeMap::new();
+    let mut staged_rels: HashSet<String> = HashSet::new();
     let mut batch_seeded_hashes: HashSet<String> = HashSet::new();
-    let stable_file_hashes_to_fps = |map: &BTreeMap<String, StableFileHash>| -> Option<
-        BTreeMap<PathBuf, crate::fs_util::StableFileFingerprint>,
-    > {
-        let mut out = BTreeMap::new();
-        for (rel, h) in map {
-            let p = pack::relative(rel).ok()?.to_path_buf();
-            out.insert(p, (h.id, h.len, h.mtime, h.sha.clone()));
-        }
-        Some(out)
-    };
     let mut total_bytes = 0u64;
-    #[cfg(test)]
-    let mut donor_idx = 0usize;
 
     for (_, _, _, _, sibling, meta) in live_candidates {
         if !matches!(
@@ -1740,222 +1878,26 @@ pub(crate) fn seed_unchanged_workspace_crates_verified(
             .iter()
             .map(|m| (m.name.as_str(), m))
             .collect();
-
         let mut excluded_hashes = req.existing_hashes.clone();
         excluded_hashes.extend(req.seeded_hashes.iter().cloned());
         excluded_hashes.extend(batch_seeded_hashes.iter().cloned());
 
-        let mut structural_members: Vec<&WorkspaceMemberInfo> = Vec::new();
-        for dest_m in req.dest_member_info {
-            let Some(src_m) = src_members_map.get(dest_m.name.as_str()) else {
-                continue;
-            };
-            let Some(prov_m) = profile_prov.members.get(&dest_m.name) else {
-                continue;
-            };
-            if src_m.rel_dir != dest_m.rel_dir
-                || prov_m.rel_dir != dest_m.rel_dir
-                || src_m.has_proc_macro
-                || dest_m.has_proc_macro
-                || src_m.has_build_script
-                || dest_m.has_build_script
-                || src_m.has_external_path_dep
-                || dest_m.has_external_path_dep
-                || src_m.workspace_deps != dest_m.workspace_deps
-                || prov_m.workspace_deps != dest_m.workspace_deps
-            {
-                continue;
-            }
-            structural_members.push(dest_m);
-        }
-        if structural_members.is_empty() {
+        let ctx = DonorSelectionContext {
+            dest_project: req.dest_project,
+            dest_members_map: &dest_members_map,
+            profile_prov,
+            src_profile: &src_profile,
+            src_variants: &src_variants,
+            src_members_map: &src_members_map,
+            dest_member_info: req.dest_member_info,
+            excluded_hashes: &excluded_hashes,
+            now,
+        };
+        let Some((selected_units, seed_stamp)) =
+            select_verified_donor_units(&ctx, &mut dest_sha_cache)
+        else {
             continue;
-        }
-
-        let (unit_index, _) = ProfileUnitIndex::scan(&src_profile);
-
-        let mut verified_member_units: HashMap<String, Vec<(CandidateUnit, UnitProvenance)>> =
-            HashMap::new();
-        let mut verified_members: HashSet<String> = HashSet::new();
-        let mut member_max_mtime: HashMap<String, SystemTime> = HashMap::new();
-        let mut member_input_digests: HashMap<String, String> = HashMap::new();
-
-        for m in &structural_members {
-            let Some(prov_m) = profile_prov.members.get(&m.name) else {
-                continue;
-            };
-            let mut seed_complete = true;
-            let mut units = collect_v1_units_for_member(
-                &unit_index,
-                m,
-                &src_variants,
-                &env_lookup,
-                &excluded_hashes,
-                &mut seed_complete,
-            );
-            units.extend(collect_v2_units_for_member(
-                &unit_index,
-                m,
-                &src_variants,
-                &env_lookup,
-                &excluded_hashes,
-                &mut seed_complete,
-            ));
-            if !seed_complete || units.is_empty() {
-                continue;
-            }
-            let matching_units: Vec<(CandidateUnit, UnitProvenance)> = units
-                .into_iter()
-                .filter_map(|u| {
-                    let pu = prov_m.units.get(&u.hash)?;
-                    let covers_all = pu.file_digests.len() == u.files.len()
-                        && u.files.iter().all(|f| pu.file_digests.contains_key(&f.rel))
-                        && tracked_digests_cover_unit(&u, pu);
-                    covers_all.then(|| (u, pu.clone()))
-                })
-                .collect();
-            if matching_units.is_empty() {
-                continue;
-            }
-            let mut accepted = Vec::new();
-            let mut member_tracked = BTreeSet::new();
-            for (u, pu) in matching_units {
-                let unit_ok = pu.tracked_digests.iter().all(|(rel, want_sha)| {
-                    let dest_path = req.dest_project.join(rel);
-                    let entry = dest_sha_cache
-                        .entry(rel.clone())
-                        .or_insert_with(|| hash_stable_file(&dest_path))
-                        .as_ref();
-                    entry.is_some_and(|e| {
-                        e.sha == *want_sha
-                            && e.mtime <= now
-                            && stable_file_still_matches(&dest_path, e)
-                    })
-                });
-                if unit_ok {
-                    member_tracked.extend(pu.tracked_digests.keys().cloned());
-                    accepted.push((u, pu));
-                }
-            }
-            if accepted.is_empty() || member_tracked.is_empty() {
-                continue;
-            }
-            let Some(max_mtime) = verify_cached_dest_tracked_files(
-                req.dest_project,
-                &member_tracked,
-                &dest_sha_cache,
-                now,
-            ) else {
-                continue;
-            };
-            let Some(merged) =
-                merge_member_tracked_digests(accepted.iter().map(|(_, pu)| &pu.tracked_digests))
-            else {
-                continue;
-            };
-            verified_members.insert(m.name.clone());
-            member_max_mtime.insert(m.name.clone(), max_mtime);
-            member_input_digests.insert(m.name.clone(), digest_tracked_map(&merged));
-            verified_member_units.insert(m.name.clone(), accepted);
-        }
-
-        loop {
-            let mut changed = false;
-            let current_names: Vec<String> = verified_members.iter().cloned().collect();
-            let mut memo = HashMap::new();
-            let mut visiting = HashSet::new();
-            for name in current_names {
-                let closure_ok = member_deps_closure_verified(
-                    &name,
-                    &dest_members_map,
-                    &verified_members,
-                    &mut memo,
-                    &mut visiting,
-                );
-                if !closure_ok {
-                    verified_members.remove(&name);
-                    verified_member_units.remove(&name);
-                    member_input_digests.remove(&name);
-                    changed = true;
-                    continue;
-                }
-                let Some(trans_deps) = transitive_workspace_deps(&name, &dest_members_map) else {
-                    verified_members.remove(&name);
-                    verified_member_units.remove(&name);
-                    member_input_digests.remove(&name);
-                    changed = true;
-                    continue;
-                };
-                let Some(units) = verified_member_units.get_mut(&name) else {
-                    continue;
-                };
-                let before = units.len();
-                units.retain(|(_, pu)| {
-                    pu.dep_member_digests.len() == trans_deps.len()
-                        && trans_deps.iter().all(|dep| {
-                            pu.dep_member_digests
-                                .get(dep)
-                                .zip(member_input_digests.get(dep))
-                                .is_some_and(|(want, have)| want == have)
-                        })
-                });
-                if units.is_empty() {
-                    verified_members.remove(&name);
-                    verified_member_units.remove(&name);
-                    member_input_digests.remove(&name);
-                    member_max_mtime.remove(&name);
-                    changed = true;
-                } else if units.len() != before {
-                    let updated_tracked: BTreeSet<String> = units
-                        .iter()
-                        .flat_map(|(_, pu)| pu.tracked_digests.keys().cloned())
-                        .collect();
-                    let recomputed_mtime = verify_cached_dest_tracked_files(
-                        req.dest_project,
-                        &updated_tracked,
-                        &dest_sha_cache,
-                        now,
-                    );
-                    let recomputed_merged = merge_member_tracked_digests(
-                        units.iter().map(|(_, pu)| &pu.tracked_digests),
-                    );
-                    if let (Some(mt), Some(merged)) = (recomputed_mtime, recomputed_merged) {
-                        member_max_mtime.insert(name.clone(), mt);
-                        member_input_digests.insert(name.clone(), digest_tracked_map(&merged));
-                    } else {
-                        verified_members.remove(&name);
-                        verified_member_units.remove(&name);
-                        member_input_digests.remove(&name);
-                        member_max_mtime.remove(&name);
-                    }
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        let mut selected_units = Vec::new();
-        let mut seed_stamp = SystemTime::UNIX_EPOCH;
-        for m in &structural_members {
-            if !verified_members.contains(&m.name) {
-                continue;
-            }
-            if let Some(&mt) = member_max_mtime.get(&m.name)
-                && mt > seed_stamp
-            {
-                seed_stamp = mt;
-            }
-            if let Some(units) = verified_member_units.remove(&m.name) {
-                for (u, pu) in units {
-                    selected_units.push((u, pu));
-                }
-            }
-        }
-        if selected_units.is_empty() || seed_stamp == SystemTime::UNIX_EPOCH {
-            continue;
-        }
+        };
         let needed = selected_units
             .iter()
             .fold(0u64, |acc, (u, _)| acc.saturating_add(u.total_bytes));
@@ -1965,159 +1907,41 @@ pub(crate) fn seed_unchanged_workspace_crates_verified(
         if needed == 0 || free < req.min_free.saturating_add(needed).saturating_add(1 << 20) {
             continue;
         }
-        let Ok(mut sub_staging) = pack::staging_dir(req.slot_dir) else {
-            continue;
-        };
-        let mut donor_staged_files: BTreeMap<String, StableFileHash> = BTreeMap::new();
-        let mut ok = true;
-        for (unit, prov_u) in &selected_units {
-            for file in &unit.files {
-                let Some(want_sha) = prov_u.file_digests.get(&file.rel) else {
-                    ok = false;
-                    break;
-                };
-                if accumulated_staged_files.contains_key(&file.rel) {
-                    ok = false;
-                    break;
-                }
-                let Ok(rel) = pack::relative(&file.rel) else {
-                    ok = false;
-                    break;
-                };
-                let dst = sub_staging.path().join(rel);
-                if let Some(parent) = dst.parent()
-                    && !parent.try_exists().unwrap_or(false)
-                    && fs::create_dir_all(parent).is_err()
-                {
-                    ok = false;
-                    break;
-                }
-                if clone_or_copy(&file.src, &dst).is_err() {
-                    ok = false;
-                    break;
-                }
-                if file.align_mtime {
-                    #[cfg(unix)]
-                    let meta_ok = {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::symlink_metadata(&dst)
-                            .ok()
-                            .map(|m| m.permissions().mode() & 0o777)
-                            .is_some_and(|mode| {
-                                set_file_metadata_no_write(&dst, seed_stamp, mode).is_ok()
-                            })
-                    };
-                    #[cfg(not(unix))]
-                    let meta_ok = set_file_metadata_no_write(&dst, seed_stamp).is_ok();
-                    if !meta_ok {
-                        ok = false;
-                        break;
-                    }
-                }
-                let Some(staged_stable) = hash_stable_isolated_file(&dst) else {
-                    ok = false;
-                    break;
-                };
-                if staged_stable.sha != *want_sha
-                    || (file.align_mtime && staged_stable.mtime != seed_stamp)
-                {
-                    ok = false;
-                    break;
-                }
-                donor_staged_files.insert(file.rel.clone(), staged_stable);
-            }
-            if !ok {
-                break;
-            }
-        }
         let selected_tracked: BTreeSet<String> = selected_units
             .iter()
             .flat_map(|(_, pu)| pu.tracked_digests.keys().cloned())
             .collect();
-        if ok {
-            for rel in &selected_tracked {
-                let Some(Some(cached)) = dest_sha_cache.get(rel) else {
-                    ok = false;
-                    break;
-                };
-                if let Some(prev) = accumulated_tracked.get(rel)
-                    && (prev.id != cached.id
-                        || prev.len != cached.len
-                        || prev.mtime != cached.mtime
-                        || prev.sha != cached.sha)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            if let Some(donor_fps) = stable_file_hashes_to_fps(&donor_staged_files) {
-                let dirs = crate::fs_util::snapshot_owned_tree_checked(sub_staging.path(), true)
-                    .map(|inv| inv.dirs)
-                    .unwrap_or_default();
-                if sub_staging
-                    .set_owned_inventory(crate::fs_util::OwnedTreeInventory {
-                        root_id: sub_staging.dir_id(),
-                        dirs,
-                        files: donor_fps,
-                    })
-                    .is_ok()
-                {
-                    let _ = sub_staging.persist_owned_inventory();
-                }
-            }
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
+        let tracked_consistent = selected_tracked.iter().all(|rel| {
+            let Some(Some(cached)) = dest_sha_cache.get(rel) else {
+                return false;
+            };
+            accumulated_tracked.get(rel).is_none_or(|prev| {
+                prev.id == cached.id
+                    && prev.len == cached.len
+                    && prev.mtime == cached.mtime
+                    && prev.sha == cached.sha
+            })
+        });
+        if !tracked_consistent {
             continue;
         }
-        let Some(donor_fps) = stable_file_hashes_to_fps(&donor_staged_files) else {
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
+        let Ok(donor_staging) = pack::staging_dir(req.slot_dir) else {
             continue;
         };
-        let sub_inv = match crate::fs_util::snapshot_owned_tree_checked(sub_staging.path(), true) {
-            Ok(inv) => inv,
-            Err(_) => {
-                if sub_staging
-                    .set_owned_inventory(crate::fs_util::OwnedTreeInventory {
-                        root_id: sub_staging.dir_id(),
-                        dirs: BTreeMap::new(),
-                        files: donor_fps,
-                    })
-                    .is_ok()
-                {
-                    let _ = sub_staging.persist_owned_inventory();
-                }
-                pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
-                continue;
-            }
+        let Some(donor_rels) = stage_donor_units(
+            donor_staging.path(),
+            &selected_units,
+            seed_stamp,
+            &staged_rels,
+        ) else {
+            drop(donor_staging);
+            continue;
         };
-        if sub_inv.files != donor_fps || sub_staging.set_owned_inventory(sub_inv).is_err() {
-            if sub_staging
-                .set_owned_inventory(crate::fs_util::OwnedTreeInventory {
-                    root_id: sub_staging.dir_id(),
-                    dirs: BTreeMap::new(),
-                    files: donor_fps,
-                })
-                .is_ok()
-            {
-                let _ = sub_staging.persist_owned_inventory();
-            }
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-            return None;
-        }
-        let _ = sub_staging.persist_owned_inventory();
-        let moved = match crate::seed::publish_delta_files_strict_verified(
-            sub_staging.path(),
-            ws_batch_staging.path(),
-            Some(&donor_fps),
-            None,
-            true,
-        ) {
+        let moved = match crate::seed::publish_delta_files_strict(donor_staging.path(), req.staging)
+        {
             Ok(moved) => moved,
             Err(err) => {
-                pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
-                pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
+                drop(donor_staging);
                 crate::fs_util::debug_log(
                     "workspace_seed",
                     format!("aborted workspace seed batch after donor merge failure: {err:#}"),
@@ -2125,104 +1949,33 @@ pub(crate) fn seed_unchanged_workspace_crates_verified(
                 return None;
             }
         };
-        pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, sub_staging);
+        drop(donor_staging);
         for rel in selected_tracked {
             if let Some(Some(cached)) = dest_sha_cache.get(&rel) {
                 accumulated_tracked.insert(rel, cached.clone());
             }
         }
-        for (rel, sha) in donor_staged_files {
-            accumulated_staged_files.insert(rel, sha);
-        }
-        accumulated_fps.extend(donor_fps);
-        let batch_inv =
-            match crate::fs_util::snapshot_owned_tree_checked(ws_batch_staging.path(), true) {
-                Ok(inv) => inv,
-                Err(_) => {
-                    if ws_batch_staging
-                        .set_owned_inventory(crate::fs_util::OwnedTreeInventory {
-                            root_id: ws_batch_staging.dir_id(),
-                            dirs: BTreeMap::new(),
-                            files: accumulated_fps,
-                        })
-                        .is_ok()
-                    {
-                        let _ = ws_batch_staging.persist_owned_inventory();
-                    }
-                    pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-                    return None;
-                }
-            };
-        if batch_inv.files != accumulated_fps
-            || ws_batch_staging
-                .set_owned_inventory(batch_inv.clone())
-                .is_err()
-        {
-            if ws_batch_staging
-                .set_owned_inventory(crate::fs_util::OwnedTreeInventory {
-                    root_id: ws_batch_staging.dir_id(),
-                    dirs: batch_inv.dirs,
-                    files: accumulated_fps,
-                })
-                .is_ok()
-            {
-                let _ = ws_batch_staging.persist_owned_inventory();
-            }
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-            return None;
-        }
-        let _ = ws_batch_staging.persist_owned_inventory();
+        staged_rels.extend(donor_rels);
         for (u, _) in &selected_units {
             batch_seeded_hashes.insert(u.hash.clone());
         }
         total_bytes = total_bytes.saturating_add(moved);
-        #[cfg(test)]
-        {
-            after_donor_stage_hook(req.dest_project, ws_batch_staging.path(), donor_idx);
-            donor_idx += 1;
-        }
     }
+
     if total_bytes == 0 {
-        pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
         return None;
     }
-    #[cfg(test)]
-    before_dest_publish_hook(req.dest_project);
-    let mut verification = WorkspaceSeedVerification {
+    let verification = WorkspaceSeedVerification {
         seeded_bytes: total_bytes,
         now,
         baseline: dest_baseline_stable,
         lockfile: dest_lock_stable,
         tracked: accumulated_tracked,
-        staged_files: accumulated_staged_files,
     };
-    if !verification.revalidate_all(
-        req.dest_project,
-        req.dest_lock_path,
-        ws_batch_staging.path(),
-    ) {
-        pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-        return None;
-    }
-    let moved = match crate::seed::publish_delta_files_strict_verified(
-        ws_batch_staging.path(),
-        req.staging,
-        Some(&accumulated_fps),
-        None,
-        true,
-    ) {
-        Ok(moved) => moved,
-        Err(_) => {
-            pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-            return None;
-        }
-    };
-    pack::cleanup_owned_staging_preserving_unknown(req.slot_dir, ws_batch_staging);
-    if moved == 0 {
+    if !verification.revalidate_dest_only(req.dest_project, req.dest_lock_path) {
         return None;
     }
     req.seeded_hashes.extend(batch_seeded_hashes);
-    verification.seeded_bytes = moved;
     Some(verification)
 }
 

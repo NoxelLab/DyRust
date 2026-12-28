@@ -64,25 +64,14 @@ pub(crate) fn set_fail_create_restore_pending_once(val: bool) -> bool {
     FAIL_CREATE_RESTORE_PENDING_ONCE.with(|c| c.replace(val))
 }
 
-pub(crate) fn create_restore_pending_marker(
-    slot: &Path,
-) -> Result<(crate::scan::Id, crate::fs_util::StableFileFingerprint)> {
+pub(crate) fn create_restore_pending_marker(slot: &Path) -> Result<()> {
     #[cfg(test)]
     if FAIL_CREATE_RESTORE_PENDING_ONCE.with(|c| c.replace(false)) {
         anyhow::bail!("injected restore-pending marker write failure");
     }
-    let slot_dir_id = crate::fs_util::dir_identity(slot)?;
     let marker_path = slot.join(RESTORE_PENDING_FILE);
-    let marker_id =
-        crate::fs_util::write_json_noclobber(&marker_path, &json!({ "ts": now_secs() }), true)?;
-    crate::fs_util::sync_dir_strict(slot)?;
-    let marker_fp = crate::fs_util::hash_stable_regular_file(&marker_path)?;
-    ensure!(
-        marker_fp.0 == marker_id,
-        "restore pending marker identity mismatch at {}",
-        marker_path.display()
-    );
-    Ok((slot_dir_id, marker_fp))
+    crate::fs_util::write_json_noclobber(&marker_path, &json!({ "ts": now_secs() }), true)?;
+    crate::fs_util::sync_dir_strict(slot)
 }
 
 #[cfg(test)]
@@ -245,8 +234,6 @@ pub(crate) fn inspect_readonly(settings: &settings::Settings) -> Result<Value> {
 pub(crate) struct OwnedSlotStaging {
     path: PathBuf,
     dir_id: scan::Id,
-    marker: meta::StagingOwnerMarker,
-    owned_files: BTreeMap<PathBuf, crate::fs_util::StableFileFingerprint>,
     armed: bool,
 }
 
@@ -259,91 +246,6 @@ impl OwnedSlotStaging {
         self.dir_id
     }
 
-    pub(crate) fn record_owned_fingerprint(
-        &mut self,
-        name: &str,
-        fp: crate::fs_util::StableFileFingerprint,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            crate::fs_util::dir_identity(&self.path).ok().as_ref() == Some(&self.dir_id),
-            "slot staging directory identity changed at {}",
-            self.path.display()
-        );
-        let marker_path = self.path.join(SLOT_STAGING_OWNER_FILE);
-        let prev_marker = self
-            .owned_files
-            .get(Path::new(SLOT_STAGING_OWNER_FILE))
-            .context("missing previous slot staging owner fingerprint")?
-            .clone();
-        self.marker.files.insert(
-            name.to_owned(),
-            meta::StagingFileRecord {
-                id: crate::fs_util::format_scan_id(&fp.0),
-                sha256: fp.3.clone(),
-            },
-        );
-        self.owned_files.insert(PathBuf::from(name), fp);
-        let marker_fp =
-            crate::fs_util::write_json_replacing_checked(&marker_path, &self.marker, &prev_marker)?;
-        self.owned_files
-            .insert(PathBuf::from(SLOT_STAGING_OWNER_FILE), marker_fp);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_owned_file(&mut self, name: &str) -> Result<()> {
-        let fp = crate::fs_util::hash_stable_regular_file(&self.path.join(name))?;
-        self.record_owned_fingerprint(name, fp)
-    }
-
-    pub(crate) fn verify_clean_for_publish(&self) -> Result<()> {
-        anyhow::ensure!(
-            crate::fs_util::dir_identity(&self.path).ok().as_ref() == Some(&self.dir_id),
-            "slot staging directory identity changed at {}",
-            self.path.display()
-        );
-        let mut seen = 0usize;
-        for entry_res in fs::read_dir(&self.path)? {
-            let entry = entry_res?;
-            let path = entry.path();
-            let rel = crate::fs_util::validate_native_rel_path(&self.path, &path)?;
-            let meta = path.symlink_metadata()?;
-            anyhow::ensure!(
-                is_plain_path(&path, &meta) && meta.is_file(),
-                "unexpected non-file entry in slot staging dir: {}",
-                path.display()
-            );
-            let expected = self.owned_files.get(&rel).with_context(|| {
-                format!("unexpected file in slot staging dir: {}", path.display())
-            })?;
-            let actual = crate::fs_util::hash_stable_regular_file(&path)?;
-            anyhow::ensure!(
-                actual == *expected,
-                "staged file changed before publish: {}",
-                path.display()
-            );
-            seen += 1;
-        }
-        anyhow::ensure!(
-            seen == self.owned_files.len(),
-            "missing owned file in slot staging dir {}",
-            self.path.display()
-        );
-        Ok(())
-    }
-
-    pub(crate) fn to_inventory(&self) -> crate::fs_util::OwnedTreeInventory {
-        crate::fs_util::OwnedTreeInventory {
-            root_id: self.dir_id,
-            dirs: BTreeMap::new(),
-            files: self.owned_files.clone(),
-        }
-    }
-
-    pub(crate) fn marker_fingerprint(&self) -> Option<&crate::fs_util::StableFileFingerprint> {
-        self.owned_files.get(Path::new(SLOT_STAGING_OWNER_FILE))
-    }
-
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -354,8 +256,7 @@ impl Drop for OwnedSlotStaging {
         if !self.armed {
             return;
         }
-        let inv = self.to_inventory();
-        let _ = crate::fs_util::remove_owned_tree_checked(&self.path, &inv);
+        let _ = crate::fs_util::remove_dir_all_checked(&self.path, &self.dir_id);
     }
 }
 
@@ -377,28 +278,14 @@ pub(crate) fn slot_staging_dir(slots: &Path) -> Result<OwnedSlotStaging> {
         owner: meta::SLOT_STAGING_OWNER_MAGIC.to_owned(),
         name,
         id: crate::fs_util::format_scan_id(&id),
-        files: BTreeMap::new(),
     };
-    let mut staging = OwnedSlotStaging {
+    let marker_path = path.join(SLOT_STAGING_OWNER_FILE);
+    crate::fs_util::write_json_noclobber(&marker_path, &marker, true)?;
+    Ok(OwnedSlotStaging {
         path,
         dir_id: id,
-        marker,
-        owned_files: BTreeMap::new(),
         armed: true,
-    };
-    let marker_path = staging.path.join(SLOT_STAGING_OWNER_FILE);
-    let created_marker_id =
-        crate::fs_util::write_json_noclobber(&marker_path, &staging.marker, true)?;
-    let marker_fp = crate::fs_util::hash_stable_regular_file(&marker_path)?;
-    anyhow::ensure!(
-        marker_fp.0 == created_marker_id,
-        "slot staging owner marker identity mismatch at {}",
-        marker_path.display()
-    );
-    staging
-        .owned_files
-        .insert(PathBuf::from(SLOT_STAGING_OWNER_FILE), marker_fp);
-    Ok(staging)
+    })
 }
 
 pub(crate) fn is_policy_disabled_readonly() -> Result<bool> {
@@ -1152,98 +1039,46 @@ impl Store {
         Ok(())
     }
 
-    fn collect_inner(&self, opts: CollectOpts<'_>) -> Result<(Value, u64)> {
-        ensure!(
-            !self.read_only || !opts.apply,
-            "read-only store cannot mutate"
-        );
-        let _gc_guard = if opts.prune && opts.apply && !opts.gc_exclusive {
-            try_open_lock_exclusive(&self.gc_lock)?
-        } else {
-            None
-        };
-        let gc_held_exclusive = opts.gc_exclusive || _gc_guard.is_some();
-        let apply_objects = opts.apply && gc_held_exclusive;
-        let tolerant_read = self.read_only && !opts.prune;
-        let (slots, incompatible_slots) = if self.read_only {
-            self.inventories_readonly()?
-        } else {
-            (self.inventories()?, Vec::new())
-        };
-        let mut plans = vec![];
-        let (stored, stored_disk) = object_dir_size_pair(&self.objects)?;
-        let (quarantined, quarantined_disk) = object_dir_size_pair(&self.root.join("quarantine"))?;
-        let mut remaining_quarantined = quarantined;
-        let mut scan = self.scan_slots_and_refs(
-            &slots,
-            tolerant_read,
-            opts.protected,
-            opts.prune && (!opts.apply || apply_objects),
-            opts.apply && apply_objects,
-        )?;
-        let mut usage = stored
-            .saturating_add(quarantined)
-            .saturating_add(scan.add_logical);
-        let mut usage_disk = stored_disk
-            .saturating_add(quarantined_disk)
-            .saturating_add(scan.add_disk);
-        let (mut hot_bytes, mut hot_disk_bytes, extra_hot, extra_hot_disk) =
-            self.scan_hot_usage(&mut scan.live_ids, &mut scan.live_inode_refs)?;
-        usage = usage.saturating_add(extra_hot);
-        usage_disk = usage_disk.saturating_add(extra_hot_disk);
-        let in_place_backend =
-            os_compress::detect_backend_with_mode(&self.root, opts.in_place_fast);
-        let saved_bytes = scan.total_logical.saturating_sub(usage);
-        let disk_saved_bytes = scan.total_logical.saturating_sub(usage_disk);
-        let saved_percent = if scan.total_logical == 0 {
-            0.0
-        } else {
-            ((saved_bytes as f64 / scan.total_logical as f64) * 1000.0).round() / 10.0
-        };
-        let free = available_space(&self.root)?;
-        let host_free = self
-            .policy
-            .host_volume
-            .as_ref()
-            .map(available_space)
-            .transpose()?;
-        let floor = self.policy.min_free_space.unwrap_or_default();
-        let free_deficit = floor
-            .saturating_sub(free)
-            .max(host_free.map_or(0, |hf| floor.saturating_sub(hf)));
-        let max_size_deficit = usage.saturating_sub(self.policy.max_size.unwrap_or(u64::MAX));
-        let needed = max_size_deficit.max(free_deficit);
+    fn prune_slots_and_caches(&self, ctx: &mut PrunePassCtx<'_, '_>) -> Result<()> {
+        let opts = ctx.opts;
+        let apply_objects = ctx.apply_objects;
+        let gc_held_exclusive = ctx.gc_held_exclusive;
+        let gc_deferred = ctx.gc_deferred;
+        let max_size_deficit = ctx.max_size_deficit;
+        let free_deficit = ctx.free_deficit;
+        let pool_crates_before = ctx.pool_crates_before;
         let budget_unsatisfied = |managed_reduced: u64, reclaimed: u64| {
             managed_reduced < max_size_deficit || reclaimed < free_deficit
         };
-        let mut managed_reduced = 0u64;
-        let mut reclaimed = 0u64;
-        let mut removed = HashSet::new();
-        let pool_crates_before = scan.pool.crate_count();
-        let pool_logical_before = scan.pool.total_logical_bytes();
-        let gc_deferred = opts.apply && opts.prune && !gc_held_exclusive;
-        let mut refs = scan.refs;
-        let mut live_inode_refs = scan.live_inode_refs;
-        let mut idle = scan.idle;
-        let mut pool = scan.pool;
+        let refs = &mut *ctx.refs;
+        let live_inode_refs = &mut *ctx.live_inode_refs;
+        let idle = &mut *ctx.idle;
+        let pool = &mut *ctx.pool;
+        let removed = &mut *ctx.removed;
+        let mut remaining_quarantined = *ctx.remaining_quarantined;
+        let mut managed_reduced = *ctx.managed_reduced;
+        let mut reclaimed = *ctx.reclaimed;
+        let mut hot_bytes = *ctx.hot_bytes;
+        let mut hot_disk_bytes = *ctx.hot_disk_bytes;
+        let plans = &mut *ctx.plans;
         if opts.prune && (!opts.apply || gc_held_exclusive) {
-            for slot in &idle {
+            for slot in idle.iter() {
                 if !slot.orphaned || (!opts.include_quarantined && is_slot_quarantined(slot.path)) {
                     continue;
                 }
                 let mut state = EvictState {
                     apply: opts.apply,
                     apply_objects,
-                    refs: &mut refs,
-                    live_inode_refs: &mut live_inode_refs,
-                    plans: &mut plans,
+                    refs,
+                    live_inode_refs,
+                    plans,
                 };
                 let delta = self.evict_slot(slot, "evict_orphan", &mut state)?;
                 reclaimed = reclaimed.saturating_add(delta);
                 managed_reduced = managed_reduced.saturating_add(delta);
                 removed.insert(slot.path);
             }
-            for slot in &mut idle {
+            for slot in idle.iter_mut() {
                 if removed.contains(slot.path)
                     || (!opts.include_quarantined && is_slot_quarantined(slot.path))
                     || !(slot.meta.expired(self.policy.incremental_days)
@@ -1289,13 +1124,8 @@ impl Store {
                         refresh_slot_bytes(slot.path);
                     }
                 }
-                let inc_delta = self.prune_archived_incrementals(
-                    slot,
-                    opts.apply,
-                    apply_objects,
-                    &mut refs,
-                    &mut plans,
-                )?;
+                let inc_delta =
+                    self.prune_archived_incrementals(slot, opts.apply, apply_objects, refs, plans)?;
                 reclaimed = reclaimed.saturating_add(inc_delta);
                 managed_reduced = managed_reduced.saturating_add(inc_delta);
             }
@@ -1308,7 +1138,7 @@ impl Store {
                         .filter(|s| valid_key(s))
                         && !refs.contains_key(k)
                     {
-                        let orphan_delta = remove_orphan_object(&path, apply_objects, &mut plans)?;
+                        let orphan_delta = remove_orphan_object(&path, apply_objects, plans)?;
                         reclaimed = reclaimed.saturating_add(orphan_delta);
                         managed_reduced = managed_reduced.saturating_add(orphan_delta);
                     }
@@ -1319,11 +1149,11 @@ impl Store {
                     managed_reduced: &mut managed_reduced,
                     reclaimed: &mut reclaimed,
                     remaining_quarantined: &mut remaining_quarantined,
-                    plans: &mut plans,
+                    plans,
                 };
-                self.prune_quarantine_dir(&opts, apply_objects, &mut q_state)?;
+                self.prune_quarantine_dir(opts, apply_objects, &mut q_state)?;
             }
-            for slot in &idle {
+            for slot in idle.iter() {
                 if removed.contains(slot.path)
                     || (!opts.include_quarantined && is_slot_quarantined(slot.path))
                     || (!slot.meta.expired(self.policy.inactive_days)
@@ -1334,9 +1164,9 @@ impl Store {
                 let mut state = EvictState {
                     apply: opts.apply,
                     apply_objects,
-                    refs: &mut refs,
-                    live_inode_refs: &mut live_inode_refs,
-                    plans: &mut plans,
+                    refs,
+                    live_inode_refs,
+                    plans,
                 };
                 let evict_delta = self.evict_slot(slot, "evict", &mut state)?;
                 reclaimed = reclaimed.saturating_add(evict_delta);
@@ -1349,13 +1179,13 @@ impl Store {
                 self.policy.effective_pool_max_size()
             };
             let orphan_pool_hashes =
-                pool.evict_to_budget(pool_budget, &self.objects, &mut refs, &mut plans)?;
+                pool.evict_to_budget(pool_budget, &self.objects, refs, plans)?;
             if opts.apply && pool.crate_count() != pool_crates_before {
                 pool.save(&self.root)?;
             }
             for hash in orphan_pool_hashes {
                 let orphan_delta =
-                    remove_orphan_object(&self.objects.join(&hash), apply_objects, &mut plans)?;
+                    remove_orphan_object(&self.objects.join(&hash), apply_objects, plans)?;
                 reclaimed = reclaimed.saturating_add(orphan_delta);
                 managed_reduced = managed_reduced.saturating_add(orphan_delta);
             }
@@ -1378,8 +1208,8 @@ impl Store {
                 &live_refs,
                 hot_budget,
                 opts.apply,
-                Some(&mut live_inode_refs),
-                &mut plans,
+                Some(live_inode_refs),
+                plans,
             )?;
             reclaimed = reclaimed.saturating_add(hot_reclaimed);
             managed_reduced = managed_reduced.saturating_add(hot_reclaimed);
@@ -1389,7 +1219,7 @@ impl Store {
                 hot_disk_bytes = hd;
             }
         } else if gc_deferred {
-            for slot in &mut idle {
+            for slot in idle.iter_mut() {
                 if removed.contains(slot.path)
                     || slot.archived
                     || !(slot.meta.expired(self.policy.incremental_days)
@@ -1420,15 +1250,26 @@ impl Store {
                 }
             }
         }
-        let (mut report_pool_crates, mut report_pool_logical) = if opts.apply {
-            (pool.crate_count(), pool.total_logical_bytes())
-        } else {
-            (pool_crates_before, pool_logical_before)
-        };
+        *ctx.remaining_quarantined = remaining_quarantined;
+        *ctx.managed_reduced = managed_reduced;
+        *ctx.reclaimed = reclaimed;
+        *ctx.hot_bytes = hot_bytes;
+        *ctx.hot_disk_bytes = hot_disk_bytes;
+        Ok(())
+    }
+
+    fn pack_and_compress_slots(&self, ctx: &mut PackPassCtx<'_, '_>) -> Result<bool> {
+        let opts = ctx.opts;
+        let slots = ctx.slots;
+        let idle = ctx.idle;
+        let removed = ctx.removed;
+        let gc_held_exclusive = ctx.gc_held_exclusive;
+        let in_place_backend = ctx.in_place_backend;
+        let plans = &mut *ctx.plans;
         let mut harvested = false;
         if opts.pack_days.is_some() {
             let mut shared_primary_slots = HashSet::<PathBuf>::new();
-            for slot in &idle {
+            for slot in idle.iter() {
                 if let Some(only) = opts.only_slot
                     && slot.path.file_name().and_then(|s| s.to_str()) != Some(only)
                 {
@@ -1455,11 +1296,7 @@ impl Store {
                 }
                 if opts.in_place {
                     if !in_place_backend.is_supported() {
-                        plans.push(json!({
-                            "action": "skip_unsupported_in_place",
-                            "path": slot.path.to_string_lossy(),
-                            "bytes": target_bytes,
-                        }));
+                        plans.push(action_skip_unsupported(slot.path, target_bytes, None));
                     } else if opts.apply {
                         let Ok(Some(_slot_lock)) =
                             try_open_lock_exclusive(&slot.path.join("lease.lock"))
@@ -1487,14 +1324,7 @@ impl Store {
                         if st.skipped_external_links > 0 {
                             shared_primary_slots.insert(slot.path.to_owned());
                         }
-                        plans.push(json!({
-                            "action": "compress_in_place",
-                            "path": slot.path.to_string_lossy(),
-                            "bytes": actual_bytes,
-                            "disk_before_bytes": st.before_disk_bytes,
-                            "disk_after_bytes": st.after_disk_bytes,
-                            "files_compressed": st.files_compressed,
-                        }));
+                        plans.push(action_compress_in_place(slot.path, actual_bytes, &st, None));
                     } else {
                         plans.push(json!({
                             "action": "compress_in_place",
@@ -1590,19 +1420,8 @@ impl Store {
             }
             if opts.in_place && opts.include_target {
                 let min_age_days = opts.pack_days.unwrap_or(0);
-                let excluded_targets: HashSet<PathBuf> = slots
-                    .iter()
-                    .filter(|(p, m)| {
-                        m.running
-                            || is_slot_quarantined(p)
-                            || is_lock_held(&p.join("lease.lock"))
-                            || Some(p.as_path()) == opts.protected
-                            || (min_age_days > 0
-                                && !project_missing(&m.project)
-                                && !m.expired(Some(min_age_days)))
-                    })
-                    .filter_map(|(_, m)| canonical_target_if_plain(&m.target_dir))
-                    .collect();
+                let excluded_targets =
+                    collect_excluded_targets(slots, min_age_days, opts.protected, None);
                 let targets = collect_safe_final_target_dirs(
                     &self.root,
                     idle.iter()
@@ -1635,12 +1454,7 @@ impl Store {
                             continue;
                         }
                         if !td_backend.is_supported() {
-                            plans.push(json!({
-                                "action": "skip_unsupported_in_place",
-                                "scope": "target",
-                                "path": td.to_string_lossy(),
-                                "bytes": bytes,
-                            }));
+                            plans.push(action_skip_unsupported(&td, bytes, Some("target")));
                         } else {
                             plans.push(json!({
                                 "action": "compress_in_place",
@@ -1660,6 +1474,119 @@ impl Store {
                 plans.push(action);
             }
         }
+        Ok(harvested)
+    }
+
+    fn collect_inner(&self, opts: CollectOpts<'_>) -> Result<(Value, u64)> {
+        ensure!(
+            !self.read_only || !opts.apply,
+            "read-only store cannot mutate"
+        );
+        let _gc_guard = if opts.prune && opts.apply && !opts.gc_exclusive {
+            try_open_lock_exclusive(&self.gc_lock)?
+        } else {
+            None
+        };
+        let gc_held_exclusive = opts.gc_exclusive || _gc_guard.is_some();
+        let apply_objects = opts.apply && gc_held_exclusive;
+        let tolerant_read = self.read_only && !opts.prune;
+        let (slots, incompatible_slots) = if self.read_only {
+            self.inventories_readonly()?
+        } else {
+            (self.inventories()?, Vec::new())
+        };
+        let mut plans = vec![];
+        let (stored, stored_disk) = object_dir_size_pair(&self.objects)?;
+        let (quarantined, quarantined_disk) = object_dir_size_pair(&self.root.join("quarantine"))?;
+        let mut remaining_quarantined = quarantined;
+        let mut scan = self.scan_slots_and_refs(
+            &slots,
+            tolerant_read,
+            opts.protected,
+            opts.prune && (!opts.apply || apply_objects),
+            opts.apply && apply_objects,
+        )?;
+        let mut usage = stored
+            .saturating_add(quarantined)
+            .saturating_add(scan.add_logical);
+        let mut usage_disk = stored_disk
+            .saturating_add(quarantined_disk)
+            .saturating_add(scan.add_disk);
+        let (mut hot_bytes, mut hot_disk_bytes, extra_hot, extra_hot_disk) =
+            self.scan_hot_usage(&mut scan.live_ids, &mut scan.live_inode_refs)?;
+        usage = usage.saturating_add(extra_hot);
+        usage_disk = usage_disk.saturating_add(extra_hot_disk);
+        let in_place_backend =
+            os_compress::detect_backend_with_mode(&self.root, opts.in_place_fast);
+        let saved_bytes = scan.total_logical.saturating_sub(usage);
+        let disk_saved_bytes = scan.total_logical.saturating_sub(usage_disk);
+        let saved_percent = if scan.total_logical == 0 {
+            0.0
+        } else {
+            ((saved_bytes as f64 / scan.total_logical as f64) * 1000.0).round() / 10.0
+        };
+        let free = available_space(&self.root)?;
+        let host_free = self
+            .policy
+            .host_volume
+            .as_ref()
+            .map(available_space)
+            .transpose()?;
+        let floor = self.policy.min_free_space.unwrap_or_default();
+        let free_deficit = floor
+            .saturating_sub(free)
+            .max(host_free.map_or(0, |hf| floor.saturating_sub(hf)));
+        let max_size_deficit = usage.saturating_sub(self.policy.max_size.unwrap_or(u64::MAX));
+        let needed = max_size_deficit.max(free_deficit);
+        let mut managed_reduced = 0u64;
+        let mut reclaimed = 0u64;
+        let mut removed = HashSet::new();
+        let pool_crates_before = scan.pool.crate_count();
+        let pool_logical_before = scan.pool.total_logical_bytes();
+        let gc_deferred = opts.apply && opts.prune && !gc_held_exclusive;
+        let mut refs = scan.refs;
+        let mut live_inode_refs = scan.live_inode_refs;
+        let mut idle = scan.idle;
+        let mut pool = scan.pool;
+        let mut prune_ctx = PrunePassCtx {
+            opts: &opts,
+            apply_objects,
+            gc_held_exclusive,
+            gc_deferred,
+            max_size_deficit,
+            free_deficit,
+            pool_crates_before,
+            refs: &mut refs,
+            live_inode_refs: &mut live_inode_refs,
+            idle: &mut idle,
+            pool: &mut pool,
+            removed: &mut removed,
+            remaining_quarantined: &mut remaining_quarantined,
+            managed_reduced: &mut managed_reduced,
+            reclaimed: &mut reclaimed,
+            hot_bytes: &mut hot_bytes,
+            hot_disk_bytes: &mut hot_disk_bytes,
+            plans: &mut plans,
+        };
+        self.prune_slots_and_caches(&mut prune_ctx)?;
+        let (mut report_pool_crates, mut report_pool_logical) = if opts.apply {
+            (pool.crate_count(), pool.total_logical_bytes())
+        } else {
+            (pool_crates_before, pool_logical_before)
+        };
+        let harvested = if opts.pack_days.is_some() {
+            self.pack_and_compress_slots(&mut PackPassCtx {
+                opts: &opts,
+                slots: &slots,
+                idle: &idle,
+                removed: &removed,
+                gc_held_exclusive,
+                in_place_backend,
+                plans: &mut plans,
+            })?
+        } else {
+            false
+        };
         if harvested && let Ok(updated_pool) = PoolIndex::load(&self.root) {
             report_pool_crates = updated_pool.crate_count();
             report_pool_logical = updated_pool.total_logical_bytes();
@@ -1814,6 +1741,37 @@ pub(crate) use meta::{
 };
 use meta::{EvictState, IdleSlot, SLOT_STAGING, SlotRow, cleanup_slot_temps, refresh_slot_bytes};
 pub(crate) use restore::{clear_archived_buckets_local, drop_archived_buckets_local};
+struct PrunePassCtx<'a, 'b> {
+    opts: &'a CollectOpts<'a>,
+    apply_objects: bool,
+    gc_held_exclusive: bool,
+    gc_deferred: bool,
+    max_size_deficit: u64,
+    free_deficit: u64,
+    pool_crates_before: usize,
+    refs: &'a mut BTreeMap<String, usize>,
+    live_inode_refs: &'a mut HashMap<scan::Id, (u64, usize)>,
+    idle: &'a mut [meta::IdleSlot<'b>],
+    pool: &'a mut PoolIndex,
+    removed: &'a mut HashSet<&'b Path>,
+    remaining_quarantined: &'a mut u64,
+    managed_reduced: &'a mut u64,
+    reclaimed: &'a mut u64,
+    hot_bytes: &'a mut u64,
+    hot_disk_bytes: &'a mut u64,
+    plans: &'a mut Vec<Value>,
+}
+
+struct PackPassCtx<'a, 'b> {
+    opts: &'a CollectOpts<'a>,
+    slots: &'b [meta::SlotRow],
+    idle: &'a [meta::IdleSlot<'b>],
+    removed: &'a HashSet<&'b Path>,
+    gc_held_exclusive: bool,
+    in_place_backend: os_compress::CompressionBackend,
+    plans: &'a mut Vec<Value>,
+}
+
 struct QuarantinePruneState<'a> {
     max_size_deficit: u64,
     free_deficit: u64,
@@ -1844,10 +1802,10 @@ mod pack_ops;
 
 pub(crate) use cli::{apply_doctor_optimizations, execute};
 use pack_ops::{
-    FinalTargetCompressCtx, PackApplyOpts, PackUnlockedOpts, can_pack_at,
-    canonical_target_if_plain, collect_safe_final_target_dirs, compress_shared_slots_in_place,
-    execute_pack_apply, lock_and_compress_final_target, pack_slots_unlocked, resolve_pack_mode,
-    spawn_self_detached,
+    FinalTargetCompressCtx, PackApplyOpts, PackUnlockedOpts, action_compress_in_place,
+    action_skip_unsupported, can_pack_at, collect_excluded_targets, collect_safe_final_target_dirs,
+    compress_shared_slots_in_place, execute_pack_apply, lock_and_compress_final_target,
+    pack_slots_unlocked, resolve_pack_mode, spawn_self_detached,
 };
 pub(crate) use pack_ops::{
     prune_candidates_detached, spawn_background_maintain, spawn_background_slot_pack,
