@@ -126,24 +126,13 @@ impl Meta {
         ))?)))
     }
 
-    fn inspect_recoverable_stale(&self, slot: &Path) -> Result<Option<(File, Meta, bool)>> {
+    fn inspect_recoverable_stale(&self, slot: &Path) -> Result<Option<(LockGuard, Meta, bool)>> {
         if !self.running || !self.recoverable {
             return Ok(None);
         }
-        let guard = match open_lock_existing(&slot.join("lease.lock")) {
-            Ok(file) => file,
-            Err(err)
-                if err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-        if fs2::FileExt::try_lock_exclusive(&guard).is_err() {
+        let Some(Some(guard)) = try_open_lock_existing_exclusive(&slot.join("lease.lock"))? else {
             return Ok(None);
-        }
+        };
         let current: Meta = read_json(&slot.join("meta.json"))?;
         ensure!(current.id()? == self.id()?, "wrong target owner");
         if !current.running || !current.recoverable || current.generation != self.generation {

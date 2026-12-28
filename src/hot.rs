@@ -1,8 +1,9 @@
 use crate::{
     blob,
     fs_util::{
-        ensure_dir_create, file_disk_bytes, file_link_count, is_plain_path, open_regular_read,
-        set_file_metadata_no_write, try_open_lock_exclusive, try_reflink, valid_key,
+        LockGuard, ensure_dir_create, file_disk_bytes, file_link_count, is_plain_path,
+        open_regular_read, set_file_metadata_no_write, try_open_lock_exclusive, try_reflink,
+        valid_key,
     },
     layout, os_compress, pack, scan,
 };
@@ -213,7 +214,7 @@ type LockedDedupSlot = (PathBuf, PathBuf, HashSet<String>);
 fn lock_dedup_slots(
     slot_paths: &[PathBuf],
     should_stop: &(impl Fn(&Path) -> bool + Sync),
-) -> (Vec<LockedDedupSlot>, Vec<fs::File>, bool) {
+) -> (Vec<LockedDedupSlot>, Vec<LockGuard>, bool) {
     let mut sorted = slot_paths.to_vec();
     sorted.sort();
     sorted.dedup();

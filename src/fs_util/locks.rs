@@ -39,39 +39,61 @@ fn is_lock_contended(err: &io::Error) -> bool {
             && err.raw_os_error() == fs2::lock_contended_error().raw_os_error())
 }
 
-pub(crate) fn open_lock(path: &Path) -> Result<File> {
-    let file = open_lock_file(path, true)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(file)
+pub(crate) struct LockGuard(File);
+
+impl LockGuard {
+    #[cfg(all(test, unix))]
+    pub(super) fn try_clone_file(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
 }
 
-pub(crate) fn try_open_lock_exclusive(path: &Path) -> Result<Option<File>> {
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+pub(crate) fn open_lock(path: &Path) -> Result<LockGuard> {
+    let file = open_lock_file(path, true)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(LockGuard(file))
+}
+
+pub(crate) fn try_open_lock_exclusive(path: &Path) -> Result<Option<LockGuard>> {
     let file = open_lock_file(path, true)?;
     match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(LockGuard(file))),
         Err(e) if is_lock_contended(&e) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-pub(crate) fn open_lock_shared(path: &Path) -> Result<File> {
+pub(crate) fn open_lock_shared(path: &Path) -> Result<LockGuard> {
     let file = open_lock_file(path, true)?;
     fs2::FileExt::lock_shared(&file)?;
-    Ok(file)
+    Ok(LockGuard(file))
+}
+
+pub(crate) fn try_open_lock_existing_exclusive(path: &Path) -> Result<Option<Option<LockGuard>>> {
+    let file = match open_lock_file(path, false) {
+        Ok(file) => file,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(Some(None));
+        }
+        Err(err) => return Err(err),
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(Some(LockGuard(file)))),
+        Err(e) if is_lock_contended(&e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(crate) fn is_lock_held(path: &Path) -> bool {
-    let file = match open_lock_existing(path) {
-        Ok(file) => file,
-        Err(err) => {
-            return err
-                .downcast_ref::<io::Error>()
-                .is_none_or(|e| e.kind() != io::ErrorKind::NotFound);
-        }
-    };
-    fs2::FileExt::try_lock_exclusive(&file).is_err()
-}
-
-pub(crate) fn open_lock_existing(path: &Path) -> Result<File> {
-    open_lock_file(path, false)
+    !matches!(try_open_lock_existing_exclusive(path), Ok(Some(_)))
 }

@@ -2,10 +2,10 @@ use crate::{
     CommandKind, adopt, auto, blob, cargo_home,
     display::{self, ReportKind},
     fs_util::{
-        available_space, ensure_dir, ensure_dir_create, ensure_regular, is_lock_held, is_plain,
-        is_plain_dir, is_plain_path, now_secs, open_lock, open_lock_existing, open_lock_shared,
+        LockGuard, available_space, ensure_dir, ensure_dir_create, ensure_regular, is_lock_held,
+        is_plain, is_plain_dir, is_plain_path, now_secs, open_lock, open_lock_shared,
         project_missing, read_json, remove_dir_all_safe, spawn_detached, try_open_lock_exclusive,
-        valid_key, write_json, write_json_atomic,
+        try_open_lock_existing_exclusive, valid_key, write_json, write_json_atomic,
     },
     hot, layout, lockfile, os_compress,
     pack::{self, RestoreFilter, SlotArchive},
@@ -19,8 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -35,7 +34,7 @@ pub(crate) struct Store {
     pub store_lock: PathBuf,
     pub policy: Policy,
     read_only: bool,
-    _guard: Option<File>,
+    _guard: Option<LockGuard>,
 }
 
 static STORAGE_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -447,7 +446,10 @@ impl Store {
         Self::open_impl(Some(deadline))
     }
 
-    fn acquire_store_lock(store_lock: &Path, deadline: Option<std::time::Instant>) -> Result<File> {
+    fn acquire_store_lock(
+        store_lock: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<LockGuard> {
         if let Some(deadline) = deadline {
             loop {
                 if let Some(g) = try_open_lock_exclusive(store_lock)? {

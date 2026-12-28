@@ -9,6 +9,7 @@
 - Introduce typed store reporting (`src/store/model.rs`), add deterministic parser and blob-decode fuzz tests (`src/fuzz_tests.rs`), pin release workflow builds to immutable tag commit SHAs, and add Cargo 1.91 boundary CI checks.
 - Split `src/fs_util.rs` into `src/fs_util/{mod,locks,reflink,atomic,remove,tests}.rs`, simplify redundant guards, deduplicate shared atomic/CLI/pack/compression/lock/seeding helpers, and decompose long functions across `auto`, `doctor`, `display`, and `setup`.
 - Fix `verify_pack_rehashes_source_replaced_with_same_size_and_mtime` to locate `.rmeta` artifacts recursively under `target/debug` for Cargo layout v2 compatibility.
+- Unlock file locks explicitly on drop (`LockGuard`) so transient descriptor inheritance across concurrent Unix subprocess spawns cannot leave `flock` held after release.
 
 ## 0.4.0 - 2026-12-27
 

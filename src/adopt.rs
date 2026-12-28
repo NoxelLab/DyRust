@@ -1,8 +1,8 @@
 use crate::{
     display,
     fs_util::{
-        canonical_path_string, ensure_regular, is_plain, is_plain_dir, is_plain_path, now_secs,
-        open_lock_existing, strip_trailing_sep, try_open_lock_exclusive,
+        LockGuard, canonical_path_string, ensure_regular, is_plain, is_plain_dir, is_plain_path,
+        now_secs, strip_trailing_sep, try_open_lock_exclusive, try_open_lock_existing_exclusive,
     },
     layout, lockfile, pack, scan,
     store::{Meta, Store, slot_staging_dir},
@@ -516,7 +516,7 @@ fn remove_adopted_subdirs(buckets: &[(String, PathBuf)]) -> Result<()> {
 }
 
 pub(crate) struct CargoLocks {
-    _guards: Vec<fs::File>,
+    _guards: Vec<LockGuard>,
 }
 
 fn lock_candidate_dirs(target: &Path) -> Result<Vec<PathBuf>> {
@@ -531,25 +531,6 @@ fn lock_candidate_dirs(target: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(dirs)
-}
-
-fn try_lock_existing(path: &Path) -> Result<Option<Option<fs::File>>> {
-    match open_lock_existing(path) {
-        Ok(file) => {
-            if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-                return Ok(None);
-            }
-            Ok(Some(Some(file)))
-        }
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(Some(None))
-        }
-        Err(err) => Err(err),
-    }
 }
 
 fn try_lock_dir_cargo_files(
@@ -570,7 +551,7 @@ fn try_lock_dir_cargo_files(
         } else if locks.is_none() && !lock_path.try_exists()? {
             continue;
         }
-        let maybe_file = match try_lock_existing(&lock_path) {
+        let maybe_file = match try_open_lock_existing_exclusive(&lock_path) {
             Ok(Some(f)) => f,
             Ok(None) => return Ok(false),
             Err(err) if tolerant && (locks.is_none() || is_skip_lock_error(&err)) => {

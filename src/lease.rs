@@ -1,7 +1,7 @@
 use crate::{
     auto, blob,
     fs_util::{
-        available_space, ensure_dir, ensure_regular, is_plain_dir, now_secs, read_json,
+        LockGuard, available_space, ensure_dir, ensure_regular, is_plain_dir, now_secs, read_json,
         remove_dir_all_safe, sha256_file, try_open_lock_exclusive, write_json,
     },
     lockfile,
@@ -12,13 +12,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
     time::Instant,
 };
 
 pub(crate) struct Lease {
-    _lock: File,
+    _lock: LockGuard,
     pub target: PathBuf,
     pub meta: Meta,
     pub start: Instant,

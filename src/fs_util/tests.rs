@@ -109,6 +109,20 @@ fn shared_and_nonblocking_exclusive_locks_behave_as_expected() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn lock_guard_unlocks_even_while_duplicated_fd_remains_open() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lock = temp.path().join("dup.lock");
+    let guard = open_lock(&lock)?;
+    let dup_fd = guard.try_clone_file()?;
+    assert!(try_open_lock_exclusive(&lock)?.is_none());
+    drop(guard);
+    assert!(try_open_lock_exclusive(&lock)?.is_some());
+    drop(dup_fd);
+    Ok(())
+}
+
 #[test]
 fn open_blob_read_validates_single_link_and_size() -> Result<()> {
     let temp = tempfile::tempdir()?;
