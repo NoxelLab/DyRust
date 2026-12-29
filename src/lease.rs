@@ -245,6 +245,7 @@ fn update_post_build_meta(ctx: PostBuildMetaCtx<'_>) -> Result<HashSet<String>> 
             auto::CleanAction::Full => {
                 clean_gc_candidates = crate::store::clear_archived_buckets_local(ctx.path)?;
                 crate::workspace_seed::invalidate_profile_provenance(ctx.path, None)?;
+                ctx.meta.toolchain_key = None;
             }
             auto::CleanAction::DropBuckets {
                 profile,
@@ -553,7 +554,9 @@ impl Lease {
             _ => None,
         };
         let prev_meta = meta.clone();
-        meta.toolchain_key = None;
+        if non_clean {
+            meta.toolchain_key = None;
+        }
         meta.generation = meta.generation.saturating_add(1);
         meta.running = true;
         meta.recoverable = false;
@@ -998,6 +1001,117 @@ mod tests {
         assert_eq!(meta.builds, 5);
         assert_eq!(meta.toolchain_key.as_deref(), Some("tc_keep"));
         assert!(!meta.running);
+        Ok(())
+    }
+
+    #[test]
+    fn lease_begin_and_finish_preserve_toolchain_for_partial_and_failed_clean() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("store-base");
+        let proj = temp.path().join("proj");
+        let target = proj.join("target");
+        fs::create_dir_all(&proj)?;
+        let store = Store::open_at_base(base.clone())?;
+        let mut init_meta = Meta::new(
+            proj.clone(),
+            target.to_string_lossy().into_owned(),
+            "default".into(),
+        );
+        init_meta.toolchain_key = Some("tc_keep".into());
+        init_meta.builds = 2;
+        let slot = store.slots.join(init_meta.id()?);
+        fs::create_dir_all(slot.join("target"))?;
+        write_json(&slot.join("meta.json"), &init_meta)?;
+        drop(store);
+
+        let drop_rel = auto::CleanAction::DropBuckets {
+            profile: Some("release".into()),
+            target_triples: Vec::new(),
+            doc: false,
+        };
+        let mut lease_drop = Lease::begin(LeaseRequest {
+            store: Store::open_at_base(base.clone())?,
+            project: proj.clone(),
+            target_dir: target.to_string_lossy().into_owned(),
+            slot: "default".into(),
+            restore_filter: RestoreFilter::All,
+            clean_action: drop_rel.clone(),
+            is_clean: true,
+            recover_quarantine: false,
+            workspace_members: HashSet::new(),
+            workspace_member_info: Vec::new(),
+            toolchain_arg: None,
+            lean_test: false,
+        })?;
+        let during_drop: Meta = read_json(&slot.join("meta.json"))?;
+        assert_eq!(during_drop.toolchain_key.as_deref(), Some("tc_keep"));
+        let _ = update_post_build_meta(PostBuildMetaCtx {
+            path: &slot,
+            target: &slot.join("target"),
+            meta: &mut lease_drop.meta,
+            start: Instant::now(),
+            measured: Some(0),
+            clean_action: &drop_rel,
+            is_clean: true,
+            restore_filter: &RestoreFilter::All,
+            pre_build_units: None,
+            prev_lock_state: None,
+            succeeded: true,
+            lean_test: false,
+        })?;
+        drop(lease_drop);
+        let after_drop: Meta = read_json(&slot.join("meta.json"))?;
+        assert_eq!(after_drop.toolchain_key.as_deref(), Some("tc_keep"));
+
+        let lease_pkg = Lease::begin(LeaseRequest {
+            store: Store::open_at_base(base.clone())?,
+            project: proj.clone(),
+            target_dir: target.to_string_lossy().into_owned(),
+            slot: "default".into(),
+            restore_filter: RestoreFilter::All,
+            clean_action: auto::CleanAction::None,
+            is_clean: true,
+            recover_quarantine: false,
+            workspace_members: HashSet::new(),
+            workspace_member_info: Vec::new(),
+            toolchain_arg: None,
+            lean_test: false,
+        })?;
+        lease_pkg.finish(false, false, false, false)?;
+        let after_fail_clean: Meta = read_json(&slot.join("meta.json"))?;
+        assert_eq!(after_fail_clean.toolchain_key.as_deref(), Some("tc_keep"));
+
+        let mut lease_full = Lease::begin(LeaseRequest {
+            store: Store::open_at_base(base)?,
+            project: proj,
+            target_dir: target.to_string_lossy().into_owned(),
+            slot: "default".into(),
+            restore_filter: RestoreFilter::All,
+            clean_action: auto::CleanAction::Full,
+            is_clean: true,
+            recover_quarantine: false,
+            workspace_members: HashSet::new(),
+            workspace_member_info: Vec::new(),
+            toolchain_arg: None,
+            lean_test: false,
+        })?;
+        let _ = update_post_build_meta(PostBuildMetaCtx {
+            path: &slot,
+            target: &slot.join("target"),
+            meta: &mut lease_full.meta,
+            start: Instant::now(),
+            measured: Some(0),
+            clean_action: &auto::CleanAction::Full,
+            is_clean: true,
+            restore_filter: &RestoreFilter::All,
+            pre_build_units: None,
+            prev_lock_state: None,
+            succeeded: true,
+            lean_test: false,
+        })?;
+        drop(lease_full);
+        let after_full: Meta = read_json(&slot.join("meta.json"))?;
+        assert!(after_full.toolchain_key.is_none());
         Ok(())
     }
 }

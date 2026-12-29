@@ -50,7 +50,18 @@ fn merge_cargo_cache_report(report: &mut Value, cache: Value) {
 
 pub(super) fn reclaim_orphans_and_expired_incrementals_in(store: &mut Store) -> Result<Vec<Value>> {
     let slots = store.inventories()?;
-    let scan = store.scan_slots_and_refs(&slots, false, None, false, false)?;
+    let mut ignored_incompat = Vec::new();
+    let scan = store.scan_slots_and_refs(
+        &slots,
+        ScanSlotsOpts {
+            tolerant_read: false,
+            recover_corrupt: false,
+            protected: None,
+            prune_pool: false,
+            save_pruned_pool: false,
+        },
+        &mut ignored_incompat,
+    )?;
     let mut refs = scan.refs;
     let mut live_inode_refs = scan.live_inode_refs;
     let mut idle = scan.idle;

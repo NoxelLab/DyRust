@@ -85,13 +85,21 @@ fn detect_wsl() -> bool {
 }
 
 fn normalize_target_key(raw: &str) -> String {
-    let trimmed = strip_trailing_sep(Path::new(raw))
-        .to_string_lossy()
-        .into_owned();
     if cfg!(windows) {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+        let mut s = raw.replace('/', "\\");
+        if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+            s = format!(r"\\{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_owned();
+        }
+        strip_trailing_sep(Path::new(&s))
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase()
     } else {
-        trimmed
+        strip_trailing_sep(Path::new(raw))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -155,7 +163,7 @@ fn check_bloat_findings(input: &DoctorInput, can_auto_fix_pack: bool, findings: 
                 format_bytes(doc_bytes),
             ),
             estimated_reclaim_bytes: (inc_bytes.saturating_add(doc_bytes)) * 60 / 100,
-            auto_fixable: is_managed && can_auto_fix_pack,
+            auto_fixable: is_managed && input.in_place_supported && can_auto_fix_pack,
             suggested_command: Some(if is_managed {
                 "dyrust pack --apply".to_owned()
             } else {
@@ -231,12 +239,18 @@ fn check_volume_findings(input: &DoctorInput, policy: &Value, findings: &mut Vec
     }
 }
 
+#[derive(Clone, Copy)]
+struct AutoFixCaps {
+    store: bool,
+    pack: bool,
+    cargo_home: bool,
+}
+
 fn check_compression_and_automation_findings(
     input: &DoctorInput,
     policy: &Value,
     policy_enabled: bool,
-    can_auto_fix_pack: bool,
-    can_auto_fix_store: bool,
+    caps: AutoFixCaps,
     slots: &[Value],
     findings: &mut Vec<Finding>,
 ) {
@@ -263,7 +277,7 @@ fn check_compression_and_automation_findings(
                     input.in_place_backend,
                 ),
                 estimated_reclaim_bytes: uncompressed_idle_bytes * 65 / 100,
-                auto_fixable: can_auto_fix_pack,
+                auto_fixable: caps.pack,
                 suggested_command: Some("dyrust pack --apply".to_owned()),
             });
         }
@@ -290,7 +304,7 @@ fn check_compression_and_automation_findings(
                         format_bytes(logical),
                     ),
                     estimated_reclaim_bytes: logical * 60 / 100,
-                    auto_fixable: can_auto_fix_pack,
+                    auto_fixable: caps.cargo_home,
                     suggested_command: Some("dyrust pack --apply".to_owned()),
                 });
             }
@@ -334,7 +348,7 @@ fn check_compression_and_automation_findings(
             category: "compression_automation",
             message: "Background post-build compression is not enabled.".to_owned(),
             estimated_reclaim_bytes: 0,
-            auto_fixable: can_auto_fix_store,
+            auto_fixable: caps.store,
             suggested_command: Some("dyrust policy --background".to_owned()),
         });
     }
@@ -636,24 +650,28 @@ fn evaluate_findings(input: &DoctorInput) -> Vec<Finding> {
     let has_incompatible = input.managed["incompatible_slots"]
         .as_array()
         .is_some_and(|a| !a.is_empty());
-    let can_auto_fix_store = !has_incompatible;
-    let can_auto_fix_pack = !has_incompatible && (!managed_exists || policy_enabled);
+    let caps = AutoFixCaps {
+        store: !has_incompatible && managed_exists,
+        pack: !has_incompatible && managed_exists && policy_enabled && input.in_place_supported,
+        cargo_home: !has_incompatible
+            && (!managed_exists || policy_enabled)
+            && input.in_place_supported,
+    };
 
-    check_bloat_findings(input, can_auto_fix_pack, &mut findings);
+    check_bloat_findings(input, caps.pack, &mut findings);
     check_volume_findings(input, policy, &mut findings);
     check_compression_and_automation_findings(
         input,
         policy,
         policy_enabled,
-        can_auto_fix_pack,
-        can_auto_fix_store,
+        caps,
         &slots,
         &mut findings,
     );
     check_stale_state_findings(
         input,
         policy,
-        can_auto_fix_store,
+        caps.store,
         &slots,
         before_bytes,
         &mut findings,
@@ -936,7 +954,7 @@ mod tests {
         } else {
             "/tmp/proj/target/"
         };
-        let make_input = |managed_slots: Value| DoctorInput {
+        let make_input = |managed_slots: Value, in_place_supported: bool| DoctorInput {
             managed_root: PathBuf::from(if cfg!(windows) {
                 r"D:\store\managed-v1"
             } else {
@@ -968,8 +986,12 @@ mod tests {
             },
             cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
             mode: Mode::Lean,
-            in_place_backend: "none",
-            in_place_supported: false,
+            in_place_backend: if in_place_supported {
+                "windows-wof-lzx"
+            } else {
+                "none"
+            },
+            in_place_supported,
             build_dir_env_set: false,
             rustc_wrapper: None,
             cargo_incremental_env: None,
@@ -978,7 +1000,7 @@ mod tests {
             now_secs: now,
         };
 
-        let unmanaged = evaluate_findings(&make_input(json!([])));
+        let unmanaged = evaluate_findings(&make_input(json!([]), true));
         let f_unmanaged = unmanaged
             .iter()
             .find(|f| f.id == "incremental_or_doc_bloat")
@@ -989,7 +1011,7 @@ mod tests {
             Some("dyrust scan --pack --apply")
         );
 
-        let managed = evaluate_findings(&make_input(json!([{ "target_dir": slot_path }])));
+        let managed = evaluate_findings(&make_input(json!([{ "target_dir": slot_path }]), true));
         let f_managed = managed
             .iter()
             .find(|f| f.id == "incremental_or_doc_bloat")
@@ -999,6 +1021,14 @@ mod tests {
             f_managed.suggested_command.as_deref(),
             Some("dyrust pack --apply")
         );
+
+        let managed_no_inplace =
+            evaluate_findings(&make_input(json!([{ "target_dir": slot_path }]), false));
+        let f_managed_no_inplace = managed_no_inplace
+            .iter()
+            .find(|f| f.id == "incremental_or_doc_bloat")
+            .unwrap();
+        assert!(!f_managed_no_inplace.auto_fixable);
     }
 
     #[test]
@@ -1174,5 +1204,75 @@ mod tests {
             inc_f.suggested_command.as_deref(),
             Some("dyrust prune --all --apply")
         );
+    }
+
+    #[test]
+    fn normalize_target_key_strips_verbatim_prefixes_and_uninitialized_bg_not_autofixable() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_target_key(r"\\?\D:\Proj\Target\"),
+                normalize_target_key("d:/proj/target")
+            );
+            assert_eq!(
+                normalize_target_key(r"\\?\unc\Server\Share\Target\"),
+                normalize_target_key(r"\\server\share\target")
+            );
+        }
+
+        let input = DoctorInput {
+            managed_root: PathBuf::from(if cfg!(windows) {
+                r"D:\store\managed-v1"
+            } else {
+                "/tmp/store/managed-v1"
+            }),
+            managed: json!({
+                "exists": false,
+                "policy": {
+                    "enabled": true,
+                    "background_pack": false,
+                    "background_pack_in_place": false
+                },
+                "slots": [],
+                "incompatible_slots": []
+            }),
+            target: None,
+            cargo_home: Some(json!({
+                "registry_src_bytes": 16 * MIB,
+                "registry_src_disk_bytes": 16 * MIB,
+                "git_checkouts_bytes": 0,
+                "git_checkouts_disk_bytes": 0
+            })),
+            cargo_home_dir: None,
+            cargo_target_dir: None,
+            setup: SetupState {
+                shell_target: "powershell",
+                shell_profile: None,
+                shell_hook_installed: true,
+                shell_hook_outdated: false,
+                schedule_installed: true,
+            },
+            cargo_version: Some("cargo 1.93.0 (abc 2026-01-01)".to_owned()),
+            mode: Mode::Auto,
+            in_place_backend: "windows-wof-lzx",
+            in_place_supported: true,
+            build_dir_env_set: false,
+            rustc_wrapper: None,
+            cargo_incremental_env: None,
+            is_wsl: false,
+            is_windows: cfg!(windows),
+            now_secs: 1_800_000_000,
+        };
+        let findings = evaluate_findings(&input);
+        let bg = findings
+            .iter()
+            .find(|f| f.id == "background_pack_disabled")
+            .unwrap();
+        assert!(!bg.auto_fixable);
+        let ch = findings
+            .iter()
+            .find(|f| f.id == "uncompressed_cargo_home")
+            .unwrap();
+        assert!(ch.auto_fixable);
     }
 }

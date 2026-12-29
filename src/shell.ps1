@@ -18,15 +18,25 @@ function global:Invoke-DyRustCargo {
         } else {
             $null
         }
-        $__dy_posTextProp = if ($null -ne $__dy_posProp -and $null -ne $__dy_posProp.Value) {
-            $__dy_posProp.Value.PSObject.Properties['Text']
+        $__dy_posVal = if ($null -ne $__dy_posProp) { $__dy_posProp.Value } else { $null }
+        $__dy_posTextProp = if ($null -ne $__dy_posVal) {
+            $__dy_posVal.PSObject.Properties['Text']
         } else {
             $null
         }
-        if ($null -ne $__dy_posTextProp -and $__dy_posTextProp.Value) {
+        $__dy_callLine = $MyInvocation.ScriptLineNumber
+        $__dy_callCol = $MyInvocation.OffsetInLine
+        $__dy_posMatches = ($null -ne $__dy_posVal) -and
+            ($__dy_callLine -ge $__dy_posVal.StartLineNumber) -and
+            ($__dy_callLine -le $__dy_posVal.EndLineNumber) -and
+            ($__dy_callLine -gt $__dy_posVal.StartLineNumber -or $__dy_callCol -ge $__dy_posVal.StartColumnNumber) -and
+            ($__dy_callLine -lt $__dy_posVal.EndLineNumber -or $__dy_callCol -lt $__dy_posVal.EndColumnNumber)
+        if ($__dy_posMatches -and $null -ne $__dy_posTextProp -and $__dy_posTextProp.Value) {
             [string]$__dy_posTextProp.Value
-        } elseif ($MyInvocation.OffsetInLine -gt 0) {
+        } elseif ($MyInvocation.OffsetInLine -gt 0 -and $MyInvocation.Line) {
             $MyInvocation.Line.Substring($MyInvocation.OffsetInLine - 1)
+        } elseif ($null -ne $__dy_posTextProp -and $__dy_posTextProp.Value) {
+            [string]$__dy_posTextProp.Value
         } else {
             ''
         }
@@ -65,13 +75,13 @@ function global:Invoke-DyRustCargo {
                 return Get-Variable -Name $bare -Scope Script -ErrorAction SilentlyContinue
             }
             if ($vp.IsLocal -or $vp.IsPrivate) {
-                return Get-Variable -Name $bare -Scope 2 -ErrorAction SilentlyContinue
+                return Get-Variable -Name $bare -Scope 3 -ErrorAction SilentlyContinue
             }
             if ($vp.IsUnqualified) {
-                for ($s = 2; $s -lt 64; $s++) {
+                for ($s = 3; $s -lt 64; $s++) {
                     try {
                         $v = Get-Variable -Name $bare -Scope $s -ErrorAction SilentlyContinue
-                        if ($null -ne $v -and ($s -eq 2 -or ($v.Options -band [System.Management.Automation.ScopedItemOptions]::Private) -eq 0)) {
+                        if ($null -ne $v -and ($s -eq 3 -or ($v.Options -band [System.Management.Automation.ScopedItemOptions]::Private) -eq 0)) {
                             return $v
                         }
                     } catch [System.ArgumentOutOfRangeException] {
@@ -111,10 +121,14 @@ function global:Invoke-DyRustCargo {
         $__dy_invName = $MyInvocation.InvocationName
         $__dy_cmdAst = $__dy_ast.Find({
             param($n)
-            $n -is [System.Management.Automation.Language.CommandAst] -and
-            $n.CommandElements.Count -gt 0 -and
-            ($n.CommandElements[0].Extent.Text -ieq $__dy_invName -or
-             $n.CommandElements[0].Extent.Text -ieq 'cargo')
+            if ($n -isnot [System.Management.Automation.Language.CommandAst] -or $n.CommandElements.Count -eq 0) {
+                return $false
+            }
+            $c0 = $n.CommandElements[0]
+            if ($c0 -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                return ($c0.Value -ieq $__dy_invName -or $c0.Value -ieq 'cargo')
+            }
+            return ($c0.Extent.Text -ieq $__dy_invName -or $c0.Extent.Text -ieq 'cargo')
         }, $true)
         if ($null -ne $__dy_cmdAst) {
             $__dy_argElems = @($__dy_cmdAst.CommandElements | Select-Object -Skip 1 | Where-Object {
@@ -142,7 +156,7 @@ function global:Invoke-DyRustCargo {
                     }
                 } elseif ($__dy_elem -is [System.Management.Automation.Language.CommandParameterAst] -and $null -ne $__dy_elem.Argument) {
                     $__dy_argIdx += 2
-                } elseif ($__dy_dashDashIdx -lt 0 -and $__dy_stopAstIdx -lt 0 -and $__dy_elem.Extent.Text -ceq '--') {
+                } elseif ($__dy_dashDashIdx -lt 0 -and $__dy_elem.Extent.Text -ceq '--') {
                     $__dy_dashDashIdx = $__dy_i
                 } else {
                     if ($__dy_aligned -and $__dy_elem -is [System.Management.Automation.Language.ArrayLiteralAst]) {
@@ -155,14 +169,16 @@ function global:Invoke-DyRustCargo {
                 if ($__dy_aligned -and $__dy_argIdx -lt $args.Count -and $args[$__dy_argIdx] -is [string] -and $args[$__dy_argIdx] -ceq '--%') {
                     $__dy_stopArgIdx = $__dy_argIdx
                 } else {
-                    for ($__dy_k = 0; $__dy_k -lt $args.Count; $__dy_k++) {
+                    for ($__dy_k = $args.Count - 1; $__dy_k -ge 0; $__dy_k--) {
                         if ($args[$__dy_k] -is [string] -and $args[$__dy_k] -ceq '--%') {
                             $__dy_stopArgIdx = $__dy_k
                             break
                         }
                     }
                 }
-            } elseif ($__dy_dashDashIdx -ge 0) {
+            }
+            if ($__dy_dashDashIdx -ge 0) {
+                $__dy_preStopCount = if ($__dy_stopArgIdx -ge 0) { $__dy_stopArgIdx } else { $args.Count }
                 $__dy_headCount = 0
                 $__dy_headResolved = $true
                 $__dy_headHasDict = $false
@@ -202,12 +218,12 @@ function global:Invoke-DyRustCargo {
                     }
                 }
                 if (-not (($__dy_headHasDict -or $__dy_tailHasDict) -and $PSVersionTable.PSVersion.Major -ge 6)) {
-                    $__dy_argsInsertAt = if ($__dy_headResolved -and $__dy_tailResolved -and ($__dy_headCount + $__dy_tailCount) -eq $args.Count) {
+                    $__dy_argsInsertAt = if ($__dy_headResolved -and $__dy_tailResolved -and ($__dy_headCount + $__dy_tailCount) -eq $__dy_preStopCount) {
                         $__dy_headCount
                     } elseif (-not $__dy_tailHasSplat -or $__dy_tailResolved) {
-                        [Math]::Max(0, $args.Count - $__dy_tailCount)
+                        [Math]::Max(0, $__dy_preStopCount - $__dy_tailCount)
                     } elseif ($__dy_headResolved) {
-                        [Math]::Min($__dy_headCount, $args.Count)
+                        [Math]::Min($__dy_headCount, $__dy_preStopCount)
                     } else {
                         $null
                     }
@@ -256,6 +272,8 @@ function global:Invoke-DyRustCargo {
     }
     $__dy_argToFwd[$__dy_endIdx] = $__dy_forward.Count
     if ($__dy_stopArgIdx -ge 0) {
+        $__dy_psNativePref = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
+        $__dy_legacyNative = ($PSVersionTable.PSVersion.Major -lt 7) -or ($null -ne $__dy_psNativePref -and [string]$__dy_psNativePref.Value -eq 'Legacy')
         $__dy_rawParts = [Collections.Generic.List[string]]::new()
         for ($__dy_k = $__dy_stopArgIdx + 1; $__dy_k -lt $args.Count; $__dy_k++) {
             $__dy_rawParts.Add([string]$args[$__dy_k])
@@ -315,9 +333,22 @@ function global:Invoke-DyRustCargo {
                     $__dy_pos++
                 }
             }
-            $__dy_forward.Add($__dy_sb.ToString())
+            $__dy_tok = $__dy_sb.ToString()
+            if ($__dy_legacyNative) {
+                $__dy_q = [char]34
+                if ($__dy_tok.Length -eq 0) {
+                    $__dy_tok = $__dy_q + $__dy_q
+                } elseif ($__dy_tok -match "[ `t]") {
+                    $__dy_tok = [regex]::Replace($__dy_tok, "(\\*)" + $__dy_q, "`$1`$1" + $__dy_q + $__dy_q)
+                    $__dy_tok = [regex]::Replace($__dy_tok, "(\\+)$", "`$1`$1")
+                } else {
+                    $__dy_tok = [regex]::Replace($__dy_tok, "(\\*)" + $__dy_q, "`$1`$1\" + $__dy_q)
+                }
+            }
+            $__dy_forward.Add($__dy_tok)
         }
-    } elseif ($null -ne $__dy_argsInsertAt -and $__dy_argsInsertAt -ge 0 -and $__dy_argsInsertAt -le $__dy_endIdx) {
+    }
+    if ($null -ne $__dy_argsInsertAt -and $__dy_argsInsertAt -ge 0 -and $__dy_argsInsertAt -le $__dy_endIdx) {
         $__dy_forward.Insert($__dy_argToFwd[$__dy_argsInsertAt], '--')
     }
     $__dy_finalArgs = $__dy_forward.ToArray()

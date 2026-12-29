@@ -158,10 +158,8 @@ fn find_config_target_dir_in(
             if !is_plain_path(&cfg_path, &meta) || !meta.is_file() {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&cfg_path) else {
-                continue;
-            };
-            if let Some(raw) = parse_config_target_dir(&content)
+            if let Ok(content) = fs::read_to_string(&cfg_path)
+                && let Some(raw) = parse_config_target_dir(&content)
                 && !raw.is_empty()
             {
                 let parsed = PathBuf::from(&raw);
@@ -172,6 +170,7 @@ fn find_config_target_dir_in(
                 };
                 return Some((resolved, format!(".cargo/{name}")));
             }
+            break;
         }
     }
     if let Some(home) = cargo_home {
@@ -183,20 +182,19 @@ fn find_config_target_dir_in(
             if !is_plain_path(&cfg_path, &meta) || !meta.is_file() {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&cfg_path) else {
-                continue;
-            };
-            if let Some(raw) = parse_config_target_dir(&content)
+            if let Ok(content) = fs::read_to_string(&cfg_path)
+                && let Some(raw) = parse_config_target_dir(&content)
                 && !raw.is_empty()
             {
                 let parsed = PathBuf::from(&raw);
                 let resolved = if parsed.is_absolute() {
                     parsed
                 } else {
-                    home.join(parsed)
+                    home.parent().unwrap_or(home).join(parsed)
                 };
                 return Some((resolved, format!("$CARGO_HOME/{name}")));
             }
+            break;
         }
     }
     None
@@ -361,7 +359,7 @@ fn discover_all_with_source(
 ) -> Result<(Vec<DiscoveredProject>, Vec<ExternalTarget>)> {
     let mut visited = HashSet::new();
     let mut found = Vec::new();
-    let mut no_local_target = Vec::new();
+    let mut all_manifests = Vec::new();
     let now = now_secs();
     let mut pending: Vec<(PathBuf, usize)> =
         roots.iter().map(|p| (strip_trailing_sep(p), 0)).collect();
@@ -382,6 +380,9 @@ fn discover_all_with_source(
         let has_manifest = manifest
             .symlink_metadata()
             .is_ok_and(|m| is_plain_path(&manifest, &m) && m.is_file());
+        if has_manifest {
+            all_manifests.push(canon.clone());
+        }
         let target = canon.join("target");
         let is_project =
             has_manifest && is_plain_dir(&target) && layout::is_cargo_target_dir(&target);
@@ -404,8 +405,6 @@ fn discover_all_with_source(
                 idle_days,
                 profiles,
             });
-        } else if has_manifest {
-            no_local_target.push(canon.clone());
         }
         if depth >= max_depth {
             continue;
@@ -433,27 +432,40 @@ fn discover_all_with_source(
     }
     found.sort_by_key(|p| std::cmp::Reverse(p.total_bytes));
 
-    let local_set: HashSet<PathBuf> = found.iter().map(|p| p.project.clone()).collect();
-    no_local_target.sort();
-    no_local_target.dedup();
-    let candidate_set: HashSet<PathBuf> = no_local_target.iter().cloned().collect();
+    let local_targets: HashMap<PathBuf, PathBuf> = found
+        .iter()
+        .filter_map(|p| {
+            p.target_dir
+                .canonicalize()
+                .ok()
+                .map(|t| (p.project.clone(), t))
+        })
+        .collect();
+    all_manifests.sort();
+    all_manifests.dedup();
+    let manifest_set: HashSet<PathBuf> = all_manifests.iter().cloned().collect();
     let mut measure_cache = HashMap::new();
     let mut external = Vec::new();
-    for project in &no_local_target {
+    for project in &all_manifests {
         if project
             .ancestors()
             .skip(1)
-            .any(|anc| local_set.contains(anc) || candidate_set.contains(anc))
+            .any(|anc| manifest_set.contains(anc))
         {
             continue;
         }
+        let local_target = local_targets.get(project);
         let env_hit = env_target
             .filter(|(p, _)| !p.as_os_str().is_empty())
             .and_then(|(raw, src)| {
-                resolve_external_target(project, raw, &mut measure_cache).map(|res| (res, src))
+                resolve_external_target(project, raw, &mut measure_cache)
+                    .filter(|(t, _, _, _)| local_target != Some(t))
+                    .map(|res| (res, src))
             });
         let cfg_hit = find_config_target_dir(project).and_then(|(raw, source)| {
-            resolve_external_target(project, &raw, &mut measure_cache).map(|res| (res, source))
+            resolve_external_target(project, &raw, &mut measure_cache)
+                .filter(|(t, _, _, _)| local_target != Some(t))
+                .map(|res| (res, source))
         });
         match (env_hit, cfg_hit) {
             (Some(((et, etot, ead, eprof), env_src)), Some(((ct, ctot, cad, cprof), source))) => {
@@ -1888,7 +1900,7 @@ target-dir = "q\"s\\n\n\t\r"
             "[build]\ntarget-dir = \"global-out\"\n",
         )?;
         let (dir, src) = find_config_target_dir_in(&bare, Some(&ch)).unwrap();
-        assert_eq!(dir, ch.join("global-out"));
+        assert_eq!(dir, temp.path().join("global-out"));
         assert_eq!(src, "$CARGO_HOME/config.toml");
         Ok(())
     }
@@ -1915,6 +1927,50 @@ target-dir = "q\"s\\n\n\t\r"
             .set_modified(new)?;
         let (_, _, _, latest, _) = measure_target(&target)?;
         assert_eq!(latest, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn config_without_target_dir_does_not_fallback_to_sibling_config_toml_and_coexisting_external_discovered()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let proj = temp.path().join("proj");
+        fs::create_dir_all(proj.join(".cargo"))?;
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname=\"p\"\nversion=\"0.1.0\"\n",
+        )?;
+        fs::write(proj.join(".cargo/config"), "[net]\noffline = true\n")?;
+        fs::write(
+            proj.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"sibling-ignored\"\n",
+        )?;
+        assert!(find_config_target_dir_in(&proj, None).is_none());
+
+        let local_target = proj.join("target");
+        fs::create_dir_all(local_target.join("debug/deps"))?;
+        fs::write(
+            local_target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d17289f06886806bc55",
+        )?;
+        fs::write(local_target.join("debug/deps/liba.rlib"), vec![1u8; 4096])?;
+
+        let ext_target = temp.path().join("ext-target");
+        fs::create_dir_all(ext_target.join("debug/deps"))?;
+        fs::write(
+            ext_target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d17289f06886806bc55",
+        )?;
+        fs::write(ext_target.join("debug/deps/libb.rlib"), vec![2u8; 4096])?;
+
+        let (found, external) = discover_all(std::slice::from_ref(&proj), 3, Some(&ext_target))?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].target_dir, ext_target.canonicalize()?);
+
+        let (found_same, external_same) = discover_all(&[proj], 3, Some(&local_target))?;
+        assert_eq!(found_same.len(), 1);
+        assert!(external_same.is_empty());
         Ok(())
     }
 }

@@ -9,13 +9,22 @@ fn is_forbidden_env_key(key: &str) -> bool {
 
 pub(super) fn src_root_variants(src_root: &Path) -> Vec<String> {
     let raw = src_root.to_string_lossy().into_owned();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
-    };
+    let mut bases = vec![raw.clone()];
+    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        let rest = &raw[8..];
+        bases.push(format!(r"\\{rest}"));
+        bases.push(format!(r"\\?\UNC\{rest}"));
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        bases.push(rest.to_owned());
+    } else if let Some(rest) = raw.strip_prefix(r"\\")
+        && !raw.starts_with(r"\\.\")
+    {
+        bases.push(format!(r"\\?\UNC\{rest}"));
+    } else if has_windows_drive_prefix(&raw) {
+        bases.push(format!(r"\\?\{raw}"));
+    }
     let mut out = Vec::new();
-    for base in [raw, stripped] {
+    for base in bases {
         let slash = base.replace('\\', "/");
         let escaped = base.replace('\\', "\\\\");
         for v in [base, slash, escaped] {
@@ -87,17 +96,33 @@ fn split_dep_tokens(text: &str) -> Option<Vec<String>> {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\\' => match chars.next() {
-                Some(' ') => cur.push(' '),
-                Some(':') => cur.push(':'),
-                Some('#') => cur.push('#'),
-                Some('\\') => cur.push('\\'),
-                Some(other) => {
-                    cur.push('\\');
-                    cur.push(other);
+            '\\' => {
+                #[cfg(windows)]
+                {
+                    match chars.peek() {
+                        Some(&' ') => {
+                            chars.next();
+                            cur.push(' ');
+                        }
+                        Some(_) => cur.push('\\'),
+                        None => return None,
+                    }
                 }
-                None => return None,
-            },
+                #[cfg(not(windows))]
+                {
+                    match chars.next() {
+                        Some(' ') => cur.push(' '),
+                        Some(':') => cur.push(':'),
+                        Some('#') => cur.push('#'),
+                        Some('\\') => cur.push('\\'),
+                        Some(other) => {
+                            cur.push('\\');
+                            cur.push(other);
+                        }
+                        None => return None,
+                    }
+                }
+            }
             ' ' | '\t' => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));

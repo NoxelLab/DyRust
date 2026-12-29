@@ -246,3 +246,32 @@ fn create_dir_all_synced_allows_macos_tmp_ancestor() -> Result<()> {
     assert!(exists);
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_wide_path_normalizes_verbatim_device_and_rejects_nul() -> Result<()> {
+    let as_string = |p: &Path| -> io::Result<String> {
+        let w = windows_wide_path(p)?;
+        assert_eq!(w.last().copied(), Some(0));
+        Ok(String::from_utf16(&w[..w.len() - 1]).unwrap())
+    };
+    assert_eq!(
+        as_string(Path::new(r"\\?\C:\foo\bar/baz/../qux.pdb"))?,
+        r"\\?\C:\foo\bar\qux.pdb"
+    );
+    assert_eq!(
+        as_string(Path::new(r"\\?\unc\srv\share/a/./b/../c"))?,
+        r"\\?\UNC\srv\share\a\c"
+    );
+    assert_eq!(
+        as_string(Path::new(r"\\.\pipe\dyrust-test"))?,
+        r"\\.\pipe\dyrust-test"
+    );
+    assert!(windows_wide_path(Path::new("C:\\foo\0bar")).is_err());
+
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().join("non_durable.json");
+    write_json_atomic(&target, &"ok", false)?;
+    assert_eq!(read_json::<String>(&target)?, "ok");
+    Ok(())
+}

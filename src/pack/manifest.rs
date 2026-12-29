@@ -503,9 +503,12 @@ fn matches_profile_bucket(
                     .any(|t| bucket == format!("{t}/{p}") || bucket == t)
         }
         (Some(p), true) => bucket == p || bucket.ends_with(&format!("/{p}")),
-        (None, false) if !include_doc => target_triples
-            .iter()
-            .any(|t| bucket == t || bucket.starts_with(&format!("{t}/"))),
+        (None, false) if !include_doc => {
+            (include_host_for_targets && !bucket.contains('/') && bucket != "doc")
+                || target_triples
+                    .iter()
+                    .any(|t| bucket == t || bucket.starts_with(&format!("{t}/")))
+        }
         _ => false,
     }
 }

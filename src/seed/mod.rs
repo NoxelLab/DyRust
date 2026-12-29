@@ -4,7 +4,7 @@ use crate::{
         set_file_metadata_no_write, try_open_lock_exclusive, try_reflink,
     },
     hot, layout,
-    lockfile::{lock_all_fingerprints, lock_overlap, verified_lock_package_map},
+    lockfile::{lock_overlap, verified_lock_package_map},
     pack::{self, SlotArchive},
     pool::PoolIndex,
     store::Store,
@@ -81,6 +81,7 @@ struct SeedCtx<'a> {
     staging: &'a mut pack::OwnedRestoreStaging,
     min_free: u64,
     wanted_fps: &'a HashSet<u64>,
+    dest_lock_map: &'a BTreeMap<String, Vec<u64>>,
     workspace_members: &'a HashSet<String>,
     toolchain_key: Option<&'a str>,
     existing_dirs: &'a HashSet<String>,
@@ -274,14 +275,52 @@ fn remove_file_checked(path: &Path) -> bool {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
         Ok(meta) if crate::fs_util::is_plain_path(path, &meta) && meta.is_file() => {
             #[cfg(windows)]
-            for delay in [2, 8, 32, 128] {
-                match fs::remove_file(path) {
-                    Ok(()) => return true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
-                        std::thread::sleep(std::time::Duration::from_millis(delay));
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, SetFileAttributesW,
+                };
+                if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0
+                    && let Ok(wide) = crate::fs_util::windows_wide_path(path)
+                {
+                    let cleared = meta.file_attributes() & !FILE_ATTRIBUTE_READONLY;
+                    let attrs = if cleared == 0 {
+                        FILE_ATTRIBUTE_NORMAL
+                    } else {
+                        cleared
+                    };
+                    // SAFETY: wide is a NUL-terminated UTF-16 path for a verified plain file.
+                    unsafe {
+                        SetFileAttributesW(wide.as_ptr(), attrs);
                     }
-                    Err(_) => return false,
+                }
+                for delay in [2, 8, 32, 128] {
+                    match fs::remove_file(path) {
+                        Ok(()) => return true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                            if e.raw_os_error() == Some(5)
+                                && let Ok(m) = path.symlink_metadata()
+                                && crate::fs_util::is_plain_path(path, &m)
+                                && m.is_file()
+                                && m.file_attributes() & FILE_ATTRIBUTE_READONLY != 0
+                                && let Ok(wide) = crate::fs_util::windows_wide_path(path)
+                            {
+                                let cleared = m.file_attributes() & !FILE_ATTRIBUTE_READONLY;
+                                let attrs = if cleared == 0 {
+                                    FILE_ATTRIBUTE_NORMAL
+                                } else {
+                                    cleared
+                                };
+                                // SAFETY: wide is a NUL-terminated UTF-16 path for a verified plain file.
+                                unsafe {
+                                    SetFileAttributesW(wide.as_ptr(), attrs);
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                        }
+                        Err(_) => return false,
+                    }
                 }
             }
             fs::remove_file(path)
@@ -379,7 +418,12 @@ pub(crate) fn publish_delta_files_strict_with_check(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    planned.sort_by(|a, b| a.dst.cmp(&b.dst));
+    planned.sort_by(|a, b| {
+        a.kind
+            .has_fingerprint(&a.dst_rel_parent)
+            .cmp(&b.kind.has_fingerprint(&b.dst_rel_parent))
+            .then_with(|| a.dst.cmp(&b.dst))
+    });
     let mut created_dirs = Vec::new();
     let mut moved = Vec::new();
     let mut moved_bytes = 0u64;
@@ -600,6 +644,9 @@ pub(crate) fn sibling_meta_matches(sibling: &Path, expected: &crate::store::Meta
 }
 
 fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]) -> Result<u64> {
+    if ctx.workspace_members.is_empty() || ctx.wanted_fps.is_empty() {
+        return Ok(0);
+    }
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in live_candidates {
         if meta.workspace_members.is_empty() {
@@ -617,7 +664,7 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]
         if !sibling_meta_matches(sibling, meta) {
             continue;
         }
-        let src_lock_map = if *exact_match {
+        let owned_lock_map = if *exact_match {
             None
         } else {
             let Some(expected) = meta.lock_hash.as_deref() else {
@@ -633,6 +680,7 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]
             }
             Some(map)
         };
+        let src_lock_map = owned_lock_map.as_ref().unwrap_or(ctx.dest_lock_map);
         let src_profile = sibling.join("target").join(ctx.profile);
         let members = combined_members(ctx.workspace_members, &meta.workspace_members);
         let Ok(safe) = extract_safe_live_crates(&src_profile, &members) else {
@@ -644,13 +692,9 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]
         let wanted_hashes: HashSet<String> = safe
             .into_iter()
             .filter(|(hash, pkg)| {
-                if ctx.existing_hashes.contains(hash) || ctx.seeded_hashes.contains(hash) {
-                    return false;
-                }
-                match &src_lock_map {
-                    None => true,
-                    Some(map) => pkg_matches_wanted(map, pkg, ctx.wanted_fps),
-                }
+                !ctx.existing_hashes.contains(hash)
+                    && !ctx.seeded_hashes.contains(hash)
+                    && pkg_matches_wanted(src_lock_map, pkg, ctx.wanted_fps)
             })
             .map(|(hash, _)| hash)
             .collect();
@@ -687,7 +731,7 @@ fn seed_from_live_slots(ctx: &mut SeedCtx<'_>, live_candidates: &[CandidateSlot]
 }
 
 fn seed_from_pool(ctx: &mut SeedCtx<'_>) -> Result<u64> {
-    if ctx.wanted_fps.is_empty() {
+    if ctx.workspace_members.is_empty() || ctx.wanted_fps.is_empty() {
         return Ok(0);
     }
     let Ok(mut pool) = PoolIndex::load(&ctx.store.root) else {
@@ -754,6 +798,9 @@ fn seed_from_packed_siblings(
     ctx: &mut SeedCtx<'_>,
     packed_candidates: Vec<CandidateSlot>,
 ) -> Result<u64> {
+    if ctx.workspace_members.is_empty() || ctx.wanted_fps.is_empty() {
+        return Ok(0);
+    }
     let mut total_bytes = 0u64;
     for (exact_match, _, _, _, sibling, meta) in packed_candidates {
         if meta.workspace_members.is_empty() {
@@ -771,7 +818,7 @@ fn seed_from_packed_siblings(
         if !sibling_meta_matches(&sibling, &meta) {
             continue;
         }
-        let src_lock_map = if exact_match {
+        let owned_lock_map = if exact_match {
             None
         } else {
             let Some(expected) = meta.lock_hash.as_deref() else {
@@ -787,6 +834,7 @@ fn seed_from_packed_siblings(
             }
             Some(map)
         };
+        let src_lock_map = owned_lock_map.as_ref().unwrap_or(ctx.dest_lock_map);
         let Ok(archive) = SlotArchive::read(&sibling) else {
             continue;
         };
@@ -797,13 +845,9 @@ fn seed_from_packed_siblings(
         let hashes: HashSet<String> = extract_safe_hash_packages(&manifest.entries, &members)
             .into_iter()
             .filter(|(hash, pkg)| {
-                if ctx.existing_hashes.contains(hash) || ctx.seeded_hashes.contains(hash) {
-                    return false;
-                }
-                match &src_lock_map {
-                    None => true,
-                    Some(map) => pkg_matches_wanted(map, pkg, ctx.wanted_fps),
-                }
+                !ctx.existing_hashes.contains(hash)
+                    && !ctx.seeded_hashes.contains(hash)
+                    && pkg_matches_wanted(src_lock_map, pkg, ctx.wanted_fps)
             })
             .map(|(hash, _)| hash)
             .collect();
@@ -1072,7 +1116,10 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
     } else {
         (HashSet::new(), HashSet::new())
     };
-    let wanted_fps = lock_all_fingerprints(req.lock_path)?;
+    let Some(dest_lock_map) = verified_lock_package_map(req.lock_path, req.lock_hash)? else {
+        return Ok(None);
+    };
+    let wanted_fps: HashSet<u64> = dest_lock_map.values().flatten().copied().collect();
     let min_free = req.store.policy.min_free_space.unwrap_or_default();
     let mut staging = pack::staging_dir(slot_dir)?;
     let (live_candidates, packed_candidates) = collect_seed_candidates(&req, slot_dir)?;
@@ -1085,6 +1132,7 @@ fn try_seed(req: SeedRequest<'_>) -> Result<Option<SeedReport>> {
             staging: &mut staging,
             min_free,
             wanted_fps: &wanted_fps,
+            dest_lock_map: &dest_lock_map,
             workspace_members: req.workspace_members,
             toolchain_key: req.toolchain_key,
             existing_dirs: &existing_dirs,

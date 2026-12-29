@@ -240,9 +240,10 @@ fn clear_temporary_attribute_on_handle(file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn prepare_durable_temp(
+fn prepare_temp_for_move(
     tmp: tempfile::NamedTempFile,
     path: &Path,
+    durable: bool,
 ) -> Result<(PathBuf, crate::scan::Id, RemoveOnDrop)> {
     let (file, mut temp_path) = tmp.into_parts();
     temp_path.disable_cleanup(true);
@@ -253,10 +254,20 @@ fn prepare_durable_temp(
     let guard = RemoveOnDrop(Some((src_path.clone(), expected_id)));
     clear_temporary_attribute_on_handle(&file)
         .with_context(|| format!("clear temporary attribute before persisting {path:?}"))?;
-    file.sync_all()
-        .with_context(|| format!("sync temp file before persisting {path:?}"))?;
+    if durable {
+        file.sync_all()
+            .with_context(|| format!("sync temp file before persisting {path:?}"))?;
+    }
     drop(file);
     Ok((src_path, expected_id, guard))
+}
+
+#[cfg(windows)]
+fn prepare_durable_temp(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<(PathBuf, crate::scan::Id, RemoveOnDrop)> {
+    prepare_temp_for_move(tmp, path, true)
 }
 
 #[cfg(unix)]
@@ -267,33 +278,126 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<std::ffi::CString> {
 }
 
 #[cfg(windows)]
+fn normalize_windows_segments(units: &[u16], min_keep: usize) -> Vec<Vec<u16>> {
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let mut parts: Vec<Vec<u16>> = Vec::new();
+    for seg in units.split(|&u| u == backslash) {
+        if seg.is_empty() || seg == [dot] {
+            continue;
+        }
+        if seg == [dot, dot] {
+            if parts.len() > min_keep {
+                parts.pop();
+            }
+            continue;
+        }
+        parts.push(seg.to_vec());
+    }
+    parts
+}
+
+#[cfg(windows)]
+fn starts_with_ascii_ci(units: &[u16], prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    units.len() >= bytes.len()
+        && units
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+}
+
+#[cfg(windows)]
 pub(crate) fn windows_wide_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    let initial: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if initial.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows path contains embedded NUL",
+        ));
+    }
     let abs = std::path::absolute(path)?;
-    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
-    let backslash = b'\\' as u16;
-    let question = b'?' as u16;
-    if raw.len() >= 4
-        && raw[0] == backslash
-        && raw[1] == backslash
-        && raw[2] == question
-        && raw[3] == backslash
-    {
-        let mut out = raw;
+    let mut raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    if raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows path contains embedded NUL",
+        ));
+    }
+    let slash = u16::from(b'/');
+    let backslash = u16::from(b'\\');
+    for u in &mut raw {
+        if *u == slash {
+            *u = backslash;
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len() + 9);
+    if starts_with_ascii_ci(&raw, r"\\.\") {
+        let rest = &raw[4..];
+        let parts = normalize_windows_segments(rest, 1);
+        if parts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty Windows device path",
+            ));
+        }
+        out.extend(r"\\.\".encode_utf16());
+        for (idx, seg) in parts.iter().enumerate() {
+            if idx > 0 {
+                out.push(backslash);
+            }
+            out.extend_from_slice(seg);
+        }
         out.push(0);
         return Ok(out);
     }
-    let mut out = Vec::with_capacity(raw.len() + 9);
-    if raw.len() >= 2 && raw[0] == backslash && raw[1] == backslash {
-        for ch in r"\\?\UNC\".encode_utf16() {
-            out.push(ch);
-        }
-        out.extend_from_slice(&raw[2..]);
+    let (is_unc, body) = if starts_with_ascii_ci(&raw, r"\\?\UNC\") {
+        (true, &raw[8..])
+    } else if starts_with_ascii_ci(&raw, r"\\?\") {
+        (false, &raw[4..])
+    } else if raw.len() >= 2 && raw[0] == backslash && raw[1] == backslash {
+        (true, &raw[2..])
     } else {
-        for ch in r"\\?\".encode_utf16() {
-            out.push(ch);
+        (false, raw.as_slice())
+    };
+    if is_unc {
+        let parts = normalize_windows_segments(body, 2);
+        if parts.len() < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "incomplete Windows UNC path",
+            ));
         }
-        out.extend_from_slice(&raw);
+        out.extend(r"\\?\UNC\".encode_utf16());
+        for (idx, seg) in parts.iter().enumerate() {
+            if idx > 0 {
+                out.push(backslash);
+            }
+            out.extend_from_slice(seg);
+        }
+        if parts.len() == 2 {
+            out.push(backslash);
+        }
+        out.push(0);
+        return Ok(out);
+    }
+    let parts = normalize_windows_segments(body, 1);
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty Windows path",
+        ));
+    }
+    out.extend(r"\\?\".encode_utf16());
+    for (idx, seg) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(backslash);
+        }
+        out.extend_from_slice(seg);
+    }
+    if parts.len() == 1 {
+        out.push(backslash);
     }
     out.push(0);
     Ok(out)
@@ -306,64 +410,44 @@ fn persist_with_retry_durable(
 ) -> Result<()> {
     #[cfg(windows)]
     {
-        if durable {
-            use windows_sys::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            let (src_path, expected_id, mut guard) = prepare_durable_temp(tmp, path)?;
-            let src = windows_wide_path(&src_path)?;
-            let dst = windows_wide_path(path)?;
-            for attempt in 0u64..10 {
-                let id_ok = open_regular_read(&src_path)
-                    .ok()
-                    .and_then(|f| crate::scan::identity_from_file(&src_path, &f).ok())
-                    .as_ref()
-                    == Some(&expected_id);
-                if !id_ok {
-                    guard.0 = None;
-                    anyhow::bail!("temporary file identity changed before persisting {path:?}");
-                }
-                // SAFETY: src and dst are NUL-terminated UTF-16 paths valid for the call.
-                let ok = unsafe {
-                    MoveFileExW(
-                        src.as_ptr(),
-                        dst.as_ptr(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                    )
-                };
-                if ok != 0 {
-                    guard.0 = None;
-                    return Ok(());
-                }
-                let err = io::Error::last_os_error();
-                if attempt < 9
-                    && (err.kind() == io::ErrorKind::PermissionDenied
-                        || matches!(err.raw_os_error(), Some(5 | 32)))
-                {
-                    std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 5));
-                    continue;
-                }
-                return Err(err.into());
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let (src_path, expected_id, mut guard) = prepare_temp_for_move(tmp, path, durable)?;
+        let src = windows_wide_path(&src_path)?;
+        let dst = windows_wide_path(path)?;
+        let flags = if durable {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_REPLACE_EXISTING
+        };
+        for attempt in 0u64..10 {
+            let id_ok = open_regular_read(&src_path)
+                .ok()
+                .and_then(|f| crate::scan::identity_from_file(&src_path, &f).ok())
+                .as_ref()
+                == Some(&expected_id);
+            if !id_ok {
+                guard.0 = None;
+                anyhow::bail!("temporary file identity changed before persisting {path:?}");
             }
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut tmp = tmp;
-        let mut attempt = 0u64;
-        loop {
-            match tmp.persist(path) {
-                Ok(_) => return Ok(()),
-                Err(err)
-                    if attempt < 9
-                        && (err.error.kind() == io::ErrorKind::PermissionDenied
-                            || matches!(err.error.raw_os_error(), Some(5 | 32))) =>
-                {
-                    tmp = err.file;
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(attempt * 5));
-                }
-                Err(err) => return Err(err.error.into()),
+            // SAFETY: src and dst are NUL-terminated UTF-16 paths valid for the call.
+            let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+            if ok != 0 {
+                guard.0 = None;
+                return Ok(());
             }
+            let err = io::Error::last_os_error();
+            if attempt < 9
+                && (err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32)))
+            {
+                std::thread::sleep(std::time::Duration::from_millis((attempt + 1) * 5));
+                continue;
+            }
+            return Err(err.into());
         }
+        Err(io::Error::last_os_error().into())
     }
     #[cfg(not(windows))]
     {

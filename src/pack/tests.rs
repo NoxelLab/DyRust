@@ -1572,3 +1572,34 @@ fn publish_directory_checked_is_noclobber_and_supports_long_paths() -> Result<()
     assert!(!long_src_path.exists());
     Ok(())
 }
+
+#[test]
+fn relative_rejects_reserved_names_with_spaces_before_dot_and_com0_lpt0() {
+    for bad in [
+        "NUL .txt",
+        "CON  .rs",
+        "aux .bin",
+        "COM0",
+        "LPT0.rlib",
+        "dir/nul .txt",
+    ] {
+        assert!(relative(bad).is_err(), "expected rejection for {bad:?}");
+    }
+    assert!(relative("deps/com10.rlib").is_ok());
+}
+
+#[test]
+fn publish_directory_returns_already_exists_without_clobbering() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("src");
+    let dst = temp.path().join("dst");
+    fs::create_dir(&src)?;
+    fs::create_dir(&dst)?;
+    fs::write(src.join("new.txt"), b"new")?;
+    fs::write(dst.join("keep.txt"), b"keep")?;
+    let err = publish_directory(&src, &dst).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(dst.join("keep.txt"))?, b"keep");
+    assert!(src.join("new.txt").is_file());
+    Ok(())
+}

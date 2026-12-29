@@ -1,4 +1,5 @@
 use super::*;
+use crate::lockfile::{lock_all_fingerprints, lock_package_map};
 use std::time::Duration;
 
 fn dummy_entry(hash: &str, size: u64, link: Option<&str>) -> pack::Entry {
@@ -158,7 +159,8 @@ fn failed_pool_restore_does_not_pollute_main_staging() -> Result<()> {
     let wanted: HashSet<u64> = [42u64].into_iter().collect();
     let empty_dirs = HashSet::new();
     let empty_hashes = HashSet::new();
-    let empty_members = HashSet::new();
+    let dest_members: HashSet<String> = ["dest".to_owned()].into_iter().collect();
+    let dest_lock_map = BTreeMap::new();
     let mut ctx = SeedCtx {
         store: &store,
         profile: "debug",
@@ -166,7 +168,8 @@ fn failed_pool_restore_does_not_pollute_main_staging() -> Result<()> {
         staging: &mut staging,
         min_free: 0,
         wanted_fps: &wanted,
-        workspace_members: &empty_members,
+        dest_lock_map: &dest_lock_map,
+        workspace_members: &dest_members,
         toolchain_key: Some("tc-1"),
         existing_dirs: &empty_dirs,
         existing_hashes: &empty_hashes,
@@ -275,7 +278,8 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
     let mut staging = pack::staging_dir(&root)?;
     let empty_dirs = HashSet::new();
     let empty_hashes = HashSet::new();
-    let empty_members = HashSet::new();
+    let dest_members: HashSet<String> = ["dest".to_owned()].into_iter().collect();
+    let dest_lock_map = lock_package_map(&lock_dest)?;
     let mut ctx = SeedCtx {
         store: &store,
         profile: "debug",
@@ -283,7 +287,8 @@ fn packed_sibling_partial_match_filters_by_lockfile_and_accumulates() -> Result<
         staging: &mut staging,
         min_free: 0,
         wanted_fps: &wanted,
-        workspace_members: &empty_members,
+        dest_lock_map: &dest_lock_map,
+        workspace_members: &dest_members,
         toolchain_key: Some("tc-1"),
         existing_dirs: &empty_dirs,
         existing_hashes: &empty_hashes,
@@ -1008,7 +1013,7 @@ fn pending_seed_slot_is_excluded_from_external_and_workspace_donors() -> Result<
         lock_path: &dest_proj.join("Cargo.lock"),
         lock_hash: &lock_hash,
         lock_packages: &lock_packages,
-        workspace_members: &HashSet::new(),
+        workspace_members: &HashSet::from(["dest".to_owned()]),
         dest_member_info: &[],
         dest_lineage: None,
         toolchain_key: Some("tc"),
@@ -1137,5 +1142,181 @@ fn seed_slot_propagates_unsafe_rollback_on_competing_new_profile_dest() -> Resul
     .unwrap_err();
     assert!(err2.is::<SeedRollbackUnsafe>(), "{err2:#}");
     assert_eq!(fs::read(&competing2)?, b"competing-ws");
+    Ok(())
+}
+
+#[test]
+fn exact_match_donor_filters_local_and_unlisted_crates_and_empty_dest_members_skips() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let store_root = temp.path().join("store");
+    fs::create_dir_all(&store_root)?;
+    let store = Store::temp_at(store_root)?;
+
+    let lock_text = "\
+version = 3
+
+[[package]]
+name = \"dest\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"ext_path\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"reg_ok\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"abc\"
+";
+    let donor_proj = temp.path().join("donor");
+    let dest_proj = temp.path().join("dest");
+    fs::create_dir_all(&donor_proj)?;
+    fs::create_dir_all(&dest_proj)?;
+    fs::write(donor_proj.join("Cargo.lock"), lock_text)?;
+    fs::write(dest_proj.join("Cargo.lock"), lock_text)?;
+    let (lock_hash, lock_pkgs) = crate::lockfile::read_lock_summary(&dest_proj.join("Cargo.lock"))?;
+    let lock_hash = lock_hash.unwrap();
+
+    let mut donor_meta = crate::store::Meta::new(
+        donor_proj.clone(),
+        donor_proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    donor_meta.toolchain_key = Some("tc-exact".into());
+    donor_meta.lock_hash = Some(lock_hash.clone());
+    donor_meta.lock_packages = lock_pkgs.clone();
+    donor_meta.workspace_members = vec!["donor_app".into()];
+    donor_meta.builds = 1;
+    let donor_slot = store.slots.join(donor_meta.id()?);
+    let donor_debug = donor_slot.join("target/debug");
+    fs::create_dir_all(donor_debug.join("deps"))?;
+    for (pkg, hash) in [
+        ("reg_ok", "1111111111111111"),
+        ("ext_path", "2222222222222222"),
+        ("stale_gone", "3333333333333333"),
+    ] {
+        let fp = donor_debug.join(format!(".fingerprint/{pkg}-{hash}"));
+        fs::create_dir_all(&fp)?;
+        fs::write(fp.join(format!("lib-{pkg}")), b"fp")?;
+        fs::write(
+            donor_debug.join(format!("deps/lib{pkg}-{hash}.rlib")),
+            b"rlib",
+        )?;
+    }
+    crate::fs_util::write_json(&donor_slot.join("meta.json"), &donor_meta)?;
+
+    let empty_slot = temp.path().join("dest_empty_members");
+    fs::create_dir_all(&empty_slot)?;
+    let skipped = try_seed(SeedRequest {
+        store: &store,
+        dest_project: &dest_proj,
+        dest_target: &empty_slot.join("target"),
+        profile: "debug",
+        preferred_slot: "default",
+        lock_path: &dest_proj.join("Cargo.lock"),
+        lock_hash: &lock_hash,
+        lock_packages: &lock_pkgs,
+        workspace_members: &HashSet::new(),
+        dest_member_info: &[],
+        dest_lineage: None,
+        toolchain_key: Some("tc-exact"),
+    })?;
+    assert!(skipped.is_none());
+
+    let dest_slot = temp.path().join("dest_live");
+    fs::create_dir_all(&dest_slot)?;
+    let report = try_seed(SeedRequest {
+        store: &store,
+        dest_project: &dest_proj,
+        dest_target: &dest_slot.join("target"),
+        profile: "debug",
+        preferred_slot: "default",
+        lock_path: &dest_proj.join("Cargo.lock"),
+        lock_hash: &lock_hash,
+        lock_packages: &lock_pkgs,
+        workspace_members: &HashSet::from(["dest".to_owned()]),
+        dest_member_info: &[],
+        dest_lineage: None,
+        toolchain_key: Some("tc-exact"),
+    })?
+    .expect("registry crate must seed");
+    assert!(report.bytes > 0);
+    let dest_debug = dest_slot.join("target/debug");
+    assert!(
+        dest_debug
+            .join("deps/libreg_ok-1111111111111111.rlib")
+            .is_file()
+    );
+    assert!(
+        !dest_debug
+            .join("deps/libext_path-2222222222222222.rlib")
+            .exists()
+    );
+    assert!(
+        !dest_debug
+            .join("deps/libstale_gone-3333333333333333.rlib")
+            .exists()
+    );
+
+    pack::freeze_slot_filtered(&donor_slot, &store.objects, false)?;
+    let dest_packed_slot = temp.path().join("dest_packed");
+    fs::create_dir_all(&dest_packed_slot)?;
+    let packed_report = try_seed(SeedRequest {
+        store: &store,
+        dest_project: &dest_proj,
+        dest_target: &dest_packed_slot.join("target"),
+        profile: "debug",
+        preferred_slot: "default",
+        lock_path: &dest_proj.join("Cargo.lock"),
+        lock_hash: &lock_hash,
+        lock_packages: &lock_pkgs,
+        workspace_members: &HashSet::from(["dest".to_owned()]),
+        dest_member_info: &[],
+        dest_lineage: None,
+        toolchain_key: Some("tc-exact"),
+    })?
+    .expect("packed registry crate must seed");
+    assert!(packed_report.bytes > 0);
+    let dest_packed_debug = dest_packed_slot.join("target/debug");
+    assert!(
+        dest_packed_debug
+            .join("deps/libreg_ok-1111111111111111.rlib")
+            .is_file()
+    );
+    assert!(
+        !dest_packed_debug
+            .join("deps/libext_path-2222222222222222.rlib")
+            .exists()
+    );
+    assert!(
+        !dest_packed_debug
+            .join("deps/libstale_gone-3333333333333333.rlib")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn publish_delta_publishes_deps_before_fingerprint_and_removes_readonly_on_rollback() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let staging = temp.path().join("staging");
+    let dest = temp.path().join("dest");
+    fs::create_dir_all(staging.join("deps"))?;
+    fs::create_dir_all(staging.join(".fingerprint/a-1111111111111111"))?;
+    fs::write(staging.join("deps/liba-1111111111111111.rlib"), b"rlib")?;
+    let ro_fp = staging.join(".fingerprint/a-1111111111111111/lib-a");
+    fs::write(&ro_fp, b"fp")?;
+    let mut perms = fs::metadata(&ro_fp)?.permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_fp, perms)?;
+    fs::create_dir_all(&dest)?;
+
+    let err = publish_delta_files_strict_with_check(&staging, &dest, Some(&|| false)).unwrap_err();
+    assert!(!err.is::<SeedRollbackUnsafe>(), "{err:#}");
+    assert!(!dest.join(".fingerprint/a-1111111111111111").exists());
+    assert!(!dest.join("deps/liba-1111111111111111.rlib").exists());
     Ok(())
 }

@@ -1471,26 +1471,26 @@ fn scoped_archived_clean_matches_cargo_bucket_scope() {
     ok(root, &["clean", "--release", "--target", target_triple]);
     let after_rel: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
     assert!(
-        after_rel["buckets"]
-            .get(format!("{target_triple}/release"))
-            .is_none(),
-        "target release clean must drop target triple release bucket: {after_rel}"
+        after_rel["buckets"].get("release").is_none(),
+        "release clean without -p must drop host release bucket: {after_rel}"
     );
     assert!(
-        after_rel["buckets"].get("release").is_some(),
-        "target release clean must retain host release bucket: {after_rel}"
+        after_rel["buckets"]
+            .get(format!("{target_triple}/release"))
+            .is_some(),
+        "release clean without -p must retain target triple release bucket: {after_rel}"
     );
 
     ok(root, &["clean", "--doc", "--target", target_triple]);
     let after_doc: Value = serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
     assert!(
-        after_doc["buckets"]
-            .get(format!("{target_triple}/doc"))
-            .is_none(),
-        "target doc clean must drop target triple doc bucket: {after_doc}"
+        after_doc["buckets"].get("doc").is_none(),
+        "doc clean without -p must drop host doc bucket: {after_doc}"
     );
     assert!(
-        after_doc["buckets"].get("doc").is_some(),
-        "target doc clean must retain host doc bucket: {after_doc}"
+        after_doc["buckets"]
+            .get(format!("{target_triple}/doc"))
+            .is_some(),
+        "doc clean without -p must retain target triple doc bucket: {after_doc}"
     );
 }

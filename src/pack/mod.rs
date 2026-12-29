@@ -27,6 +27,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or(segment)
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     matches!(
         stem.as_str(),
@@ -34,6 +35,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -43,6 +45,7 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -572,6 +575,9 @@ fn rollback_archive(
     if slot_archive.buckets.is_empty() {
         if archive_path.try_exists()? {
             fs::remove_file(archive_path)?;
+            if let Some(parent) = archive_path.parent() {
+                crate::fs_util::sync_dir_strict(parent)?;
+            }
         }
     } else {
         write_json_atomic(archive_path, slot_archive, true)?;
@@ -899,14 +905,16 @@ fn rollback_frozen_archive(
     let res = if slot_archive.buckets.is_empty() {
         archive_path
             .try_exists()
+            .map_err(anyhow::Error::from)
             .and_then(|exists| {
                 if exists {
-                    fs::remove_file(archive_path)
-                } else {
-                    Ok(())
+                    fs::remove_file(archive_path)?;
+                    if let Some(parent) = archive_path.parent() {
+                        crate::fs_util::sync_dir_strict(parent)?;
+                    }
                 }
+                Ok(())
             })
-            .map_err(anyhow::Error::from)
     } else {
         write_json_atomic(archive_path, slot_archive, true)
     };

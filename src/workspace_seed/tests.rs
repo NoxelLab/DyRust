@@ -213,12 +213,23 @@ fn parse_dep_file_handles_edge_cases_and_malformed_inputs() {
         );
     }
 
-    let escaped = "a.d: crates/core/src/a\\:b.rs crates/core/src/a\\#b.rs crates/core/src/a\\\\b.rs crates/core/src/a\\xb.rs\r\n";
-    let tracked = parse_rustc_dep_file(escaped, "crates/core", &variants, &env).unwrap();
-    assert!(tracked.contains("crates/core/src/a:b.rs"));
-    assert!(tracked.contains("crates/core/src/a#b.rs"));
-    assert!(tracked.contains("crates/core/src/a/b.rs"));
-    assert!(tracked.contains("crates/core/src/a/xb.rs"));
+    #[cfg(not(windows))]
+    {
+        let escaped = "a.d: crates/core/src/a\\:b.rs crates/core/src/a\\#b.rs crates/core/src/a\\\\b.rs crates/core/src/a\\xb.rs\r\n";
+        let tracked = parse_rustc_dep_file(escaped, "crates/core", &variants, &env).unwrap();
+        assert!(tracked.contains("crates/core/src/a:b.rs"));
+        assert!(tracked.contains("crates/core/src/a#b.rs"));
+        assert!(tracked.contains("crates/core/src/a/b.rs"));
+        assert!(tracked.contains("crates/core/src/a/xb.rs"));
+    }
+    #[cfg(windows)]
+    {
+        let win_escaped = "a.d: crates\\core\\src\\#foo.rs crates\\core\\src\\\\ foo.rs crates\\core\\src\\a\\ b.rs\r\n";
+        let tracked = parse_rustc_dep_file(win_escaped, "crates/core", &variants, &env).unwrap();
+        assert!(tracked.contains("crates/core/src/#foo.rs"));
+        assert!(tracked.contains("crates/core/src/ foo.rs"));
+        assert!(tracked.contains("crates/core/src/a b.rs"));
+    }
 
     let root_member = parse_rustc_dep_file("a.d: src/lib.rs\r\n", ".", &variants, &env).unwrap();
     assert!(root_member.contains("src/lib.rs"));
@@ -1451,18 +1462,36 @@ fn unc_variants_env_escapes_lib_digest_stability_and_case_key_lookup() {
     let tracked = parse_rustc_dep_file(dep, "crates/core", &unc, &env).unwrap();
     assert!(tracked.contains("crates/core/src/lib.rs"));
 
-    let lib_files = BTreeMap::from([("deps/lib-core".to_owned(), "aaa".to_owned())]);
+    let lib_files = BTreeMap::from([(
+        ".fingerprint/core-1111111111111111/lib-core".to_owned(),
+        "aaa".to_owned(),
+    )]);
     let lib_tracked = BTreeMap::from([("crates/core/src/lib.rs".to_owned(), "111".to_owned())]);
-    let test_files = BTreeMap::from([("deps/test-lib-core".to_owned(), "bbb".to_owned())]);
+    let test_files = BTreeMap::from([(
+        ".fingerprint/core-2222222222222222/test-lib-core".to_owned(),
+        "bbb".to_owned(),
+    )]);
     let test_tracked = BTreeMap::from([
         ("crates/core/src/lib.rs".to_owned(), "111".to_owned()),
         ("crates/core/tests/extra.rs".to_owned(), "222".to_owned()),
     ]);
+    let fake_bin_files = BTreeMap::from([
+        ("deps/lib-cli-3333333333333333".to_owned(), "ccc".to_owned()),
+        (
+            ".fingerprint/core-3333333333333333/bin-lib-cli".to_owned(),
+            "ddd".to_owned(),
+        ),
+    ]);
     let only_lib = member_input_digest_from_units([(&lib_files, &lib_tracked)]).unwrap();
-    let lib_and_test =
-        member_input_digest_from_units([(&lib_files, &lib_tracked), (&test_files, &test_tracked)])
-            .unwrap();
+    let lib_and_test = member_input_digest_from_units([
+        (&lib_files, &lib_tracked),
+        (&test_files, &test_tracked),
+        (&fake_bin_files, &test_tracked),
+    ])
+    .unwrap();
     assert_eq!(only_lib, lib_and_test);
+    assert!(member_input_digest_from_units([(&test_files, &test_tracked)]).is_none());
+    assert!(member_input_digest_from_units([(&fake_bin_files, &test_tracked)]).is_none());
 
     let temp = tempfile::tempdir().unwrap();
     let proj = temp.path();
@@ -1480,4 +1509,187 @@ fn unc_variants_env_escapes_lib_digest_stability_and_case_key_lookup() {
     let snap = snapshot_member_sources(proj, &proj.join("target"), &info);
     assert!(snap.contains_key(source_map_key("Cargo.toml").as_ref()));
     assert!(snap.contains_key(source_map_key("src/MyFile.rs").as_ref()));
+}
+
+#[test]
+fn unc_variants_symmetric_and_empty_provenance_remove_error_propagates() -> Result<()> {
+    let plain_unc = src_root_variants(Path::new(r"\\server\share\wt1"));
+    assert!(
+        plain_unc.iter().any(|v| v == r"\\?\UNC\server\share\wt1"),
+        "{plain_unc:?}"
+    );
+    let lower_unc = src_root_variants(Path::new(r"\\?\unc\server\share\wt1"));
+    assert!(
+        lower_unc.iter().any(|v| v == r"\\server\share\wt1"),
+        "{lower_unc:?}"
+    );
+    let drive = src_root_variants(Path::new(r"C:\work\wt1"));
+    assert!(drive.iter().any(|v| v == r"\\?\C:\work\wt1"), "{drive:?}");
+
+    let temp = tempfile::tempdir()?;
+    let slot = temp.path().join("slot");
+    let proj = temp.path().join("proj");
+    fs::create_dir_all(slot.join("target/debug"))?;
+    fs::create_dir_all(&proj)?;
+    fs::create_dir_all(slot.join(PROVENANCE_FILE))?;
+    let err = record_profile_provenance(&slot, "debug", &proj, "lh", "tc", &[], None);
+    assert!(err.is_err());
+    Ok(())
+}
+
+#[test]
+fn bin_only_dep_does_not_certify_downstream_and_leaf_bin_can_seed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let donor_proj = temp.path().join("donor");
+    let dest_proj = temp.path().join("dest");
+    let donor_slot = temp.path().join("donor_slot");
+    let dest_slot = temp.path().join("dest_slot");
+    let staging = temp.path().join("staging");
+    fs::create_dir_all(donor_proj.join("crates/core/src"))?;
+    fs::create_dir_all(donor_proj.join("crates/app/src"))?;
+    fs::create_dir_all(donor_slot.join("target/debug/deps"))?;
+    fs::create_dir_all(&dest_slot)?;
+    fs::create_dir_all(&staging)?;
+
+    fs::write(
+        donor_proj.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    )?;
+    fs::write(donor_proj.join("Cargo.lock"), "version = 3\n")?;
+    fs::write(
+        donor_proj.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(
+        donor_proj.join("crates/core/src/lib.rs"),
+        "pub fn v() -> u32 { 1 }\n",
+    )?;
+    fs::write(donor_proj.join("crates/core/src/main.rs"), "fn main() {}\n")?;
+    fs::write(
+        donor_proj.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(donor_proj.join("crates/app/src/main.rs"), "fn main() {}\n")?;
+
+    let write_kind_unit = |name: &str, hash: &str, kind: &str, src: &str| -> Result<()> {
+        let fp = donor_slot.join(format!("target/debug/.fingerprint/{name}-{hash}"));
+        let deps = donor_slot.join("target/debug/deps");
+        fs::create_dir_all(&fp)?;
+        let dep_bin = build_dep_info_bin(&[1, 0, 0, 0, 0xff], 1, &[(0, src.as_bytes(), 0)], &[]);
+        fs::write(fp.join(format!("dep-{kind}-{name}")), dep_bin)?;
+        fs::write(
+            fp.join(format!("{kind}-{name}.json")),
+            br#"{"local":[{"CheckDepInfo":{"dep_info":"a","checksum":false}}]}"#,
+        )?;
+        fs::write(fp.join(format!("{kind}-{name}")), b"h")?;
+        fs::write(fp.join("invoked.timestamp"), b"t")?;
+        fs::write(
+            deps.join(format!("{name}-{hash}.d")),
+            format!(
+                "target/debug/deps/{name}-{hash}.d: crates/{name}/{src}\n\ncrates/{name}/{src}:\n"
+            ),
+        )?;
+        fs::write(deps.join(format!("lib{name}-{hash}.rlib")), [0x55u8; 16])?;
+        Ok(())
+    };
+
+    write_kind_unit("core", "1111111111111111", "bin", "src/main.rs")?;
+    write_kind_unit("app", "2222222222222222", "bin", "src/main.rs")?;
+
+    let info = vec![
+        WorkspaceMemberInfo {
+            name: "core".into(),
+            rel_dir: "crates/core".into(),
+            has_proc_macro: false,
+            has_build_script: false,
+            has_external_path_dep: false,
+            workspace_deps: vec![],
+        },
+        WorkspaceMemberInfo {
+            name: "app".into(),
+            rel_dir: "crates/app".into(),
+            has_proc_macro: false,
+            has_build_script: false,
+            has_external_path_dep: false,
+            workspace_deps: vec!["core".into()],
+        },
+    ];
+    let lock_hash = sha256_file(&donor_proj.join("Cargo.lock"), MAX_HASH_FILE_BYTES)?.unwrap();
+    record_profile_provenance(
+        &donor_slot,
+        "debug",
+        &donor_proj,
+        &lock_hash,
+        "tc",
+        &info,
+        None,
+    )?;
+    let prov: SlotWorkspaceProvenance = read_json(&donor_slot.join(PROVENANCE_FILE))?;
+    assert!(
+        !prov.profiles["debug"].members.contains_key("app"),
+        "app must not be certified when core only has a bin unit"
+    );
+
+    write_kind_unit("core", "3333333333333333", "lib", "src/lib.rs")?;
+    record_profile_provenance(
+        &donor_slot,
+        "debug",
+        &donor_proj,
+        &lock_hash,
+        "tc",
+        &info,
+        None,
+    )?;
+    let prov2: SlotWorkspaceProvenance = read_json(&donor_slot.join(PROVENANCE_FILE))?;
+    assert!(prov2.profiles["debug"].members.contains_key("app"));
+
+    let mut meta = crate::store::Meta::new(
+        donor_proj.clone(),
+        donor_proj.join("target").to_string_lossy().into_owned(),
+        "default".into(),
+    );
+    meta.toolchain_key = Some("tc".into());
+    meta.lock_hash = Some(lock_hash.clone());
+    meta.workspace_members = vec!["app".into(), "core".into()];
+    meta.workspace_member_info = info.clone();
+    write_json_atomic(&donor_slot.join("meta.json"), &meta, true)?;
+
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/core/Cargo.toml",
+        "crates/core/src/lib.rs",
+        "crates/core/src/main.rs",
+        "crates/app/Cargo.toml",
+        "crates/app/src/main.rs",
+    ] {
+        let dst = dest_proj.join(rel);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::copy(donor_proj.join(rel), dst)?;
+    }
+    let existing = HashSet::new();
+    let mut seeded = HashSet::new();
+    let bytes = seed_unchanged_workspace_crates(
+        WorkspaceSeedRequest {
+            profile: "debug",
+            slot_dir: &dest_slot,
+            staging: &staging,
+            min_free: 0,
+            dest_project: &dest_proj,
+            dest_lock_path: &dest_proj.join("Cargo.lock"),
+            dest_lock_hash: &lock_hash,
+            dest_member_info: &info,
+            dest_lineage: None,
+            toolchain_key: Some("tc"),
+            existing_hashes: &existing,
+            seeded_hashes: &mut seeded,
+        },
+        &[(true, 0, true, 1, donor_slot, meta)],
+    );
+    assert!(bytes > 0);
+    assert!(
+        staging.join(".fingerprint/app-2222222222222222").is_dir(),
+        "leaf bin crate must still seed when its lib dep is verified"
+    );
+    Ok(())
 }

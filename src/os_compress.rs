@@ -1099,13 +1099,28 @@ pub(crate) fn count_uncompressed_tree(
     if !backend.is_supported() || !is_plain_dir(root) {
         return (0, 0, 0);
     }
+    let Ok(root_id) = crate::fs_util::dir_identity(root) else {
+        return (0, 0, 0);
+    };
+    #[cfg(any(unix, windows))]
+    let init_root = root_id;
+    #[cfg(not(any(unix, windows)))]
+    let init_root = root_id.clone();
+    let seen_dirs = std::sync::Mutex::new(HashSet::from([init_root]));
     let results = crate::fs_util::parallel_walk_dirs(
         root,
         |dir, local: &mut Vec<(crate::scan::Id, u64, u64)>, new_dirs| {
-            let Ok(dmeta) = dir.symlink_metadata() else {
+            let Ok(cur_id) = crate::fs_util::dir_identity(dir) else {
                 return;
             };
-            if !is_plain_path(dir, &dmeta) || !dmeta.is_dir() {
+            if dir == root && cur_id != root_id {
+                return;
+            }
+            if !seen_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&cur_id)
+            {
                 return;
             }
             let Ok(entries) = fs::read_dir(dir) else {
@@ -1128,7 +1143,14 @@ pub(crate) fn count_uncompressed_tree(
                     continue;
                 }
                 if meta.is_dir() {
-                    new_dirs.push(path);
+                    if let Ok(child_id) = crate::fs_util::dir_identity(&path)
+                        && seen_dirs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(child_id)
+                    {
+                        new_dirs.push(path);
+                    }
                     continue;
                 }
                 if !meta.is_file() || meta.len() < 4096 || skip_file(&path) {
@@ -1138,11 +1160,9 @@ pub(crate) fn count_uncompressed_tree(
                 {
                     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
                     use windows_sys::Win32::Storage::FileSystem::{
-                        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
-                        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-                        FILE_FLAG_OPEN_REPARSE_POINT,
+                        FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY,
+                        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
                     };
-                    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
                     let attrs = meta.file_attributes();
                     if attrs
                         & (FILE_ATTRIBUTE_REPARSE_POINT
@@ -1152,26 +1172,44 @@ pub(crate) fn count_uncompressed_tree(
                     {
                         continue;
                     }
-                    let Ok(file) = fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(&path)
+                    let disk = file_disk_bytes(&path, &meta);
+                    let maybe_compressed = disk < meta.len();
+                    let mut opts = fs::OpenOptions::new();
+                    if maybe_compressed {
+                        opts.read(true);
+                    } else {
+                        opts.access_mode(0);
+                    }
+                    let Ok(file) = opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)
                     else {
                         continue;
                     };
-                    if is_wof_backed(&file) {
+                    let Ok(fmeta) = file.metadata() else {
+                        continue;
+                    };
+                    let fattrs = fmeta.file_attributes();
+                    if !fmeta.is_file()
+                        || fmeta.len() < 4096
+                        || fattrs
+                            & (FILE_ATTRIBUTE_REPARSE_POINT
+                                | FILE_ATTRIBUTE_READONLY
+                                | FILE_ATTRIBUTE_ENCRYPTED)
+                            != 0
+                    {
+                        continue;
+                    }
+                    if maybe_compressed && is_wof_backed(&file) {
                         continue;
                     }
                     let Ok(id) = crate::scan::identity_from_file(&path, &file) else {
                         continue;
                     };
-                    let disk =
-                        if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-                            file_disk_bytes(&path, &meta)
-                        } else {
-                            meta.len()
-                        };
-                    local.push((id, meta.len(), disk));
+                    let reported_disk = if maybe_compressed {
+                        disk.min(fmeta.len())
+                    } else {
+                        fmeta.len()
+                    };
+                    local.push((id, fmeta.len(), reported_disk));
                 }
                 #[cfg(not(windows))]
                 {

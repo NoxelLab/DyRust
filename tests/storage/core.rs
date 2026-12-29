@@ -1117,3 +1117,128 @@ fn debuginfo_bucket_is_skipped_on_check_and_merged_on_build() {
     );
     assert_eq!(after_build["objects_bytes"], 0, "{after_build}");
 }
+
+#[cfg(windows)]
+#[test]
+fn powershell_hook_preserves_scopes_stop_parsing_quoted_calls_and_subexpressions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mock_rs = root.join("mock_dyrust.rs");
+    let mock_exe = root.join("mock_dyrust.exe");
+    fs::write(
+        &mock_rs,
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "cargo" && args[1] == "pkgid" {
+        println!("demo#0.1.0");
+        return;
+    }
+    let out = args
+        .iter()
+        .map(|s| {
+            let mut esc = String::with_capacity(s.len() + 2);
+            esc.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => esc.push_str("\\\\"),
+                    '"' => esc.push_str("\\\""),
+                    c => esc.push(c),
+                }
+            }
+            esc.push('"');
+            esc
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    println!("[{out}]");
+}"#,
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .arg(&mock_rs)
+        .arg("-o")
+        .arg(&mock_exe)
+        .output()
+        .unwrap();
+    assert!(compile.status.success(), "{compile:?}");
+
+    let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell.ps1");
+    let script = format!(
+        r#"
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. '{hook}'
+$global:DyRustPath = '{mock}'
+
+function Test-ScopeSplat {{
+    $r1 = cargo test -- @args
+    $local:lf = @('--lib')
+    $r2 = cargo test @local:lf --features a,b
+    $private:pf = @('--bins')
+    $r3 = cargo test @private:pf --features c,d
+    return @($r1, $r2, $r3)
+}}
+
+$env:DY_STOP_TEST = 'EXPANDED'
+$mod = New-Module -ScriptBlock {{
+    function Invoke-UnalignedStop {{
+        $sp = @('x', '--%', 'y')
+        cargo @sp --% %DY_STOP_TEST%
+    }}
+}}
+$res = @()
+$res += (Test-ScopeSplat 'alpha' 'beta')
+$r4 = cargo test -- --% "" "a\"b" "c\\" "foo\"bar baz"
+$res += $r4
+$r5 = & $mod {{ Invoke-UnalignedStop }}
+$res += $r5
+$res += (& 'cargo' test -- quoted_ok)
+$res += (cargo run -- $(cargo pkgid))
+$res -join "`n"
+"#,
+        hook = hook_path.display().to_string().replace('\'', "''"),
+        mock = mock_exe.display().to_string().replace('\'', "''"),
+    );
+
+    let expected = [
+        r#"["cargo","test","--","alpha","beta"]"#,
+        r#"["cargo","test","--lib","--features","a,b"]"#,
+        r#"["cargo","test","--bins","--features","c,d"]"#,
+        r#"["cargo","test","--","","a\"b","c\\","foo\"bar baz"]"#,
+        r#"["cargo","x","y","EXPANDED"]"#,
+        r#"["cargo","test","--","quoted_ok"]"#,
+        r#"["cargo","run","--","demo#0.1.0"]"#,
+    ];
+
+    let mut tested = 0usize;
+    for shell in ["powershell", "pwsh"] {
+        let out = match Command::new(shell)
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        assert!(
+            out.status.success(),
+            "{shell} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.len(), expected.len(), "{shell} lines: {lines:?}");
+        for (idx, (got, want)) in lines.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "{shell} case #{idx} mismatch");
+        }
+        tested += 1;
+    }
+    assert!(
+        tested >= 1,
+        "expected at least powershell or pwsh on Windows"
+    );
+}

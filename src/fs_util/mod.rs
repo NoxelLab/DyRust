@@ -291,11 +291,12 @@ pub(crate) fn file_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
         if meta.len() == 0 {
             return 0;
         }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = windows_wide_path(path).unwrap_or_else(|_| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
         let mut high = 0u32;
         // SAFETY: wide is a valid NUL-terminated UTF-16 path and high is a writable u32.
         let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };

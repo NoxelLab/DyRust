@@ -998,15 +998,49 @@ pub(crate) fn publish_entry_noclobber_outcome(
 
 pub(crate) fn publish_directory(staging: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
-    for delay in [2, 8, 32, 128] {
-        match fs::rename(staging, target) {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && !target.try_exists()? => {
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let src = crate::fs_util::windows_wide_path(staging)?;
+        let dst = crate::fs_util::windows_wide_path(target)?;
+        for delay in [0, 2, 8, 32, 128] {
+            if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
-            result => return result,
+            // SAFETY: src and dst are NUL-terminated UTF-16 paths valid for the call.
+            let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(80 | 183)) {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            if delay >= 128 || !matches!(err.raw_os_error(), Some(5 | 32)) || target.try_exists()? {
+                return Err(err);
+            }
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(unix)]
+    {
+        match crate::fs_util::atomic_rename_noreplace_unix(staging, target) {
+            Ok(()) => Ok(()),
+            Err(err) if crate::fs_util::is_atomic_rename_unsupported(&err) => {
+                if target.symlink_metadata().is_ok() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+                }
+                fs::rename(staging, target)
+            }
+            Err(err) => Err(err),
         }
     }
-    fs::rename(staging, target)
+    #[cfg(not(any(unix, windows)))]
+    {
+        if target.symlink_metadata().is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        fs::rename(staging, target)
+    }
 }
 
 fn publish_directory_inner(

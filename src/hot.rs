@@ -910,11 +910,7 @@ pub(crate) fn compress_idle_entries(
         }
         let cur_ok = match open_regular_read(path) {
             Ok(cur) => {
-                cur.metadata()
-                    .ok()
-                    .and_then(|m| scan::identity(path, &m).ok())
-                    .as_ref()
-                    == Some(&id)
+                scan::identity_from_file(path, &cur).ok().as_ref() == Some(&id)
                     && file_link_count(&cur).is_ok_and(|n| n == 1)
             }
             Err(_) => false,

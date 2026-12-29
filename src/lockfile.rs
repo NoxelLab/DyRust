@@ -127,8 +127,14 @@ fn read_lock_with_hash(lock_path: &Path) -> Result<Option<(String, String)>> {
     Ok(Some((text, hash)))
 }
 
-fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
-    let mut packages = Vec::new();
+struct LockPackageEntry {
+    name: String,
+    is_local: bool,
+    fp: u64,
+}
+
+fn parse_lock_entries(text: &str) -> Vec<LockPackageEntry> {
+    let mut entries = Vec::new();
     let mut in_package = false;
     let mut in_deps = false;
     let mut name: Option<String> = None;
@@ -137,7 +143,7 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
     let mut checksum: Option<String> = None;
     let mut deps: Vec<String> = Vec::new();
 
-    let flush = |out: &mut Vec<(String, u64)>,
+    let flush = |out: &mut Vec<LockPackageEntry>,
                  name: &mut Option<String>,
                  version: &mut Option<String>,
                  source: &mut Option<String>,
@@ -145,8 +151,8 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
                  deps: &mut Vec<String>| {
         if let Some(pkg) = name.take()
             && !pkg.is_empty()
-            && source.is_some()
         {
+            let is_local = source.is_none();
             let fp = fingerprint_package(
                 &pkg,
                 version.as_deref(),
@@ -154,7 +160,11 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
                 checksum.as_deref(),
                 deps,
             );
-            out.push((pkg, fp));
+            out.push(LockPackageEntry {
+                name: pkg,
+                is_local,
+                fp,
+            });
         }
         *version = None;
         *source = None;
@@ -167,7 +177,7 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
         if line.starts_with('[') && line.ends_with(']') {
             if in_package {
                 flush(
-                    &mut packages,
+                    &mut entries,
                     &mut name,
                     &mut version,
                     &mut source,
@@ -214,7 +224,7 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
     }
     if in_package {
         flush(
-            &mut packages,
+            &mut entries,
             &mut name,
             &mut version,
             &mut source,
@@ -222,9 +232,24 @@ fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
             &mut deps,
         );
     }
-    packages
+    entries
 }
 
+fn parse_lock_text(text: &str) -> Vec<(String, u64)> {
+    let entries = parse_lock_entries(text);
+    let local_norm: HashSet<String> = entries
+        .iter()
+        .filter(|e| e.is_local)
+        .map(|e| e.name.replace('-', "_"))
+        .collect();
+    entries
+        .into_iter()
+        .filter(|e| !e.is_local && !local_norm.contains(&e.name.replace('-', "_")))
+        .map(|e| (e.name, e.fp))
+        .collect()
+}
+
+#[cfg(test)]
 fn parse_lock_packages(lock_path: &Path) -> Result<Vec<(String, u64)>> {
     Ok(read_lock_with_hash(lock_path)?
         .map(|(text, _)| parse_lock_text(&text))
@@ -260,6 +285,39 @@ pub(crate) fn verified_lock_package_map(
     Ok(Some(build_package_map(parse_lock_text(&text))))
 }
 
+pub(crate) type WorkspaceExternalLockMap = BTreeMap<(String, bool), Vec<u64>>;
+
+pub(crate) fn verified_workspace_external_lock_map(
+    lock_path: &Path,
+    expected_hash: &str,
+    ws_members: &HashSet<String>,
+) -> Result<Option<WorkspaceExternalLockMap>> {
+    let Some((text, hash)) = read_lock_with_hash(lock_path)? else {
+        return Ok(None);
+    };
+    if hash != expected_hash {
+        return Ok(None);
+    }
+    let norm_members: HashSet<String> = ws_members.iter().map(|m| m.replace('-', "_")).collect();
+    let mut map = BTreeMap::<(String, bool), Vec<u64>>::new();
+    for entry in parse_lock_entries(&text) {
+        if entry.is_local
+            && (ws_members.contains(&entry.name)
+                || norm_members.contains(&entry.name.replace('-', "_")))
+        {
+            continue;
+        }
+        map.entry((entry.name, entry.is_local))
+            .or_default()
+            .push(entry.fp);
+    }
+    for fps in map.values_mut() {
+        fps.sort_unstable();
+        fps.dedup();
+    }
+    Ok(Some(map))
+}
+
 pub(crate) fn read_lock_summary(lock_path: &Path) -> Result<(Option<String>, Vec<u64>)> {
     let Some((text, hash)) = read_lock_with_hash(lock_path)? else {
         return Ok((None, Vec::new()));
@@ -283,6 +341,7 @@ pub(crate) fn lock_package_map(lock_path: &Path) -> Result<BTreeMap<String, Vec<
     Ok(build_package_map(parse_lock_packages(lock_path)?))
 }
 
+#[cfg(test)]
 pub(crate) fn lock_all_fingerprints(lock_path: &Path) -> Result<HashSet<u64>> {
     Ok(parse_lock_packages(lock_path)?
         .into_iter()
@@ -460,6 +519,79 @@ checksum = "0123"
         assert_eq!(lock_overlap(&[], &[1, 2]), 0);
         assert_eq!(lock_overlap(&[1, 3], &[2, 4]), 0);
         assert_eq!(lock_overlap(&[1, 2, 3], &[1, 2, 3]), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn same_name_local_and_registry_excludes_both_and_workspace_map_tracks_non_members()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lock_a = root.path().join("a.lock");
+        let lock_b = root.path().join("b.lock");
+        let text_a = "\
+version = 3
+
+[[package]]
+name = \"my-lib\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"my_lib\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"aaa\"
+
+[[package]]
+name = \"http\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"http\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"bbb\"
+
+[[package]]
+name = \"ext-path\"
+version = \"0.1.0\"
+dependencies = [\"serde\"]
+
+[[package]]
+name = \"serde\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"ccc\"
+";
+        let text_b = text_a.replace("checksum = \"bbb\"", "checksum = \"bbb2\"");
+        fs::write(&lock_a, text_a)?;
+        fs::write(&lock_b, &text_b)?;
+
+        let (_, hash_a) = read_lock_with_hash(&lock_a)?.unwrap();
+        let (_, hash_b) = read_lock_with_hash(&lock_b)?.unwrap();
+        let map_a = verified_lock_package_map(&lock_a, &hash_a)?.unwrap();
+        assert!(!map_a.contains_key("my-lib"));
+        assert!(!map_a.contains_key("my_lib"));
+        assert!(!map_a.contains_key("http"));
+        assert!(!map_a.contains_key("ext-path"));
+        assert!(map_a.contains_key("serde"));
+
+        let ws_members: HashSet<String> = ["http".to_owned(), "my-lib".to_owned()]
+            .into_iter()
+            .collect();
+        let ws_a = verified_workspace_external_lock_map(&lock_a, &hash_a, &ws_members)?.unwrap();
+        let ws_b = verified_workspace_external_lock_map(&lock_b, &hash_b, &ws_members)?.unwrap();
+        assert!(ws_a.contains_key(&("http".to_owned(), false)));
+        assert!(ws_a.contains_key(&("ext-path".to_owned(), true)));
+        assert!(!ws_a.contains_key(&("http".to_owned(), true)));
+        assert!(!ws_a.contains_key(&("my-lib".to_owned(), true)));
+        assert_ne!(ws_a, ws_b);
+
+        let lock_c = root.path().join("c.lock");
+        let text_c = text_a.replace("dependencies = [\"serde\"]", "dependencies = [\"other\"]");
+        fs::write(&lock_c, &text_c)?;
+        let (_, hash_c) = read_lock_with_hash(&lock_c)?.unwrap();
+        let ws_c = verified_workspace_external_lock_map(&lock_c, &hash_c, &ws_members)?.unwrap();
+        assert_ne!(ws_a, ws_c);
         Ok(())
     }
 }

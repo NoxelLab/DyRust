@@ -449,9 +449,6 @@ fn env_build_target(cmd: &Command, op: &str) -> Option<String> {
 }
 
 pub(crate) fn is_unscoped_quarantine_clean(cmd: &Command) -> bool {
-    if env_build_target(cmd, "clean").is_some() {
-        return false;
-    }
     let mut args = cmd.get_args().peekable();
     let mut flags = QuarantineCleanFlags::default();
     let mut saw_toolchain = false;
@@ -528,6 +525,9 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         if s == "--release" {
             profile = Some("release".to_owned());
             clean_scoped = true;
+        } else if s == "--debug" && is_clean {
+            profile = Some("debug".to_owned());
+            clean_scoped = true;
         } else if is_nextest && let Some(val) = s.strip_prefix("--cargo-profile=") {
             profile = Some(normalize_profile(val));
         } else if is_nextest && s == "--cargo-profile" {
@@ -551,14 +551,12 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             if !target_triples.contains(&t) {
                 target_triples.push(t);
             }
-            clean_scoped = true;
         } else if s == "--target" {
             if let Some(val) = args.next() {
                 let t = normalize_target_triple(&op, &val.to_string_lossy());
                 if !target_triples.contains(&t) {
                     target_triples.push(t);
                 }
-                clean_scoped = true;
             }
         } else if s == "--doc" && is_clean {
             include_doc = true;
@@ -607,9 +605,6 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         && let Some(env_t) = env_build_target(cmd, &op)
     {
         target_triples.push(env_t);
-        if is_clean {
-            clean_scoped = true;
-        }
     }
 
     if is_clean {
@@ -618,6 +613,9 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         }
         if include_doc {
             profile = None;
+        }
+        if !has_package {
+            target_triples.clear();
         }
         if has_package && profile.is_none() && !include_doc && target_triples.is_empty() {
             return (RestoreFilter::All, CleanAction::None);
@@ -636,13 +634,13 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
         if include_doc {
             CleanAction::DropBuckets {
                 profile: None,
-                target_triples: target_triples.clone(),
+                target_triples: Vec::new(),
                 doc: true,
             }
-        } else if profile.is_some() || !target_triples.is_empty() {
+        } else if profile.is_some() {
             CleanAction::DropBuckets {
                 profile: profile.clone(),
-                target_triples: target_triples.clone(),
+                target_triples: Vec::new(),
                 doc: false,
             }
         } else {
@@ -658,7 +656,7 @@ pub(crate) fn requested_restore(cmd: &Command) -> (RestoreFilter, CleanAction) {
             include_doc,
             include_incremental,
             include_debuginfo,
-            include_host_for_targets: !is_clean,
+            include_host_for_targets: !is_clean || has_package,
         },
         action,
     )
@@ -1724,24 +1722,25 @@ mod tests {
 
         let (f, clean) =
             requested_restore(&cargo(&["clean", "--target", "x86_64-unknown-linux-musl"]));
+        assert_eq!(clean, CleanAction::Full);
+        assert_eq!(f, RestoreFilter::All);
+        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/debug"));
+        assert!(clean.matches_bucket("debug"));
+        assert!(clean.matches_bucket("release"));
+        assert!(!clean.matches_bucket(crate::pack::ROOT_BUCKET));
+
+        let (f, clean) = requested_restore(&cargo(&["clean", "--debug"]));
         assert_eq!(
             clean,
             CleanAction::DropBuckets {
-                profile: None,
-                target_triples: vec!["x86_64-unknown-linux-musl".into()],
+                profile: Some("debug".into()),
+                target_triples: Vec::new(),
                 doc: false
             }
         );
-        assert!(f.matches("x86_64-unknown-linux-musl/debug"));
-        assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
-        assert!(f.matches("x86_64-unknown-linux-musl/release"));
-        assert!(!f.matches("debug"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/debug"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/release"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/doc"));
-        assert!(!clean.matches_bucket("debug"));
+        assert!(f.matches("debug"));
+        assert!(clean.matches_bucket("debug"));
         assert!(!clean.matches_bucket("release"));
-        assert!(!clean.matches_bucket(crate::pack::ROOT_BUCKET));
 
         let (f, clean) = requested_restore(&cargo(&["clean", "-p", "demo"]));
         assert_eq!(clean, CleanAction::None);
@@ -1756,7 +1755,7 @@ mod tests {
         ]));
         assert_eq!(clean, CleanAction::None);
         assert!(f.matches("x86_64-unknown-linux-musl/debug"));
-        assert!(!f.matches("debug"));
+        assert!(f.matches("debug"));
 
         let (f, clean) = requested_restore(&cargo(&["nextest", "run", "--profile", "ci"]));
         assert_eq!(clean, CleanAction::None);
@@ -1811,25 +1810,12 @@ mod tests {
             "--target",
             "b-unknown-linux-gnu",
         ]));
-        assert_eq!(
-            clean,
-            CleanAction::DropBuckets {
-                profile: None,
-                target_triples: vec![
-                    "a-unknown-linux-gnu".to_owned(),
-                    "b-unknown-linux-gnu".to_owned(),
-                ],
-                doc: false,
-            }
-        );
+        assert_eq!(clean, CleanAction::Full);
+        assert_eq!(f, RestoreFilter::All);
         assert!(clean.matches_bucket("a-unknown-linux-gnu/debug"));
         assert!(clean.matches_bucket("b-unknown-linux-gnu/release"));
-        assert!(!clean.matches_bucket("c-unknown-linux-gnu/debug"));
-        assert!(!clean.matches_bucket("debug"));
+        assert!(clean.matches_bucket("debug"));
         assert!(!clean.matches_bucket(crate::pack::ROOT_BUCKET));
-        assert!(f.matches("a-unknown-linux-gnu/debug"));
-        assert!(f.matches("b-unknown-linux-gnu/release"));
-        assert!(!f.matches("c-unknown-linux-gnu/debug"));
 
         let (f, clean) = requested_restore(&cargo(&[
             "clean",
@@ -1841,18 +1827,17 @@ mod tests {
             clean,
             CleanAction::DropBuckets {
                 profile: Some("release".to_owned()),
-                target_triples: vec!["x86_64-unknown-linux-musl".to_owned()],
+                target_triples: Vec::new(),
                 doc: false,
             }
         );
-        assert!(!clean.matches_bucket("release"));
-        assert!(!clean.matches_bucket("release@incremental"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/release"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/release@incremental"));
+        assert!(clean.matches_bucket("release"));
+        assert!(clean.matches_bucket("release@incremental"));
+        assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/release"));
+        assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/release@incremental"));
         assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/debug"));
-        assert!(f.matches("x86_64-unknown-linux-musl/release"));
-        assert!(!f.matches("release"));
-        assert!(!f.matches("release@incremental"));
+        assert!(f.matches("release"));
+        assert!(f.matches("release@incremental"));
 
         let (f, clean) = requested_restore(&cargo(&[
             "clean",
@@ -1864,15 +1849,14 @@ mod tests {
             clean,
             CleanAction::DropBuckets {
                 profile: None,
-                target_triples: vec!["x86_64-unknown-linux-musl".to_owned()],
+                target_triples: Vec::new(),
                 doc: true,
             }
         );
-        assert!(!clean.matches_bucket("doc"));
-        assert!(clean.matches_bucket("x86_64-unknown-linux-musl/doc"));
+        assert!(clean.matches_bucket("doc"));
+        assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/doc"));
         assert!(!clean.matches_bucket("x86_64-unknown-linux-musl/debug"));
-        assert!(f.matches("x86_64-unknown-linux-musl/doc"));
-        assert!(!f.matches("doc"));
+        assert!(f.matches("doc"));
 
         let mut env_build = cargo(&["build"]);
         env_build.env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-musl");
@@ -1884,18 +1868,10 @@ mod tests {
         let mut env_clean = cargo(&["clean"]);
         env_clean.env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-musl");
         let (f, clean) = requested_restore(&env_clean);
-        assert_eq!(
-            clean,
-            CleanAction::DropBuckets {
-                profile: None,
-                target_triples: vec!["x86_64-unknown-linux-musl".to_owned()],
-                doc: false,
-            }
-        );
-        assert!(f.matches("x86_64-unknown-linux-musl/debug"));
-        assert!(!f.matches("debug"));
+        assert_eq!(clean, CleanAction::Full);
+        assert_eq!(f, RestoreFilter::All);
         assert!(clean.matches_bucket("x86_64-unknown-linux-musl/release"));
-        assert!(!clean.matches_bucket("release"));
+        assert!(clean.matches_bucket("release"));
 
         let (f, clean) = requested_restore(&cargo(&[
             "build",
@@ -1947,15 +1923,25 @@ mod tests {
             .env_remove("CARGO_BUILD_TARGET")
             .args(["clean", "--target", "x86_64-unknown-linux-musl"]);
         let (f, clean) = requested_restore(&clean_off);
+        assert_eq!(clean, CleanAction::Full);
+        assert_eq!(f, RestoreFilter::All);
+        assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
+
+        let mut clean_rel_off = Command::new("cargo");
+        clean_rel_off
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_BUILD_TARGET")
+            .args(["clean", "--release"]);
+        let (f, clean) = requested_restore(&clean_rel_off);
         assert_eq!(
             clean,
             CleanAction::DropBuckets {
-                profile: None,
-                target_triples: vec!["x86_64-unknown-linux-musl".to_owned()],
+                profile: Some("release".to_owned()),
+                target_triples: Vec::new(),
                 doc: false,
             }
         );
-        assert!(f.matches("x86_64-unknown-linux-musl/debug@incremental"));
+        assert!(f.matches("release@incremental"));
 
         let mut build_on = Command::new("cargo");
         build_on.env("CARGO_INCREMENTAL", "1").args(["build"]);
@@ -2121,10 +2107,10 @@ mod tests {
             );
         }
         assert!(
-            !is_unscoped_quarantine_clean(
+            is_unscoped_quarantine_clean(
                 cargo(&["clean"]).env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-musl")
             ),
-            "CARGO_BUILD_TARGET must disqualify quarantine recovery clean"
+            "CARGO_BUILD_TARGET still performs full target clean without -p"
         );
     }
 

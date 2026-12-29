@@ -4,7 +4,7 @@ use crate::{
         set_file_metadata_no_write, sha256_file, try_open_lock_exclusive, write_json_atomic,
     },
     layout,
-    lockfile::verified_lock_package_map,
+    lockfile::verified_workspace_external_lock_map,
     metadata::WorkspaceMemberInfo,
     pack,
     seed::{CandidateSlot, sibling_meta_matches},
@@ -443,23 +443,21 @@ fn merge_member_tracked_digests<'a>(
 
 fn is_lib_unit_digests(file_digests: &BTreeMap<String, String>) -> bool {
     file_digests.keys().any(|rel| {
-        rel.rsplit('/')
-            .next()
-            .is_some_and(|name| name.starts_with("lib-") && !name.ends_with(".json"))
+        (rel.starts_with(".fingerprint/") || rel.contains("/fingerprint/"))
+            && rel
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("lib-") || name.starts_with("dep-lib-"))
     })
 }
 
 fn member_input_digest_from_units<'a>(
     units: impl IntoIterator<Item = (&'a BTreeMap<String, String>, &'a BTreeMap<String, String>)>,
 ) -> Option<BTreeMap<String, String>> {
-    let collected: Vec<_> = units.into_iter().collect();
-    let has_lib = collected
-        .iter()
-        .any(|(files, _)| is_lib_unit_digests(files));
     merge_member_tracked_digests(
-        collected
+        units
             .into_iter()
-            .filter(|(files, _)| !has_lib || is_lib_unit_digests(files))
+            .filter(|(files, _)| is_lib_unit_digests(files))
             .map(|(_, tracked)| tracked),
     )
 }
@@ -479,18 +477,17 @@ fn external_lock_fingerprints_match(
     if src_lock_hash == dest_lock_hash {
         return true;
     }
-    let Ok(Some(src_map)) = verified_lock_package_map(src_lock, src_lock_hash) else {
+    let Ok(Some(src_map)) =
+        verified_workspace_external_lock_map(src_lock, src_lock_hash, ws_members)
+    else {
         return false;
     };
-    let Ok(Some(dest_map)) = verified_lock_package_map(dest_lock, dest_lock_hash) else {
+    let Ok(Some(dest_map)) =
+        verified_workspace_external_lock_map(dest_lock, dest_lock_hash, ws_members)
+    else {
         return false;
     };
-    let filter = |map: BTreeMap<String, Vec<u64>>| -> BTreeMap<String, Vec<u64>> {
-        map.into_iter()
-            .filter(|(k, _)| !ws_members.contains(k))
-            .collect()
-    };
-    filter(src_map) == filter(dest_map)
+    src_map == dest_map
 }
 
 fn collect_fingerprint_unit_files(
@@ -1512,8 +1509,17 @@ pub(crate) fn record_profile_provenance(
         );
     }
     if full.profiles.is_empty() {
-        if path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&path);
+        match path.symlink_metadata() {
+            Ok(_) => {
+                crate::fs_util::ensure_regular(&path)?;
+                if let Err(err) = fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
     } else {
         write_json_atomic(&path, &full, true)?;
@@ -1679,16 +1685,15 @@ fn select_verified_donor_units(
         ) else {
             continue;
         };
-        let Some(merged) = member_input_digest_from_units(
+        if let Some(merged) = member_input_digest_from_units(
             accepted
                 .iter()
                 .map(|(_, pu)| (&pu.file_digests, &pu.tracked_digests)),
-        ) else {
-            continue;
-        };
+        ) {
+            member_input_digests.insert(m.name.clone(), digest_tracked_map(&merged));
+        }
         verified_members.insert(m.name.clone());
         member_max_mtime.insert(m.name.clone(), max_mtime);
-        member_input_digests.insert(m.name.clone(), digest_tracked_map(&merged));
         verified_member_units.insert(m.name.clone(), accepted);
     }
 
@@ -1754,9 +1759,13 @@ fn select_verified_donor_units(
                         .iter()
                         .map(|(_, pu)| (&pu.file_digests, &pu.tracked_digests)),
                 );
-                if let (Some(mt), Some(merged)) = (recomputed_mtime, recomputed_merged) {
+                if let Some(mt) = recomputed_mtime {
                     member_max_mtime.insert(name.clone(), mt);
-                    member_input_digests.insert(name.clone(), digest_tracked_map(&merged));
+                    if let Some(merged) = recomputed_merged {
+                        member_input_digests.insert(name.clone(), digest_tracked_map(&merged));
+                    } else {
+                        member_input_digests.remove(&name);
+                    }
                 } else {
                     verified_members.remove(&name);
                     verified_member_units.remove(&name);

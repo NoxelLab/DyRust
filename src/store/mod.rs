@@ -366,13 +366,26 @@ fn object_dir_size_pair(root: &Path) -> Result<(u64, u64)> {
     Ok((logical, disk))
 }
 
-fn scan_incompatible_slot_bytes(slot: &Path) -> (u64, u64) {
+fn scan_incompatible_slot_report(
+    slot: &Path,
+    seen: &mut HashSet<scan::Id>,
+) -> pack::SlotSizeReport {
     if !is_plain_dir(slot) {
-        return (0, 0);
+        return pack::SlotSizeReport {
+            slot_logical: 0,
+            slot_disk: 0,
+            add_logical: 0,
+            add_disk: 0,
+            inodes: Vec::new(),
+        };
     }
-    pack::size_pair_with_inodes_tolerant(slot, &mut HashSet::new())
-        .map(|r| (r.slot_logical, r.slot_disk))
-        .unwrap_or((0, 0))
+    pack::size_pair_with_inodes_tolerant(slot, seen).unwrap_or(pack::SlotSizeReport {
+        slot_logical: 0,
+        slot_disk: 0,
+        add_logical: 0,
+        add_disk: 0,
+        inodes: Vec::new(),
+    })
 }
 
 fn scan_legacy_probes(root: &Path) -> Vec<(PathBuf, u64, u64)> {
@@ -644,6 +657,7 @@ impl Store {
             }
             Err(err) => return Err(err.into()),
         };
+        let mut incompat_seen = HashSet::new();
         for item in entries {
             let item = match item {
                 Ok(i) => i,
@@ -667,13 +681,13 @@ impl Store {
             let mut meta = match read_json::<Meta>(&slot.join("meta.json")) {
                 Ok(m) => m,
                 Err(err) => {
-                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
+                    let report = scan_incompatible_slot_report(&slot, &mut incompat_seen);
                     incompatible.push(json!({
                         "slot": id_str,
                         "path": slot.to_string_lossy(),
                         "reason": err.to_string(),
-                        "bytes": bytes,
-                        "disk_bytes": disk_bytes,
+                        "bytes": report.slot_logical,
+                        "disk_bytes": report.slot_disk,
                     }));
                     continue;
                 }
@@ -688,23 +702,23 @@ impl Store {
                     rows.push((slot, meta));
                 }
                 Ok(_) => {
-                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
+                    let report = scan_incompatible_slot_report(&slot, &mut incompat_seen);
                     incompatible.push(json!({
                         "slot": id_str,
                         "path": slot.to_string_lossy(),
                         "reason": "managed slot identity mismatch",
-                        "bytes": bytes,
-                        "disk_bytes": disk_bytes,
+                        "bytes": report.slot_logical,
+                        "disk_bytes": report.slot_disk,
                     }));
                 }
                 Err(err) => {
-                    let (bytes, disk_bytes) = scan_incompatible_slot_bytes(&slot);
+                    let report = scan_incompatible_slot_report(&slot, &mut incompat_seen);
                     incompatible.push(json!({
                         "slot": id_str,
                         "path": slot.to_string_lossy(),
                         "reason": err.to_string(),
-                        "bytes": bytes,
-                        "disk_bytes": disk_bytes,
+                        "bytes": report.slot_logical,
+                        "disk_bytes": report.slot_disk,
                     }));
                 }
             }
@@ -776,18 +790,28 @@ impl Store {
     fn scan_slots_and_refs<'a>(
         &self,
         slots: &'a [SlotRow],
-        tolerant_read: bool,
-        protected: Option<&Path>,
-        prune_pool: bool,
-        save_pruned_pool: bool,
+        opts: ScanSlotsOpts<'_>,
+        incompatible_slots: &mut Vec<Value>,
     ) -> Result<SlotScanState<'a>> {
+        let ScanSlotsOpts {
+            tolerant_read,
+            recover_corrupt,
+            protected,
+            prune_pool,
+            save_pruned_pool,
+        } = opts;
         let mut refs = BTreeMap::<String, usize>::new();
         let mut pool_hashes = HashSet::<String>::new();
         let mut archive_hashes = HashSet::<String>::new();
-        let mut pool = if tolerant_read {
-            PoolIndex::load(&self.root).unwrap_or_default()
-        } else {
-            PoolIndex::load(&self.root)?
+        let mut corrupt_pool = false;
+        let mut pool = match PoolIndex::load(&self.root) {
+            Ok(p) => p,
+            Err(_) if tolerant_read => PoolIndex::default(),
+            Err(_) if recover_corrupt => {
+                corrupt_pool = true;
+                PoolIndex::default()
+            }
+            Err(err) => return Err(err),
         };
         if prune_pool && pool.prune_missing_blobs(&self.objects) && save_pruned_pool {
             pool.save(&self.root)?;
@@ -809,10 +833,22 @@ impl Store {
         for (path, meta) in slots {
             let has_archive = path.join("archive.json").try_exists()?;
             let archive = if has_archive {
-                if tolerant_read {
-                    SlotArchive::read(path).ok()
-                } else {
-                    Some(SlotArchive::read(path)?)
+                match SlotArchive::read(path) {
+                    Ok(a) => Some(a),
+                    Err(_) if tolerant_read => None,
+                    Err(err) if recover_corrupt => {
+                        if let Some(id_str) = path.file_name().and_then(|s| s.to_str()) {
+                            incompatible_slots.push(json!({
+                                "slot": id_str,
+                                "path": path.to_string_lossy(),
+                                "reason": format!("corrupt archive.json: {err}"),
+                                "bytes": 0u64,
+                                "disk_bytes": 0u64,
+                            }));
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
                 }
             } else {
                 None
@@ -904,6 +940,7 @@ impl Store {
         }
         Ok(SlotScanState {
             pool,
+            corrupt_pool,
             refs,
             pool_hashes,
             archive_hashes,
@@ -1314,14 +1351,55 @@ impl Store {
             }
         }
         if opts.prune && opts.include_quarantined && (!opts.apply || gc_held_exclusive) {
+            if ctx.corrupt_pool {
+                let pool_dir = self.root.join("pool");
+                let pool_index = pool_dir.join("index.json");
+                let pool_meta = if is_plain_dir(&pool_dir) {
+                    match pool_index.symlink_metadata() {
+                        Ok(m) if is_plain_path(&pool_index, &m) && m.is_file() => Some(m),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(m) = pool_meta {
+                    let bytes = m.len();
+                    let removed_ok = if opts.apply && apply_objects {
+                        ensure_regular(&pool_index)?;
+                        match fs::remove_file(&pool_index) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                            Err(err) => return Err(err.into()),
+                        }
+                    } else {
+                        true
+                    };
+                    if removed_ok {
+                        plans.push(json!({
+                            "action": "corrupt_pool",
+                            "path": pool_index.to_string_lossy(),
+                            "bytes": bytes,
+                        }));
+                        reclaimed = reclaimed.saturating_add(bytes);
+                        managed_reduced = managed_reduced.saturating_add(bytes);
+                    }
+                }
+            }
             let mut kept = Vec::with_capacity(ctx.incompatible_slots.len());
             for entry in ctx.incompatible_slots.drain(..) {
-                let Some(slot_id) = entry["slot"].as_str().filter(|s| valid_key(s)) else {
+                let Some(slot_id) = entry["slot"]
+                    .as_str()
+                    .filter(|s| valid_key(s))
+                    .map(str::to_owned)
+                else {
                     kept.push(entry);
                     continue;
                 };
-                let slot_path = self.slots.join(slot_id);
-                if slot_path.parent() != Some(self.slots.as_path()) || !is_plain_dir(&slot_path) {
+                let slot_path = self.slots.join(&slot_id);
+                if Some(slot_path.as_path()) == opts.protected
+                    || slot_path.parent() != Some(self.slots.as_path())
+                    || !is_plain_dir(&slot_path)
+                {
                     kept.push(entry);
                     continue;
                 }
@@ -1331,26 +1409,60 @@ impl Store {
                     kept.push(entry);
                     continue;
                 };
-                drop(lock_guard);
+                if crate::adopt::target_is_locked_tolerant(&slot_path.join("target"))
+                    .unwrap_or(true)
+                {
+                    kept.push(entry);
+                    continue;
+                }
                 let bytes = entry["bytes"].as_u64().unwrap_or(0);
                 if opts.apply {
-                    remove_dir_all_safe(&slot_path)?;
+                    #[cfg(windows)]
+                    drop(lock_guard);
+                    remove_slot(&slot_path)?;
+                    #[cfg(not(windows))]
+                    drop(lock_guard);
                 } else {
+                    drop(lock_guard);
                     kept.push(entry);
+                }
+                let mut evict_reclaimed = 0u64;
+                if let Some(inodes) = ctx.incompatible_inodes.get(&slot_id) {
+                    for (id, _) in inodes {
+                        if let Some((len, count)) = live_inode_refs.get_mut(id)
+                            && *count > 0
+                        {
+                            *count -= 1;
+                            if *count == 0 {
+                                evict_reclaimed = evict_reclaimed.saturating_add(*len);
+                            }
+                        }
+                    }
+                } else {
+                    evict_reclaimed = bytes;
                 }
                 plans.push(json!({
                     "action": "evict_incompatible",
                     "path": slot_path.to_string_lossy(),
-                    "bytes": bytes,
+                    "bytes": evict_reclaimed,
                 }));
-                reclaimed = reclaimed.saturating_add(bytes);
-                managed_reduced = managed_reduced.saturating_add(bytes);
+                reclaimed = reclaimed.saturating_add(evict_reclaimed);
+                managed_reduced = managed_reduced.saturating_add(evict_reclaimed);
             }
             *ctx.incompatible_slots = kept;
             for (probe_path, len, _) in ctx.legacy_probes {
                 if opts.apply {
+                    match probe_path.symlink_metadata() {
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                        Ok(_) => {}
+                    }
                     ensure_regular(probe_path)?;
-                    fs::remove_file(probe_path)?;
+                    match fs::remove_file(probe_path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    }
                 }
                 plans.push(json!({
                     "action": "legacy_probe",
@@ -1609,14 +1721,6 @@ impl Store {
             (self.inventories()?, Vec::new())
         };
         let legacy_probes = scan_legacy_probes(&self.root);
-        let incompat_bytes: u64 = incompatible_slots
-            .iter()
-            .filter_map(|e| e["bytes"].as_u64())
-            .fold(0u64, u64::saturating_add);
-        let incompat_disk_bytes: u64 = incompatible_slots
-            .iter()
-            .filter_map(|e| e["disk_bytes"].as_u64())
-            .fold(0u64, u64::saturating_add);
         let probe_bytes: u64 = legacy_probes
             .iter()
             .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
@@ -1627,13 +1731,45 @@ impl Store {
         let (stored, stored_disk) = object_dir_size_pair(&self.objects)?;
         let (quarantined, quarantined_disk) = object_dir_size_pair(&self.root.join("quarantine"))?;
         let mut remaining_quarantined = quarantined;
+        let recover_corrupt = opts.prune && opts.include_quarantined;
         let mut scan = self.scan_slots_and_refs(
             &slots,
-            tolerant_read,
-            opts.protected,
-            opts.prune && (!opts.apply || apply_objects),
-            opts.apply && apply_objects,
+            ScanSlotsOpts {
+                tolerant_read,
+                recover_corrupt,
+                protected: opts.protected,
+                prune_pool: opts.prune && (!opts.apply || apply_objects),
+                save_pruned_pool: opts.apply && apply_objects,
+            },
+            &mut incompatible_slots,
         )?;
+        let mut incompat_bytes = 0u64;
+        let mut incompat_disk_bytes = 0u64;
+        let mut incompatible_inodes = HashMap::<String, Vec<(scan::Id, u64)>>::new();
+        for entry in &mut incompatible_slots {
+            let Some(slot_id) = entry["slot"]
+                .as_str()
+                .filter(|s| valid_key(s))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let slot_path = self.slots.join(&slot_id);
+            let report = scan_incompatible_slot_report(&slot_path, &mut scan.live_ids);
+            entry["bytes"] = json!(report.slot_logical);
+            entry["disk_bytes"] = json!(report.slot_disk);
+            incompat_bytes = incompat_bytes.saturating_add(report.add_logical);
+            incompat_disk_bytes = incompat_disk_bytes.saturating_add(report.add_disk);
+            for (id, len) in &report.inodes {
+                #[cfg(not(any(unix, windows)))]
+                let key = id.clone();
+                #[cfg(any(unix, windows))]
+                let key = *id;
+                let count_entry = scan.live_inode_refs.entry(key).or_insert((*len, 0));
+                count_entry.1 += 1;
+            }
+            incompatible_inodes.insert(slot_id, report.inodes);
+        }
         let mut usage = stored
             .saturating_add(quarantined)
             .saturating_add(scan.add_logical)
@@ -1698,7 +1834,9 @@ impl Store {
             reclaimed: &mut reclaimed,
             hot_bytes: &mut hot_bytes,
             hot_disk_bytes: &mut hot_disk_bytes,
+            corrupt_pool: scan.corrupt_pool,
             incompatible_slots: &mut incompatible_slots,
+            incompatible_inodes: &incompatible_inodes,
             legacy_probes: &legacy_probes,
             plans: &mut plans,
         };
@@ -1893,7 +2031,9 @@ struct PrunePassCtx<'a, 'b> {
     reclaimed: &'a mut u64,
     hot_bytes: &'a mut u64,
     hot_disk_bytes: &'a mut u64,
+    corrupt_pool: bool,
     incompatible_slots: &'a mut Vec<Value>,
+    incompatible_inodes: &'a HashMap<String, Vec<(scan::Id, u64)>>,
     legacy_probes: &'a [(PathBuf, u64, u64)],
     plans: &'a mut Vec<Value>,
 }
@@ -1917,8 +2057,17 @@ struct QuarantinePruneState<'a> {
     plans: &'a mut Vec<Value>,
 }
 
+struct ScanSlotsOpts<'a> {
+    tolerant_read: bool,
+    recover_corrupt: bool,
+    protected: Option<&'a Path>,
+    prune_pool: bool,
+    save_pruned_pool: bool,
+}
+
 struct SlotScanState<'a> {
     pool: PoolIndex,
+    corrupt_pool: bool,
     refs: BTreeMap<String, usize>,
     pool_hashes: HashSet<String>,
     archive_hashes: HashSet<String>,

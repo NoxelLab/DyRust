@@ -313,16 +313,13 @@ impl Scan {
                 let mut files = files;
                 let mut size_counts: HashMap<u64, u32> = HashMap::new();
                 for f in &files {
-                    if f.size > 0 {
-                        *size_counts.entry(f.size).or_insert(0) += 1;
-                    }
+                    *size_counts.entry(f.size).or_insert(0) += 1;
                 }
                 let need_id: Vec<usize> = files
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, f)| {
-                        (f.size > 0 && size_counts.get(&f.size).copied().unwrap_or(0) > 1)
-                            .then_some(idx)
+                        (size_counts.get(&f.size).copied().unwrap_or(0) > 1).then_some(idx)
                     })
                     .collect();
                 let mut drop_flags = vec![false; files.len()];
@@ -794,5 +791,18 @@ mod tests {
         assert_eq!(report["unique_bytes"], 6);
         assert_eq!(report["hardlinks"], 1);
         assert_eq!(report["hardlink_bytes"], 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_root_deduplicates_zero_byte_hardlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let first = put(&base, "debug/empty_a", b"");
+        fs::hard_link(&first, base.join("debug/empty_b")).unwrap();
+        let report = analyze(&[base], false, 5).unwrap();
+        assert_eq!(report["files"], 2);
+        assert_eq!(report["unique_files"], 1);
+        assert_eq!(report["hardlinks"], 1);
     }
 }

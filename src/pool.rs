@@ -306,6 +306,10 @@ impl PoolIndex {
         let Some(crates) = self.profiles.get(profile) else {
             return Vec::new();
         };
+        let norm_excluded: HashSet<String> = excluded_members
+            .iter()
+            .map(|m| m.replace('-', "_"))
+            .collect();
         crates
             .iter()
             .filter(|(dir, item)| {
@@ -316,7 +320,7 @@ impl PoolIndex {
                 tc_match
                     && !excluded_dirs.contains(*dir)
                     && !excluded_hashes.contains(&item.hash)
-                    && !excluded_members.contains(&item.pkg.replace('-', "_"))
+                    && !norm_excluded.contains(&item.pkg.replace('-', "_"))
                     && item.lock_pkgs.iter().any(|fp| wanted_fps.contains(fp))
             })
             .map(|(dir, item)| (dir.clone(), item))
@@ -899,5 +903,51 @@ mod tests {
         assert!(pool.prune_missing_blobs(&objects));
         assert!(!pool.profiles["debug"].contains_key("dir_blob"));
         Ok(())
+    }
+
+    #[test]
+    fn matching_crates_normalizes_hyphenated_excluded_members() {
+        let mut pool = PoolIndex::default();
+        pool.profiles.insert(
+            "debug".to_owned(),
+            BTreeMap::from([
+                (
+                    "my_app-1111111111111111".to_owned(),
+                    PoolCrate {
+                        pkg: "my_app".to_owned(),
+                        hash: "1111111111111111".to_owned(),
+                        lock_pkgs: vec![7],
+                        toolchain_key: Some("tc".to_owned()),
+                        last_used: 10,
+                        logical_bytes: 32,
+                        entries: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "ext_lib-2222222222222222".to_owned(),
+                    PoolCrate {
+                        pkg: "ext_lib".to_owned(),
+                        hash: "2222222222222222".to_owned(),
+                        lock_pkgs: vec![7],
+                        toolchain_key: Some("tc".to_owned()),
+                        last_used: 10,
+                        logical_bytes: 32,
+                        entries: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        );
+        let wanted: HashSet<u64> = [7].into_iter().collect();
+        let excluded_members: HashSet<String> = ["my-app".to_owned()].into_iter().collect();
+        let matched = pool.matching_crates(
+            "debug",
+            &wanted,
+            Some("tc"),
+            &HashSet::new(),
+            &HashSet::new(),
+            &excluded_members,
+        );
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].1.pkg, "ext_lib");
     }
 }

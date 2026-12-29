@@ -2250,3 +2250,111 @@ fn clean_bypasses_min_free_space_and_clean_pkg_preserves_builds_count() -> Resul
     assert!(!prov_path.exists());
     Ok(())
 }
+
+#[test]
+fn prune_all_respects_protected_dedups_incompat_hardlinks_and_recovers_corrupt_metadata()
+-> Result<()> {
+    let (_temp, store) = temp_store()?;
+    let protected_slot = store.slots.join("a".repeat(64));
+    let shared_slot = store.slots.join("b".repeat(64));
+    let locked_slot = store.slots.join("c".repeat(64));
+    for s in [&protected_slot, &shared_slot, &locked_slot] {
+        fs::create_dir_all(s.join("target/debug"))?;
+        fs::write(s.join("meta.json"), "{invalid")?;
+    }
+    let shared_file = protected_slot.join("target/debug/shared.rlib");
+    fs::write(&shared_file, vec![7u8; 8192])?;
+    fs::hard_link(&shared_file, shared_slot.join("target/debug/shared.rlib"))?;
+    fs::write(
+        shared_slot.join("target/debug/unique.rlib"),
+        vec![8u8; 4096],
+    )?;
+    let locked_cargo = locked_slot.join("target/.cargo-lock");
+    let _cargo_lock = crate::fs_util::open_lock(&locked_cargo)?;
+
+    let corrupt_arch_meta = Meta::new(
+        store.root.join("corrupt_arch_proj"),
+        store
+            .root
+            .join("corrupt_arch_proj/target")
+            .to_string_lossy()
+            .into_owned(),
+        "default".into(),
+    );
+    let corrupt_arch_slot = store.slots.join(corrupt_arch_meta.id()?);
+    fs::create_dir_all(corrupt_arch_slot.join("target"))?;
+    write_json(&corrupt_arch_slot.join("meta.json"), &corrupt_arch_meta)?;
+    fs::write(corrupt_arch_slot.join("archive.json"), "{broken")?;
+
+    fs::create_dir_all(store.root.join("pool"))?;
+    fs::write(store.root.join("pool/index.json"), "{broken-pool")?;
+
+    let preview = store.collect(CollectOpts {
+        apply: false,
+        prune: true,
+        clear_pool: true,
+        include_quarantined: true,
+        protected: Some(&protected_slot),
+        ..CollectOpts::default()
+    })?;
+    let before = preview["before_bytes"].as_u64().unwrap();
+    assert!(
+        before < 8192 + 8192 + 4096 + 4096,
+        "shared hardlink across incompatible slots must not be double counted: {preview}"
+    );
+    assert!(
+        preview["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "corrupt_pool"),
+        "expected corrupt_pool action: {preview}"
+    );
+
+    let applied = store.collect(CollectOpts {
+        apply: true,
+        prune: true,
+        clear_pool: true,
+        include_quarantined: true,
+        protected: Some(&protected_slot),
+        ..CollectOpts::default()
+    })?;
+    assert!(
+        protected_slot.is_dir(),
+        "protected incompatible slot must survive"
+    );
+    assert!(
+        locked_slot.is_dir(),
+        "target-locked incompatible slot must survive"
+    );
+    assert!(
+        !shared_slot.exists(),
+        "unlocked incompatible slot must be evicted"
+    );
+    assert!(
+        !corrupt_arch_slot.exists(),
+        "corrupt archive.json slot must be evicted by prune --all --apply"
+    );
+    assert!(
+        !store.root.join("pool/index.json").exists(),
+        "corrupt pool index must be removed by prune --all --apply"
+    );
+    let shared_action = applied["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| {
+            a["action"] == "evict_incompatible"
+                && a["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(&"b".repeat(64)))
+        })
+        .expect("expected evict_incompatible for shared_slot");
+    let expected_meta_len = "{invalid".len() as u64;
+    assert_eq!(
+        shared_action["bytes"].as_u64().unwrap(),
+        4096 + expected_meta_len,
+        "evicting shared_slot while protected_slot holds hardlink must credit only unique bytes: {shared_action}"
+    );
+    Ok(())
+}
