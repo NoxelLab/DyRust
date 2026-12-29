@@ -259,3 +259,71 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: dist/*
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/dyrust
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Confirm release tag still points to verified commit
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force
+          actual="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "Release tag ${TAG} moved: expected ${EXPECTED_SHA}, got ${actual}" >&2
+            exit 1
+          fi
+
+      - name: Check whether version is already published on crates.io
+        id: check
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          status="$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
+            -H 'User-Agent: NoxelLab-DyRust-Release (https://github.com/NoxelLab/DyRust)' \
+            "https://crates.io/api/v1/crates/dyrust/${version}")"
+          if [ "$status" = "200" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "dyrust ${version} is already published on crates.io; skipping."
+          elif [ "$status" = "404" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected crates.io API status ${status} while checking dyrust ${version}" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.published != 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.published != 'true'
+
+      - name: Authenticate with crates.io
+        id: auth
+        if: steps.check.outputs.published != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        if: steps.check.outputs.published != 'true'
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
